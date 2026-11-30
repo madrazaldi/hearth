@@ -801,6 +801,7 @@ impl MockBackend {
             }
             Effect::Disconnect { .. }
             | Effect::Reconnect { .. }
+            | Effect::ReconnectAll
             | Effect::Reset
             | Effect::DeleteServer { .. }
             | Effect::SaveSettings { .. }

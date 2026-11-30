@@ -317,3 +317,14 @@ fn splits_multi_byte_text_without_breaking_characters() {
     assert_eq!(parts.concat(), text);
     assert!(parts.iter().all(|p| p.len() <= 400));
 }
+
+#[test]
+fn reconnect_takes_this_server_or_all_of_them() {
+    use crate::Effect;
+    let mut app = in_channel(&[]);
+    app.take_effects();
+    assert!(run(&mut app, "/reconnect"));
+    assert!(matches!(app.take_effects().as_slice(), [Effect::Reconnect { server }] if server == CONN));
+    assert!(run(&mut app, "/reconnect ALL"));
+    assert!(matches!(app.take_effects().as_slice(), [Effect::ReconnectAll]));
+}

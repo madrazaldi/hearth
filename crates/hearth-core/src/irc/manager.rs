@@ -121,6 +121,14 @@ impl Manager {
         }
     }
 
+    /// Restart every connection now: after the machine wakes or the network
+    /// changes, their sockets are likely dead without knowing it yet.
+    pub fn reconnect_all(&self) {
+        for e in self.conns.lock().unwrap().values() {
+            let _ = e.tx.send(Cmd::Reconnect);
+        }
+    }
+
     pub fn actor_finished(&self, id: &str, generation: u64) {
         let mut conns = self.conns.lock().unwrap();
         if conns.get(id).is_some_and(|e| e.generation == generation) {

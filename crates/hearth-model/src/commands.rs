@@ -36,7 +36,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("raw", "/raw <line>", "Send a raw IRC line"),
     ("quote", "/quote <line>", "Alias for /raw"),
     ("clear", "/clear", "Clear this buffer"),
-    ("reconnect", "/reconnect", "Reconnect this server"),
+    ("reconnect", "/reconnect [all]", "Reconnect this server, or all of them"),
     ("quit", "/quit [reason]", "Disconnect from this server"),
     ("motd", "/motd", "Show the message of the day"),
     ("list", "/list", "Browse the channels on this network"),
@@ -292,6 +292,7 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
                 b.history = crate::buffer::HistoryState::Done;
             }
         }
+        "reconnect" if a0.eq_ignore_ascii_case("all") => ctx.app.env.emit(Effect::ReconnectAll),
         "reconnect" => ctx.app.env.emit(Effect::Reconnect { server: ctx.conn.server_id.clone() }),
         "quit" => ctx.app.env.emit(Effect::Disconnect { server: ctx.conn.server_id.clone(), reason: (!ctx.rest.is_empty()).then(|| ctx.rest.clone()) }),
         "motd" => ctx.ask("MOTD"),

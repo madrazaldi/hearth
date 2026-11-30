@@ -16,7 +16,7 @@ pub mod images;
 pub mod updates;
 
 use async_channel::Receiver;
-use gpui_kit::{App as GpuiApp, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Global, Task, WeakEntity};
+use gpui_kit::{App as GpuiApp, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Global, Subscription, Task, WeakEntity};
 use hearth_core::irc::events::Event;
 use hearth_core::{CmdResult, Core, Pending};
 use hearth_model::BufId;
@@ -46,6 +46,7 @@ pub struct Hearth {
     wake: Option<(i64, Task<()>)>,
     /// Remembers the open buffer between runs.
     remember: Option<PathBuf>,
+    _on_wake: Subscription,
 }
 
 /// What the host runs against.
@@ -153,6 +154,11 @@ impl Hearth {
             }
             Boot::Mock(opts) => (Backend::Mock(Box::new(hearth_model::mock::start(&mut app, opts))), None, true),
         };
+        // Sockets rarely survive a sleep, and a dead one is otherwise only noticed by its ping timeout.
+        let this = cx.weak_entity();
+        let on_wake = cx.on_system_wake(move |cx| {
+            let _ = this.update(cx, |h, cx| h.emit(Effect::ReconnectAll, cx));
+        });
         let mut host = Hearth {
             app,
             backend,
@@ -163,6 +169,7 @@ impl Hearth {
             close_to_tray: false,
             wake: None,
             remember,
+            _on_wake: on_wake,
         };
         if let Some(rx) = events {
             cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
@@ -336,6 +343,7 @@ impl Hearth {
             }
             Effect::Disconnect { server, reason } => core.disconnect(&server, reason),
             Effect::Reconnect { server } => core.reconnect(&server),
+            Effect::ReconnectAll => core.reconnect_all(),
             Effect::Reset => core.reset(),
             Effect::DeleteServer { id } => self.spawn_unit(core.delete_server(&id), "Couldn't delete the server", cx),
             Effect::SaveSettings { settings } => {

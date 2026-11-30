@@ -147,6 +147,30 @@ async fn reconnect_restarts_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reconnect_all_restarts_every_session_including_one_waiting_to_retry() {
+    let h = Harness::new().await;
+    h.mgr.connect(&h.server());
+    let mut up = Peer::accept(&h.listener).await;
+    up.register("").await;
+    h.event(|m| m.command == "422").await;
+
+    // A second server whose link has just failed: it is in its backoff.
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = server_config(&other);
+    cfg.id = "u".into();
+    h.mgr.connect(&cfg);
+    drop(Peer::accept(&other).await);
+    wait_event(&h.events, "the second link to fail", |e| is_status(e, "u", hearth_core::irc::events::Status::Disconnected)).await;
+
+    h.mgr.reconnect_all();
+    assert_eq!(up.closed().await, vec!["QUIT :Reconnecting"]);
+    Peer::accept(&h.listener).await.expect("CAP LS").await;
+    // Well inside the two seconds (or more) it would otherwise have waited.
+    Peer::try_accept(&other, ms(1000)).await.expect("the waiting connection to retry at once").expect("CAP LS").await;
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_finished_actor_leaves_its_successor_alone() {
     let h = Harness::new().await;
     h.mgr.connect(&h.server());
