@@ -5,7 +5,7 @@
 use super::events::{Emitter, Event, Status};
 use super::manager::Manager;
 use super::message::{casefold, Message, Source};
-use super::scram::Scram;
+use super::scram::{Hash, Scram};
 use super::time::{format_ms, now_ms};
 use super::transport::{self, Endpoint, LineWriter};
 use crate::config::{SaslMechanism, ServerConfig};
@@ -284,7 +284,12 @@ enum Sasl {
     Plain,
     External,
     Scram(Box<Scram>),
+    /// SCRAM, while its key is derived on another thread.
+    Deriving(Hash),
 }
+
+/// A SCRAM exchange coming back from key derivation with its answer.
+type Derived = (Box<Scram>, Result<String, String>);
 
 struct State<'a> {
     spec: &'a Spec,
@@ -322,6 +327,7 @@ struct State<'a> {
     /// The user sent QUIT themselves: the link closing is expected.
     user_quit: bool,
     urgent: mpsc::UnboundedSender<String>,
+    derived: mpsc::UnboundedSender<Derived>,
     /// Registration lines waiting for the server's capability list.
     held: Vec<String>,
 }
@@ -434,19 +440,34 @@ impl State<'_> {
     fn start_sasl(&mut self) {
         let s = &self.spec.server;
         let offered = self.sasl_offered();
-        let mech = match s.sasl {
-            SaslMechanism::External => Sasl::External,
-            _ if offered.iter().any(|m| m == "SCRAM-SHA-256") => Sasl::Scram(Box::new(Scram::new(self.sasl_user(), &s.sasl_password))),
+        let scram = [Hash::Sha512, Hash::Sha256].into_iter().find(|h| offered.iter().any(|m| m == h.mechanism()));
+        let mech = match (&s.sasl, scram) {
+            (SaslMechanism::External, _) => Sasl::External,
+            (_, Some(hash)) => self.scram(hash),
             _ => Sasl::Plain,
         };
         self.begin_mechanism(mech);
     }
 
+    fn scram(&self, hash: Hash) -> Sasl {
+        Sasl::Scram(Box::new(Scram::new(hash, self.sasl_user(), &self.spec.server.sasl_password)))
+    }
+
+    /// The hash of the SCRAM exchange under way, if one is.
+    fn scram_hash(&self) -> Option<Hash> {
+        match &self.sasl {
+            Some(Sasl::Scram(s)) => Some(s.hash()),
+            Some(Sasl::Deriving(hash)) => Some(*hash),
+            _ => None,
+        }
+    }
+
     fn begin_mechanism(&mut self, mech: Sasl) {
-        let name = match mech {
+        let name = match &mech {
             Sasl::Plain => "PLAIN",
             Sasl::External => "EXTERNAL",
-            Sasl::Scram(_) => "SCRAM-SHA-256",
+            Sasl::Scram(s) => s.hash().mechanism(),
+            Sasl::Deriving(hash) => hash.mechanism(),
         };
         self.sasl = Some(mech);
         self.sasl_step = 0;
@@ -493,16 +514,45 @@ impl State<'_> {
         let password = self.spec.server.sasl_password.clone();
         let step = self.sasl_step;
         self.sasl_step += 1;
-        let answer: Result<Option<Vec<u8>>, String> = match self.sasl.as_mut() {
-            Some(Sasl::Plain) => Ok(Some(format!("{user}\0{user}\0{password}").into_bytes())),
-            Some(Sasl::External) => Ok(Some(Vec::new())),
-            Some(Sasl::Scram(scram)) => match step {
-                0 => Ok(Some(scram.client_first().into_bytes())),
-                1 => scram.client_final(&challenge).map(|s| Some(s.into_bytes())),
-                _ => scram.verify(&challenge).map(|_| Some(Vec::new())),
-            },
+        let answer: Result<Option<Vec<u8>>, String> = match self.sasl.take() {
+            Some(Sasl::Scram(mut scram)) if step == 1 => {
+                // PBKDF2 at a server's iteration count would stall every
+                // connection sharing this worker thread.
+                self.sasl = Some(Sasl::Deriving(scram.hash()));
+                let done = self.derived.clone();
+                tokio::task::spawn_blocking(move || {
+                    let answer = scram.client_final(&challenge);
+                    let _ = done.send((scram, answer));
+                });
+                return;
+            }
+            Some(mech) => {
+                let answer = match &mech {
+                    Sasl::Plain => Ok(Some(format!("{user}\0{user}\0{password}").into_bytes())),
+                    Sasl::External => Ok(Some(Vec::new())),
+                    Sasl::Scram(scram) if step == 0 => Ok(Some(scram.client_first().into_bytes())),
+                    Sasl::Scram(scram) => scram.verify(&challenge).map(|_| Some(Vec::new())),
+                    // The server spoke out of turn; the answer in the making stands.
+                    Sasl::Deriving(_) => Ok(None),
+                };
+                self.sasl = Some(mech);
+                answer
+            }
             None => Ok(None),
         };
+        self.sasl_answer(answer);
+    }
+
+    /// The key derivation started in `handle_authenticate` has finished.
+    fn scram_derived(&mut self, (scram, answer): Derived) {
+        // Unless the server gave up on the exchange meanwhile.
+        if matches!(self.sasl, Some(Sasl::Deriving(_))) {
+            self.sasl = Some(Sasl::Scram(scram));
+            self.sasl_answer(answer.map(|s| Some(s.into_bytes())));
+        }
+    }
+
+    fn sasl_answer(&mut self, answer: Result<Option<Vec<u8>>, String>) {
         match answer {
             Ok(Some(payload)) => self.send_sasl(&payload),
             Ok(None) => {}
@@ -686,13 +736,22 @@ impl State<'_> {
                 self.sasl_ok = true;
                 self.finish_cap();
             }
-            "904" if matches!(self.sasl, Some(Sasl::Scram(_))) && !self.sasl_fell_back => {
+            "904" if self.scram_hash().is_some() && !self.sasl_fell_back => {
                 // Accounts without SCRAM credentials (common on Atheme) still
-                // accept PLAIN; try it once before giving up.
+                // accept PLAIN; try it once before giving up. Without PLAIN,
+                // the account may have credentials for the other hash.
                 let offered = self.sasl_offered();
-                if offered.is_empty() || offered.iter().any(|m| m == "PLAIN") {
+                let has = |m: &str| offered.iter().any(|o| o == m);
+                let next = if offered.is_empty() || has("PLAIN") {
+                    Some(Sasl::Plain)
+                } else if self.scram_hash() == Some(Hash::Sha512) && has(Hash::Sha256.mechanism()) {
+                    Some(self.scram(Hash::Sha256))
+                } else {
+                    None
+                };
+                if let Some(mech) = next {
                     self.sasl_fell_back = true;
-                    self.begin_mechanism(Sasl::Plain);
+                    self.begin_mechanism(mech);
                     return Ok(());
                 }
                 self.sasl = None;
@@ -1174,6 +1233,7 @@ async fn session(
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
     let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<String>();
+    let (derived_tx, mut derived_rx) = mpsc::unbounded_channel::<Derived>();
     let throttle = spec.bind.is_none() && !s.websocket;
     spec.backlog.store(0, Ordering::Relaxed);
     let stop = Arc::new(Notify::new());
@@ -1211,6 +1271,7 @@ async fn session(
         sts_upgrade: None,
         user_quit: false,
         urgent: urgent_tx,
+        derived: derived_tx,
         held: Vec::new(),
     };
 
@@ -1273,6 +1334,7 @@ async fn session(
                 None => break End::Quit,
                 Some(cmd) => ended = st.command(cmd),
             },
+            Some(derived) = derived_rx.recv() => st.scram_derived(derived),
             _ = &mut held_too_long, if !st.held.is_empty() => st.release_registration(),
             _ = tick.tick() => {
                 let idle = last_rx.elapsed();

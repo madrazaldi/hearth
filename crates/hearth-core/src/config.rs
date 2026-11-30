@@ -26,7 +26,7 @@ impl Default for Config {
 pub enum SaslMechanism {
     #[default]
     None,
-    /// Account and password: SCRAM-SHA-256 when offered, else PLAIN.
+    /// Account and password: SCRAM-SHA-512 or SCRAM-SHA-256 when offered, else PLAIN.
     Plain,
     /// A TLS client certificate (CertFP).
     External,

@@ -301,7 +301,7 @@ impl Render for ServerForm {
                             .child(field("Account", Input::new(&self.sasl_user)).flex_1())
                             .child(field("Password", Input::new(&self.sasl_pass).mask_toggle()).flex_1()),
                     )
-                    .child(hint("Uses SCRAM-SHA-256 when the server offers it, so the password never crosses the wire. Stored in your system keychain.", &p))
+                    .child(hint("Uses SCRAM when the server offers it, so the password never crosses the wire. Stored in your system keychain.", &p))
                     .into_any_element(),
             ),
             SaslMechanism::External => {
