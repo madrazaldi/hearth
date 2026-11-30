@@ -327,3 +327,23 @@ fn without_pre_away_a_reconnect_starts_out_present() {
     app.tick();
     assert!(sent(&mut app).contains(&"AWAY :Away from keyboard".to_string()));
 }
+
+#[test]
+fn lag_is_kept_while_connected_and_labelled_only_when_it_is_high() {
+    use crate::types::{ConnStatus, IrcEvent};
+    let mut app = new_app();
+    connect(&mut app, &[], &[]);
+    let lag = |app: &mut crate::App, ms| app.handle_events(&[IrcEvent::Lag { conn: CONN.into(), ms }]);
+    let label = |app: &crate::App| crate::panels::status_label(conn(app), NOW);
+    assert_eq!((conn(&app).lag_ms, label(&app)), (None, String::new()));
+    let rev = app.revision();
+    lag(&mut app, 180);
+    assert_eq!((conn(&app).lag_ms, label(&app)), (Some(180), String::new()));
+    assert_ne!(app.revision(), rev, "views are told");
+    lag(&mut app, 4400);
+    assert_eq!(label(&app), "lag 4s");
+    // A measurement says nothing about the next link.
+    status(&mut app, ConnStatus::Disconnected);
+    assert_eq!(conn(&app).lag_ms, None);
+    assert_eq!(label(&app), "offline");
+}

@@ -153,32 +153,57 @@ async fn manual_reconnect_skips_the_backoff() {
     d.quit().await;
 }
 
+/// The lag reported in the `nth` Lag event.
+async fn lag(d: &Direct, nth: usize) -> u64 {
+    let evs = wait_count(&d.events, nth, |e| matches!(e, Event::Lag { .. })).await;
+    match &evs[nth - 1] {
+        Event::Lag { ms, .. } => *ms,
+        _ => unreachable!(),
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn keepalive_pings_and_times_out() {
+async fn keepalive_pings_measure_lag_and_time_out() {
     let _clock = hold_clock();
     let d = Direct::start(|_| {}, None).await;
     let mut p = Peer::accept(&d.listener).await;
     p.register("").await;
     d.handled("422").await;
 
-    // Silence for more than 90s draws a PING (checked every 15s).
-    advance(secs(90), secs(15)).await;
+    // A PING goes out every 30s (checked every 5s), busy link or not.
+    advance(secs(25), secs(5)).await;
+    p.send(":ann!a@h PRIVMSG #a :chatter").await;
+    d.handled("PRIVMSG").await;
     assert!(p.try_line(ms(100)).await.is_none(), "pinged too early");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert_eq!(p.line().await, "PING :hearth");
 
-    // Any traffic counts as an answer and keeps the link up.
+    // Its answer gives the lag. Someone else's PONG does not.
+    advance(ms(350), ms(50)).await;
+    p.send(":srv PONG srv :other").await;
     p.send(":srv PONG srv :hearth").await;
-    d.handled("PONG").await;
-    advance(secs(90), secs(15)).await;
+    assert_eq!(lag(&d, 1).await, 350);
+    p.send(":srv PONG srv :hearth").await;
+    p.assert_quiet().await;
+    assert_eq!(count(&d.events, |e| matches!(e, Event::Lag { .. })), 1, "an unasked PONG measures nothing");
+
+    // The next one follows 30s after the last.
+    advance(ms(24_650), secs(5)).await;
     assert!(p.try_line(ms(100)).await.is_none(), "pinged too early after PONG");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert_eq!(p.line().await, "PING :hearth");
 
-    // No answer at all: the link is dropped once 150s have passed.
-    advance(secs(45), secs(15)).await;
+    // Any traffic shows the link is alive, even with no PONG; it is pinged again.
+    advance(secs(10), secs(5)).await;
+    p.send(":ann!a@h PRIVMSG #a :still here").await;
+    wait_count(&d.events, 2, |e| matches!(e, Event::Message { msg, .. } if msg.command == "PRIVMSG")).await;
+    advance(secs(20), secs(5)).await;
+    assert_eq!(p.line().await, "PING :hearth");
+
+    // Silence: the link is dropped 20s after the PING, 50s after it was last heard.
+    advance(secs(15), secs(5)).await;
     assert!(p.try_line(ms(100)).await.is_none(), "gave up too early");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert!(p.closed().await.is_empty());
     assert_eq!(disconnected(&d, 1).await.as_deref(), Some("ping timeout"));
 

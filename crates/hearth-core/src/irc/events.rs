@@ -54,6 +54,11 @@ pub enum Event {
         conn: String,
         msg: Message,
     },
+    /// How long the server took to answer our latest keepalive PING.
+    Lag {
+        conn: String,
+        ms: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -146,6 +151,7 @@ mod tests {
         assert_eq!(v, serde_json::json!({"type": "status", "conn": "c", "status": "disconnected", "error": "boom", "retryIn": 4}));
         let v = serde_json::to_value(Event::ConnAdded { conn: "s/1".into(), server: "s".into(), parent: Some("s".into()), netid: Some("1".into()) }).unwrap();
         assert_eq!(v["type"], "conn-added");
+        assert_eq!(serde_json::to_value(Event::Lag { conn: "c".into(), ms: 120 }).unwrap(), serde_json::json!({"type": "lag", "conn": "c", "ms": 120}));
         assert_eq!(v["netid"], "1");
     }
 }

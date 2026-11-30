@@ -58,6 +58,15 @@ const WANTED_CAPS: &[&str] = &[
 /// Metadata keys the UI shows (draft/metadata-2).
 const METADATA_KEYS: &str = "avatar display-name";
 
+/// A registered link is pinged this often, which also measures its lag.
+const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// A link that stays silent this long after a PING is dead.
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What our own PINGs carry, to tell their PONGs from any other.
+const PING_TOKEN: &str = "hearth";
+
 /// Lines accepted in one incoming multiline batch before the rest is dropped.
 const MAX_MULTILINE_LINES: usize = 1000;
 
@@ -353,6 +362,9 @@ struct State<'a> {
     user_quit: bool,
     urgent: mpsc::UnboundedSender<String>,
     derived: mpsc::UnboundedSender<Derived>,
+    /// When the last keepalive PING went out, and whether its PONG is due.
+    ping_at: Instant,
+    ping_open: bool,
     /// Registration lines waiting for the server's capability list.
     held: Vec<String>,
 }
@@ -803,8 +815,13 @@ impl State<'_> {
             }
             // A server that ignores CAP welcomes us without it.
             "001" if self.sasl_missing() => self.refuse_without_sasl(),
+            "PONG" if self.ping_open && msg.params.last().is_some_and(|t| t == PING_TOKEN) => {
+                self.ping_open = false;
+                self.emitter.emit(Event::Lag { conn: self.conn(), ms: self.ping_at.elapsed().as_millis() as u64 });
+            }
             "001" => {
                 self.registered = true;
+                self.ping_at = Instant::now();
                 self.nick = msg.param(0).to_string();
                 self.emitter.emit(Event::Registered {
                     conn: self.conn(),
@@ -1339,6 +1356,8 @@ async fn session(
         user_quit: false,
         urgent: urgent_tx,
         derived: derived_tx,
+        ping_at: Instant::now(),
+        ping_open: false,
         held: Vec::new(),
     };
 
@@ -1361,9 +1380,9 @@ async fn session(
     tokio::pin!(held_too_long);
 
     let started = Instant::now();
-    let mut last_rx = Instant::now();
-    let mut pinged = false;
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    // Anything read since the last PING shows the link is alive.
+    let mut heard = true;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut writer_finished = false;
 
     let mut ended = None;
@@ -1381,8 +1400,7 @@ async fn session(
         tokio::select! {
             line = reader.next_line() => match line {
                 Ok(Some(line)) => {
-                    last_rx = Instant::now();
-                    pinged = false;
+                    heard = true;
                     let Some(msg) = Message::parse(&line) else { continue };
                     if let Err(e) = st.handle(msg) {
                         if let Some(port) = st.sts_upgrade {
@@ -1404,16 +1422,17 @@ async fn session(
             Some(derived) = derived_rx.recv() => st.scram_derived(derived),
             _ = &mut held_too_long, if !st.held.is_empty() => st.release_registration(),
             _ = tick.tick() => {
-                let idle = last_rx.elapsed();
-                if !st.registered && started.elapsed() > Duration::from_secs(60) {
-                    break End::Error(anyhow!("registration timed out"), false);
-                }
-                if pinged && idle > Duration::from_secs(150) {
-                    break End::Error(anyhow!("ping timeout"), st.registered);
-                }
-                if !pinged && idle > Duration::from_secs(90) {
-                    pinged = true;
-                    st.send_now("PING :hearth");
+                if !st.registered {
+                    if started.elapsed() > Duration::from_secs(60) {
+                        break End::Error(anyhow!("registration timed out"), false);
+                    }
+                } else if !heard && st.ping_at.elapsed() >= PING_TIMEOUT {
+                    break End::Error(anyhow!("ping timeout"), true);
+                } else if st.ping_at.elapsed() >= PING_EVERY {
+                    heard = false;
+                    st.ping_at = Instant::now();
+                    st.ping_open = true;
+                    st.send_now(format!("PING :{PING_TOKEN}"));
                 }
             },
             res = &mut writer_task => {

@@ -49,6 +49,8 @@ pub struct Conn {
     pub error: Option<String>,
     /// When the next reconnect attempt starts (ms), or 0.
     pub retry_at: i64,
+    /// How long the server took to answer the engine's latest PING, while connected.
+    pub lag_ms: Option<u64>,
     pub nick: String,
     pub caps: BTreeSet<String>,
     /// Values of enabled caps that have one, e.g. draft/multiline limits.
@@ -100,6 +102,7 @@ impl Conn {
             status: ConnStatus::Connecting,
             error: None,
             retry_at: 0,
+            lag_ms: None,
             nick: String::new(),
             caps: BTreeSet::new(),
             cap_values: BTreeMap::new(),
