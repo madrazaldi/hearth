@@ -3,7 +3,8 @@
 //!
 //! Writes go through a dedicated thread that batches them into transactions,
 //! so logging never blocks a connection actor. Reads use their own connection
-//! (WAL mode lets them run alongside the writer).
+//! (WAL mode lets them run alongside the writer), which cannot write: every
+//! change goes through the writer thread, in the order it was asked for.
 
 use crate::irc::message::Message;
 use crate::irc::time::{format_ms, now_ms, parse_ms};
@@ -95,10 +96,14 @@ enum Write {
         from: String,
         to: String,
     },
+    /// A change that is not a log line, run on its own between batches. Its result goes back to the caller.
+    Job(Job, mpsc::Sender<rusqlite::Result<usize>>),
     Flush(mpsc::Sender<()>),
     /// Apply what precedes it, then end the writer and close its connection.
     Close(mpsc::Sender<()>),
 }
+
+type Job = Box<dyn FnOnce(&mut Connection) -> rusqlite::Result<usize> + Send>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +160,7 @@ impl Db {
         let writer = Connection::open(path)?;
         writer.execute_batch(&schema())?;
         let read = Connection::open(path)?;
+        read.pragma_update(None, "query_only", true)?;
         // The journal files take the database's mode when SQLite creates them; ones from an older build keep theirs.
         for suffix in ["-wal", "-shm"] {
             let mut side = path.as_os_str().to_owned();
@@ -174,6 +180,7 @@ impl Db {
         let writer = Connection::open_with_flags(&uri, flags)?;
         writer.execute_batch(&schema())?;
         let read = Connection::open_with_flags(&uri, flags)?;
+        read.pragma_update(None, "query_only", true)?;
         Ok(Self::with(writer, read))
     }
 
@@ -216,6 +223,15 @@ impl Db {
         if self.writes.send(Write::Flush(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
+    }
+
+    /// Run a change on the writer thread, behind everything already queued,
+    /// and wait for its result (the number of rows it reports).
+    fn write(&self, job: impl FnOnce(&mut Connection) -> rusqlite::Result<usize> + Send + 'static) -> Result<usize> {
+        let (tx, rx) = mpsc::channel();
+        let closed = || anyhow::anyhow!("the message log is closed");
+        self.writes.send(Write::Job(Box::new(job), tx)).map_err(|_| closed())?;
+        Ok(rx.recv().map_err(|_| closed())??)
     }
 
     /// Flush, then close the files. Windows cannot delete a database that is
@@ -284,27 +300,32 @@ impl Db {
 
     /// Forget everything logged for a server (and its bouncer networks).
     pub fn forget_server(&self, server: &str) -> Result<()> {
-        self.flush();
-        let mut db = self.read.lock().unwrap();
-        let like = format!("{server}/%");
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM messages WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
-        tx.execute("DELETE FROM buffers WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
-        tx.commit()?;
+        let server = server.to_string();
+        self.write(move |db| {
+            let like = format!("{server}/%");
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM messages WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
+            tx.execute("DELETE FROM buffers WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
+            tx.commit()?;
+            Ok(0)
+        })?;
         Ok(())
     }
 
     /// Without the per-row FTS trigger the delete is a truncate, and the
     /// vacuum then only copies the small tables that are left.
     pub fn clear_logs(&self) -> Result<()> {
-        self.flush();
-        let mut db = self.read.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute_batch("DROP TRIGGER messages_ad; DELETE FROM messages;")?;
-        tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
-        tx.execute_batch(DELETE_TRIGGER)?;
-        tx.commit()?;
-        db.execute_batch("VACUUM")?;
+        // Readers wait: the trigger is dropped and the file rewritten under them.
+        let _reading = self.read.lock().unwrap();
+        self.write(|db| {
+            let tx = db.transaction()?;
+            tx.execute_batch("DROP TRIGGER messages_ad; DELETE FROM messages;")?;
+            tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
+            tx.execute_batch(DELETE_TRIGGER)?;
+            tx.commit()?;
+            db.execute_batch("VACUUM")?;
+            Ok(0)
+        })?;
         Ok(())
     }
 
@@ -317,16 +338,20 @@ impl Db {
 
     /// Replace the saved buffer list for a connection. `fold` case-folds names.
     pub fn save_buffers(&self, network: &str, buffers: &[SavedBuffer], fold: impl Fn(&str) -> String) -> Result<()> {
-        let mut db = self.read.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM buffers WHERE network = ?1", [network])?;
-        for b in buffers {
-            tx.execute(
-                "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![network, fold(&b.name), b.name, b.kind, b.key],
-            )?;
-        }
-        tx.commit()?;
+        let network = network.to_string();
+        let rows: Vec<(String, SavedBuffer)> = buffers.iter().map(|b| (fold(&b.name), b.clone())).collect();
+        self.write(move |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM buffers WHERE network = ?1", [&network])?;
+            for (folded, b) in &rows {
+                tx.execute(
+                    "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![network, folded, b.name, b.kind, b.key],
+                )?;
+            }
+            tx.commit()?;
+            Ok(rows.len())
+        })?;
         Ok(())
     }
 
@@ -342,14 +367,16 @@ impl Db {
     }
 
     /// Record (or with `duration_secs == 0`, drop) a host's STS policy.
+    /// Returns once it is stored, so the next `sts_policy` sees it.
     pub fn set_sts_policy(&self, host: &str, port: u16, duration_secs: i64) {
-        let db = self.read.lock().unwrap();
         let host = host.to_ascii_lowercase();
-        let res = if duration_secs <= 0 {
-            db.execute("DELETE FROM sts WHERE host = ?1", [host])
-        } else {
-            db.execute("INSERT OR REPLACE INTO sts (host, port, expires) VALUES (?1, ?2, ?3)", params![host, port, now_ms() + duration_secs * 1000])
-        };
+        let res = self.write(move |db| {
+            if duration_secs <= 0 {
+                db.execute("DELETE FROM sts WHERE host = ?1", [host])
+            } else {
+                db.execute("INSERT OR REPLACE INTO sts (host, port, expires) VALUES (?1, ?2, ?3)", params![host, port, now_ms() + duration_secs * 1000])
+            }
+        });
         if let Err(e) = res {
             log::warn!("saving STS policy failed: {e}");
         }
@@ -367,21 +394,30 @@ fn write_loop(mut db: Connection, rx: mpsc::Receiver<Write>) {
         }
         let mut acks = Vec::new();
         let mut closing = false;
-        batch.retain(|w| match w {
-            Write::Flush(ack) => {
-                acks.push(ack.clone());
-                false
+        let mut lines = Vec::new();
+        let commit = |db: &mut Connection, lines: &mut Vec<Write>| {
+            if !lines.is_empty() {
+                if let Err(e) = apply(db, std::mem::take(lines)) {
+                    log::error!("writing message log failed: {e}");
+                }
             }
-            Write::Close(ack) => {
-                acks.push(ack.clone());
-                closing = true;
-                false
+        };
+        for w in batch {
+            match w {
+                Write::Flush(ack) => acks.push(ack),
+                Write::Close(ack) => {
+                    acks.push(ack);
+                    closing = true;
+                }
+                // What was queued before a job is on disk before it runs.
+                Write::Job(job, ack) => {
+                    commit(&mut db, &mut lines);
+                    let _ = ack.send(job(&mut db));
+                }
+                w => lines.push(w),
             }
-            _ => true,
-        });
-        if let Err(e) = apply(&mut db, batch) {
-            log::error!("writing message log failed: {e}");
         }
+        commit(&mut db, &mut lines);
         if closing {
             // Closed before the acks, so the files are free once close() returns.
             drop(db);
@@ -422,7 +458,7 @@ fn apply(db: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
                 Write::Rename { network, from, to } => {
                     rename.execute(params![network, from, to])?;
                 }
-                Write::Flush(_) | Write::Close(_) => {}
+                Write::Job(..) | Write::Flush(_) | Write::Close(_) => {}
             }
         }
     }
@@ -648,6 +684,28 @@ mod tests {
         assert_eq!(db.sts_policy("irc.example").unwrap().port, 6697);
         db.set_sts_policy("irc.example", 6697, 0);
         assert!(db.sts_policy("irc.example").is_none());
+    }
+
+    #[test]
+    fn only_the_writer_thread_can_change_the_database() {
+        let dir = crate::test_util::TempDir::new();
+        for db in [Db::memory().unwrap(), Db::open(&dir.path().join("hearth.db")).unwrap()] {
+            assert!(db.read.lock().unwrap().execute("DELETE FROM sts", []).is_err(), "the read connection is read-only");
+            // Everything that changes the database still works, and in the order it was asked for.
+            log(&db, "#a", privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "queued before the delete", None));
+            db.forget_server("srv").unwrap();
+            log(&db, "#a", privmsg("2026-01-01T00:00:02.000Z", "ann", "#a", "queued after it", None));
+            let texts: Vec<_> = db.history("srv", "#a", None, 10).unwrap().iter().map(|m| m.param(1).to_string()).collect();
+            assert_eq!(texts, ["queued after it"]);
+            db.save_buffers("srv", &[SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new() }], |s| s.to_lowercase()).unwrap();
+            assert_eq!(db.buffers("srv").unwrap().len(), 1);
+            db.set_sts_policy("irc.example", 6697, 60);
+            assert!(db.sts_policy("irc.example").is_some());
+            db.clear_logs().unwrap();
+            assert!(db.history("srv", "#a", None, 10).unwrap().is_empty());
+            db.close();
+            assert!(db.clear_logs().is_err(), "a closed log reports it");
+        }
     }
 
     #[test]
