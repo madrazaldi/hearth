@@ -267,6 +267,53 @@ async fn autojoin_is_sent_in_groups_of_ten() {
     h.mgr.disconnect_all();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_away_is_marked_away_again_during_registration() {
+    let (h, mut p) = start(|_| {}).await;
+    // Not away: nothing but the usual lines.
+    p.register("draft/pre-away").await;
+    h.event(|m| m.command == "422").await;
+    h.mgr.send("t", vec!["@label=x AWAY :out to lunch".into()]).unwrap();
+    assert_eq!(p.line().await, "@label=x AWAY :out to lunch");
+
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :draft/pre-away").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :draft/pre-away").await;
+    assert_eq!(p.line().await, "AWAY :out to lunch");
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+    wait_count(&h.events, 2, |e| matches!(e, Event::Message { msg, .. } if msg.command == "422")).await;
+
+    // Coming back while the link is down is remembered too.
+    drop(p);
+    wait_event(&h.events, "the link to drop", |e| is_status(e, "t", Status::Disconnected) && matches!(e, Event::Status { error: Some(_), .. })).await;
+    h.mgr.send("t", vec!["AWAY".into()]).unwrap();
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :draft/pre-away").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :draft/pre-away").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_away_before_registration_is_not_sent_to_a_server_without_pre_away() {
+    let (h, mut p) = start(|_| {}).await;
+    p.expect("USER").await;
+    h.mgr.send("t", vec!["AWAY :early".into(), "PRIVMSG #a :still sent".into()]).unwrap();
+    assert_eq!(p.line().await, "PRIVMSG #a :still sent");
+    p.send(":srv CAP * LS :server-time").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :server-time").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
 async fn sasl_start(p: &mut Peer, ls: &str) {
     p.expect("CAP LS").await;
     p.send(&format!(":srv CAP * LS :{ls}")).await;

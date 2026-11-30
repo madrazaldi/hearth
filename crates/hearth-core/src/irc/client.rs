@@ -35,6 +35,7 @@ const WANTED_CAPS: &[&str] = &[
     "draft/message-redaction",
     "draft/metadata-2",
     "draft/multiline",
+    "draft/pre-away",
     "draft/read-marker",
     "echo-message",
     "extended-join",
@@ -124,7 +125,24 @@ enum End {
     Upgrade(u16),
 }
 
+/// What an actor remembers from one session to the next.
+#[derive(Default)]
+struct Carry {
+    /// The away message the user last set, restored with draft/pre-away.
+    away: Option<String>,
+}
+
+impl Carry {
+    /// Follow the user's AWAY commands, sent or not.
+    fn note(&mut self, line: &str) {
+        if let Some(m) = Message::parse(line).filter(|m| m.command == "AWAY") {
+            self.away = Some(m.param(0).to_string()).filter(|reason| !reason.is_empty());
+        }
+    }
+}
+
 pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emitter, manager: Weak<Manager>) {
+    let mut carry = Carry::default();
     let mut attempt: u32 = 0;
     let mut upgrade: Option<u16> = None;
     // Commands that arrive while the link is still being made; the session
@@ -133,7 +151,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
     loop {
         emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Connecting, error: None, retry_in: None });
         let mut retry = true;
-        let error = match session(&spec, upgrade, &mut rx, &mut early, &emitter, &manager).await {
+        let error = match session(&spec, upgrade, &mut rx, &mut early, &mut carry, &emitter, &manager).await {
             End::Quit => break,
             End::Reconnect => {
                 attempt = 0;
@@ -177,7 +195,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                 Cmd::History { reply, .. } => {
                     let _ = reply.send(Err("not connected".into()));
                 }
-                Cmd::Send(_) => {}
+                Cmd::Send(lines) => lines.iter().for_each(|l| carry.note(l)),
             }
         }
         if quit {
@@ -201,7 +219,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                     None | Some(Cmd::Quit(_)) => break true,
                     Some(Cmd::Reconnect) => break false,
                     Some(Cmd::History { reply, .. }) => { let _ = reply.send(Err("not connected".into())); }
-                    Some(Cmd::Send(_)) => {}
+                    Some(Cmd::Send(lines)) => lines.iter().for_each(|l| carry.note(l)),
                 },
             }
         };
@@ -293,6 +311,7 @@ type Derived = (Box<Scram>, Result<String, String>);
 
 struct State<'a> {
     spec: &'a Spec,
+    carry: &'a mut Carry,
     emitter: &'a Emitter,
     manager: &'a Weak<Manager>,
     out: mpsc::UnboundedSender<String>,
@@ -594,6 +613,12 @@ impl State<'_> {
         if let Some(netid) = &self.spec.bind {
             self.send(format!("BOUNCER BIND {netid}"));
         }
+        // Someone away stays away across a reconnect, with no moment present.
+        if self.enabled.contains("draft/pre-away") && !self.is_control() {
+            if let Some(reason) = &self.carry.away {
+                self.send(format!("AWAY :{reason}"));
+            }
+        }
         self.send("CAP END");
     }
 
@@ -634,6 +659,13 @@ impl State<'_> {
         match cmd {
             Cmd::Send(lines) => {
                 for l in lines {
+                    self.carry.note(&l);
+                    // Before registration only draft/pre-away takes an AWAY,
+                    // and then `finish_cap` sends what was noted.
+                    let pre_away = self.cap_ended && self.enabled.contains("draft/pre-away");
+                    if !self.registered && !pre_away && Message::parse(&l).is_some_and(|m| m.command == "AWAY") {
+                        continue;
+                    }
                     self.log_outgoing(&l);
                     if is_quit(&l) {
                         self.user_quit = true;
@@ -1189,6 +1221,7 @@ async fn session(
     upgrade: Option<u16>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     early: &mut Vec<Cmd>,
+    carry: &mut Carry,
     emitter: &Emitter,
     manager: &Weak<Manager>,
 ) -> End {
@@ -1242,6 +1275,7 @@ async fn session(
     let nick = if s.nick.trim().is_empty() { "hearth".to_string() } else { s.nick.trim().to_string() };
     let mut st = State {
         spec,
+        carry,
         emitter,
         manager,
         out: out_tx,

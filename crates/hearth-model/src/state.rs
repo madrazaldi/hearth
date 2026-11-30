@@ -929,9 +929,8 @@ impl App {
         for c in self.conns.values_mut() {
             if c.auto_away {
                 c.auto_away = false;
-                if c.away && c.status == ConnStatus::Connected {
-                    c.send("AWAY");
-                }
+                // Offline too: the engine remembers it for the next registration.
+                c.send("AWAY");
             }
         }
     }
@@ -1539,7 +1538,12 @@ impl App {
 
     fn on_connected(&mut self, conn: &mut Conn) {
         conn.error = None;
-        conn.auto_away = false;
+        // A new session starts out present, unless the engine restored the
+        // away message (draft/pre-away), which the server confirms with 306.
+        conn.away = false;
+        if !conn.has("draft/pre-away") {
+            conn.auto_away = false;
+        }
         self.maybe_restore_active(conn, "");
         if self.active.is_none() {
             self.open_in(conn, "");
