@@ -58,6 +58,20 @@ CREATE TABLE IF NOT EXISTS sts (
 );
 ";
 
+/// The log holds private conversations: readable by its owner only.
+fn private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let made = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path);
+        if let Err(e) = made.and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600))) {
+            log::warn!("could not restrict {}: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn schema() -> String {
     format!("{SCHEMA}{DELETE_TRIGGER}")
 }
@@ -137,9 +151,18 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        private(path);
         let writer = Connection::open(path)?;
         writer.execute_batch(&schema())?;
         let read = Connection::open(path)?;
+        // The journal files take the database's mode when SQLite creates them; ones from an older build keep theirs.
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.as_os_str().to_owned();
+            side.push(suffix);
+            if Path::new(&side).exists() {
+                private(Path::new(&side));
+            }
+        }
         Ok(Self::with(writer, read))
     }
 
@@ -507,6 +530,23 @@ mod tests {
 
     fn log(db: &Db, target: &str, msg: Message) {
         db.log(LogEntry { network: "srv".into(), target: target.into(), msg });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_database_files_are_private_even_when_an_older_build_left_them_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_util::TempDir::new();
+        let path = dir.path().join("hearth.db");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let db = Db::open(&path).unwrap();
+        log(&db, "#a", privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "hello", None));
+        db.flush();
+        for name in ["hearth.db", "hearth.db-wal", "hearth.db-shm"] {
+            let mode = std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
     }
 
     #[test]

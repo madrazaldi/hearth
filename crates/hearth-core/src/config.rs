@@ -105,8 +105,8 @@ impl Store {
 
     /// Load the config and fill in secrets from the keychain, migrating any
     /// that are still stored in the file.
-    pub fn load(&self) -> Config {
-        let mut config = self.read();
+    pub fn load(&self) -> Result<Config> {
+        let mut config = self.read()?;
         let mut migrated = false;
         for s in &mut config.servers {
             migrated |= secrets::load(self.keychain.as_ref(), s);
@@ -116,17 +116,19 @@ impl Store {
                 log::error!("could not rewrite config after moving secrets to the keychain: {e}");
             }
         }
-        config
+        Ok(config)
     }
 
-    fn read(&self) -> Config {
+    fn read(&self) -> Result<Config> {
         match std::fs::read_to_string(&self.path) {
-            Ok(s) => parse(&s).unwrap_or_else(|e| {
+            Ok(s) => Ok(parse(&s).unwrap_or_else(|e| {
                 log::error!("config at {} is invalid ({e}); starting fresh", self.path.display());
                 let _ = std::fs::copy(&self.path, self.path.with_extension("json.bak"));
                 Config::default()
-            }),
-            Err(_) => Config::default(),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            // Starting fresh would overwrite a config that is only unreadable right now.
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
         }
     }
 
@@ -229,7 +231,7 @@ mod tests {
     #[test]
     fn a_missing_file_loads_as_an_empty_config() {
         let dir = TempDir::new();
-        let config = store(&dir).0.load();
+        let config = store(&dir).0.load().unwrap();
         assert!(config.servers.is_empty());
         assert_eq!(config.settings, json!({}));
     }
@@ -238,13 +240,13 @@ mod tests {
     fn missing_fields_take_their_defaults() {
         let dir = TempDir::new();
         write(&dir, json!({"servers": [{"id": "a", "host": "irc.example", "nick": "me"}]}));
-        let s = store(&dir).0.load().servers.remove(0);
+        let s = store(&dir).0.load().unwrap().servers.remove(0);
         assert_eq!((s.id.as_str(), s.host.as_str(), s.nick.as_str()), ("a", "irc.example", "me"));
         assert_eq!((s.port, s.tls, s.autoconnect, s.websocket_path.as_str()), (6697, true, true, "/"));
         assert_eq!(s.sasl, SaslMechanism::None);
         // A null counts as missing.
         write(&dir, json!({"servers": [{"id": "a", "port": null, "tls": null}], "settings": null}));
-        let c = store(&dir).0.load();
+        let c = store(&dir).0.load().unwrap();
         assert_eq!((c.servers[0].port, c.servers[0].tls), (6697, true));
         assert_eq!(c.settings, json!({}));
     }
@@ -273,7 +275,7 @@ mod tests {
                 "settings": {"theme": "dark"}
             }),
         );
-        let c = store(&dir).0.load();
+        let c = store(&dir).0.load().unwrap();
         assert_eq!((c.servers[0].sasl_username.as_str(), c.servers[0].sasl.clone()), ("acct", SaslMechanism::Plain));
         assert_eq!(c.settings, json!({"theme": "dark"}));
         // And what is written has the same keys, with none of ours.
@@ -344,14 +346,14 @@ mod tests {
         let dir = TempDir::new();
         write(&dir, json!({"servers": [{"id": "a", "host": "h", "nick": "n", "password": "pw", "saslPassword": "sp"}], "settings": {}}));
         let (store, vault) = store(&dir);
-        let c = store.load();
+        let c = store.load().unwrap();
         assert_eq!(c.servers[0].password, "pw", "still usable in memory");
         assert_eq!(vault.get(secrets::SERVICE, "a:password").unwrap().as_deref(), Some("pw"));
         assert_eq!(vault.get(secrets::SERVICE, "a:sasl").unwrap().as_deref(), Some("sp"));
         let f = file(&dir);
         assert_eq!((f["servers"][0]["password"].as_str(), f["servers"][0]["saslPassword"].as_str()), (Some(""), Some("")));
         // A fresh load reads them back from the keychain.
-        let again = Store::new(dir.path(), vault).load();
+        let again = Store::new(dir.path(), vault).load().unwrap();
         assert_eq!((again.servers[0].password.as_str(), again.servers[0].sasl_password.as_str()), ("pw", "sp"));
     }
 
@@ -359,7 +361,7 @@ mod tests {
     fn without_a_keychain_the_secrets_stay_in_the_file() {
         let dir = TempDir::new();
         write(&dir, json!({"servers": [{"id": "a", "host": "h", "nick": "n", "password": "pw"}], "settings": {}}));
-        let c = Store::new(dir.path(), Arc::new(Broken)).load();
+        let c = Store::new(dir.path(), Arc::new(Broken)).load().unwrap();
         assert_eq!(c.servers[0].password, "pw");
         assert_eq!(file(&dir)["servers"][0]["password"], "pw");
     }
@@ -368,7 +370,7 @@ mod tests {
     fn an_invalid_file_is_backed_up_and_replaced_by_an_empty_config() {
         let dir = TempDir::new();
         std::fs::write(dir.path().join("config.json"), "{ not json").unwrap();
-        let c = store(&dir).0.load();
+        let c = store(&dir).0.load().unwrap();
         assert!(c.servers.is_empty());
         assert_eq!(std::fs::read_to_string(dir.path().join("config.json.bak")).unwrap(), "{ not json");
     }
@@ -377,6 +379,14 @@ mod tests {
     fn settings_that_are_not_an_object_become_one() {
         let dir = TempDir::new();
         write(&dir, json!({"servers": [], "settings": [1, 2]}));
-        assert_eq!(store(&dir).0.load().settings, json!({}));
+        assert_eq!(store(&dir).0.load().unwrap().settings, json!({}));
+    }
+
+    #[test]
+    fn an_unreadable_config_is_an_error_rather_than_an_empty_one() {
+        let dir = TempDir::new();
+        // A directory where the file belongs: it exists but cannot be read.
+        std::fs::create_dir(dir.path().join("config.json")).unwrap();
+        assert!(store(&dir).0.load().is_err());
     }
 }

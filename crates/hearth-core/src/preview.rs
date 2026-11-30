@@ -691,7 +691,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // By byte: the twelfth one can be inside a multibyte character.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -729,6 +730,13 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entities_next_to_multibyte_text_decode_without_splitting_a_character() {
+        // The twelfth byte after the `&` falls inside the snowman.
+        assert_eq!(decode_entities("&123456789\u{2603}\u{2603};"), "&123456789\u{2603}\u{2603};");
+        assert_eq!(decode_entities("caf\u{e9} &amp; \u{2603}&#233;&nope; &"), "caf\u{e9} & \u{2603}\u{e9}&nope; &");
+    }
 
     #[test]
     fn extracts_open_graph() {

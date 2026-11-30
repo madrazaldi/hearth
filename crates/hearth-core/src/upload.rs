@@ -3,6 +3,11 @@
 
 use crate::config::ServerConfig;
 use anyhow::{anyhow, Context, Result};
+use std::time::Duration;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the endpoint may go without answering; a large file takes as long as it takes to send.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_type: &str, body: Vec<u8>) -> Result<String> {
     let (user, pass) = if !server.sasl_password.is_empty() {
@@ -11,10 +16,23 @@ pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_ty
     } else {
         (server.username.clone(), server.password.clone())
     };
+    // The endpoint comes from the server (ISUPPORT), so it is checked before it gets the credentials.
+    let endpoint = reqwest::Url::parse(url).context("the server's upload address is not a URL")?;
+    match endpoint.scheme() {
+        "https" => {}
+        "http" if pass.is_empty() || !server.tls => {}
+        "http" => return Err(anyhow!("the server's upload address is not encrypted, so your password was not sent to it")),
+        other => return Err(anyhow!("the server's upload address uses {other}, which is not supported")),
+    }
     let safe_name: String = filename.chars().filter(|c| !c.is_control() && *c != '"').collect();
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(server.accept_invalid_certs).redirect(reqwest::redirect::Policy::none()).build()?;
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(server.accept_invalid_certs)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT)
+        .build()?;
     let mut req = client
-        .post(url)
+        .post(endpoint.clone())
         .header("Content-Type", if content_type.is_empty() { "application/octet-stream" } else { content_type })
         .header("Content-Disposition", format!("attachment; filename=\"{safe_name}\""))
         .body(body);
@@ -28,8 +46,7 @@ pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_ty
         return Err(anyhow!("upload rejected ({status}): {}", text.trim()));
     }
     let location = resp.headers().get("Location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("server did not return a file URL"))?;
-    let base = reqwest::Url::parse(url)?;
-    Ok(base.join(location)?.to_string())
+    Ok(endpoint.join(location)?.to_string())
 }
 
 pub fn guess_type(name: &str) -> &'static str {
@@ -133,7 +150,26 @@ mod tests {
     const CREATED: &str = "HTTP/1.1 201 Created\r\nLocation: /files/abc.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     fn cfg() -> ServerConfig {
-        ServerConfig { id: "s".into(), nick: "ember".into(), ..Default::default() }
+        ServerConfig { id: "s".into(), nick: "ember".into(), tls: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_password_is_not_sent_to_a_plaintext_endpoint_of_a_tls_server() {
+        let (url, seen) = host(CREATED).await;
+        let tls = ServerConfig { tls: true, sasl_password: "pw".into(), ..cfg() };
+        let err = upload(&tls, &url, "a", "", vec![]).await.unwrap_err();
+        assert!(err.to_string().contains("not encrypted"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+        // Without a password there is nothing to protect.
+        upload(&ServerConfig { tls: true, ..cfg() }, &url, "a", "", vec![]).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_http_endpoints_are_used() {
+        let err = upload(&cfg(), "file:///etc/passwd", "a", "", vec![]).await.unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+        assert!(upload(&cfg(), "not a url", "a", "", vec![]).await.is_err());
     }
 
     #[tokio::test]

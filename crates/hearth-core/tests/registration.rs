@@ -57,9 +57,33 @@ async fn opening_lines_carry_pass_and_user() {
     })
     .await;
     assert_eq!(p.line().await, "CAP LS 302");
+    // In plaintext the password waits to hear whether the server wants TLS (STS).
+    assert!(p.try_line(ms(200)).await.is_none(), "the password went out before the capability list came");
+    p.send(":srv CAP * LS :server-time").await;
     assert_eq!(p.line().await, "PASS serverpw");
     assert_eq!(p.line().await, "NICK me");
     assert_eq!(p.line().await, "USER ident 0 * :Real Name");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_password_registration_does_not_wait_for_the_capability_list() {
+    let (h, mut p) = start(|_| {}).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    assert_eq!(p.line().await, "NICK me");
+    assert!(p.line().await.starts_with("USER "));
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_cap_still_gets_the_password() {
+    let (h, mut p) = start(|s| s.password = "serverpw".into()).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    p.send(":srv NOTICE * :*** Looking up your hostname").await;
+    assert!(p.try_line(ms(200)).await.is_none(), "a notice says nothing about capabilities");
+    p.send(":srv 421 * CAP :Unknown command").await;
+    assert_eq!(p.line().await, "PASS serverpw");
+    assert_eq!(p.line().await, "NICK me");
     h.mgr.disconnect_all();
 }
 

@@ -182,6 +182,44 @@ async fn registration_times_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pong_is_not_held_up_by_lines_waiting_on_the_pacing() {
+    let _clock = hold_clock();
+    let d = Direct::start(|_| {}, None).await;
+    let mut p = Peer::accept(&d.listener).await;
+    p.register("").await;
+    d.handled("422").await;
+    advance(secs(10), secs(5)).await;
+
+    let lines: Vec<String> = (0..40).map(|i| format!("PRIVMSG #a :{i}")).collect();
+    d.tx.send(Cmd::Send(lines)).unwrap();
+    for i in 0..8 {
+        assert_eq!(p.line().await, format!("PRIVMSG #a :{i}"));
+    }
+    // 32 lines are queued, 13 seconds of pacing. The PONG goes out now, with no time passing.
+    p.send("PING :lag").await;
+    assert_eq!(p.line().await, "PONG lag");
+    assert_eq!(d.backlog.load(Ordering::Relaxed), 32);
+    // The queue carries on in order afterwards.
+    advance(ms(400), ms(400)).await;
+    assert_eq!(p.line().await, "PRIVMSG #a :8");
+    d.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_server_gets_the_held_password_after_five_seconds() {
+    let _clock = hold_clock();
+    let d = Direct::start(|s| s.password = "serverpw".into(), None).await;
+    let mut p = Peer::accept(&d.listener).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    advance(ms(4900), ms(700)).await;
+    assert!(p.try_line(ms(50)).await.is_none(), "sent too early");
+    advance(ms(200), ms(100)).await;
+    assert_eq!(p.line().await, "PASS serverpw");
+    assert_eq!(p.line().await, "NICK me");
+    d.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn direct_connections_are_paced() {
     let _clock = hold_clock();
     let d = Direct::start(|_| {}, None).await;

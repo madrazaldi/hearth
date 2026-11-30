@@ -298,6 +298,9 @@ struct State<'a> {
     sts_upgrade: Option<u16>,
     /// The user sent QUIT themselves: the link closing is expected.
     user_quit: bool,
+    urgent: mpsc::UnboundedSender<String>,
+    /// Registration lines waiting for the server's capability list.
+    held: Vec<String>,
 }
 
 impl State<'_> {
@@ -305,6 +308,22 @@ impl State<'_> {
         self.spec.backlog.fetch_add(1, Ordering::Relaxed);
         if self.out.send(line.into()).is_err() {
             self.spec.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Like [`State::send`], ahead of everything queued and unpaced: a PONG
+    /// stuck behind a long paste is a ping timeout.
+    fn send_now(&self, line: impl Into<String>) {
+        self.spec.backlog.fetch_add(1, Ordering::Relaxed);
+        if self.urgent.send(line.into()).is_err() {
+            self.spec.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Send the PASS, NICK and USER that were held back (see `session`).
+    fn release_registration(&mut self) {
+        for line in std::mem::take(&mut self.held) {
+            self.send(line);
         }
     }
 
@@ -546,11 +565,11 @@ impl State<'_> {
                 None
             }
             Cmd::Quit(reason) => {
-                self.send(format!("QUIT :{}", reason.unwrap_or_else(|| "Hearth".into())));
+                self.send_now(format!("QUIT :{}", reason.unwrap_or_else(|| "Hearth".into())));
                 Some(End::Quit)
             }
             Cmd::Reconnect => {
-                self.send("QUIT :Reconnecting");
+                self.send_now("QUIT :Reconnecting");
                 Some(End::Reconnect)
             }
         }
@@ -601,8 +620,12 @@ impl State<'_> {
             }
         }
 
+        // A server without CAP answers the LS with an error instead of a list.
+        if !self.held.is_empty() && !matches!(msg.command.as_str(), "CAP" | "NOTICE" | "PING") {
+            self.release_registration();
+        }
         match msg.command.as_str() {
-            "PING" => self.send(Message::new("PONG", &msg.params.iter().map(String::as_str).collect::<Vec<_>>()).serialize()),
+            "PING" => self.send_now(Message::new("PONG", &msg.params.iter().map(String::as_str).collect::<Vec<_>>()).serialize()),
             "CAP" => {
                 if self.handle_cap(&msg) {
                     return Err(anyhow!("upgrading to TLS as required by the server's STS policy"));
@@ -741,6 +764,7 @@ impl State<'_> {
                 if self.check_sts() {
                     return true;
                 }
+                self.release_registration();
                 let offered: Vec<String> = self.available.keys().cloned().collect();
                 self.request_caps(offered.into_iter());
                 self.maybe_end_cap();
@@ -888,8 +912,9 @@ impl State<'_> {
                 }
                 let statusmsg = self.isupport.get("STATUSMSG").map(String::as_str).unwrap_or("");
                 let mut t = target;
-                while t.len() > 1 && statusmsg.contains(&t[..1]) && self.is_channel(&t[1..]) {
-                    t = &t[1..];
+                // By character: a target can start with a multibyte one.
+                while let Some(rest) = t.chars().next().filter(|c| statusmsg.contains(*c)).map(|c| &t[c.len_utf8()..]).filter(|rest| self.is_channel(rest)) {
+                    t = rest;
                 }
                 if t.is_empty() || t == "*" {
                     return None;
@@ -1089,10 +1114,11 @@ async fn session(
     emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Registering, error: None, retry_in: None });
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<String>();
     let throttle = spec.bind.is_none() && !s.websocket;
     spec.backlog.store(0, Ordering::Relaxed);
     let stop = Arc::new(Notify::new());
-    let mut writer_task = tokio::spawn(write_loop(writer, out_rx, throttle, spec.backlog.clone(), stop.clone()));
+    let mut writer_task = tokio::spawn(write_loop(writer, out_rx, urgent_rx, throttle, spec.backlog.clone(), stop.clone()));
 
     let nick = if s.nick.trim().is_empty() { "hearth".to_string() } else { s.nick.trim().to_string() };
     let mut st = State {
@@ -1122,16 +1148,27 @@ async fn session(
         sasl_fell_back: false,
         sts_upgrade: None,
         user_quit: false,
+        urgent: urgent_tx,
+        held: Vec::new(),
     };
 
     st.send("CAP LS 302");
-    if !s.password.is_empty() {
-        st.send(format!("PASS {}", s.password));
-    }
     let username = if s.username.trim().is_empty() { nick.clone() } else { s.username.trim().to_string() };
     let realname = if s.realname.trim().is_empty() { nick.clone() } else { s.realname.trim().to_string() };
-    st.send(format!("NICK {nick}"));
-    st.send(Message::new("USER", &[&username, "0", "*", &realname]).serialize());
+    if !s.password.is_empty() {
+        st.held.push(format!("PASS {}", s.password));
+    }
+    st.held.push(format!("NICK {nick}"));
+    st.held.push(Message::new("USER", &[&username, "0", "*", &realname]).serialize());
+    // In plaintext the password waits for the capability list: a server with
+    // an STS policy is reconnected to over TLS before the password is sent.
+    let hold = !tls && !s.websocket && !s.password.is_empty();
+    if !hold {
+        st.release_registration();
+    }
+    // A server that ignores CAP gets the registration anyway.
+    let held_too_long = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(held_too_long);
 
     let started = Instant::now();
     let mut last_rx = Instant::now();
@@ -1171,6 +1208,7 @@ async fn session(
                 None => break End::Quit,
                 Some(cmd) => ended = st.command(cmd),
             },
+            _ = &mut held_too_long, if !st.held.is_empty() => st.release_registration(),
             _ = tick.tick() => {
                 let idle = last_rx.elapsed();
                 if !st.registered && started.elapsed() > Duration::from_secs(60) {
@@ -1181,7 +1219,7 @@ async fn session(
                 }
                 if !pinged && idle > Duration::from_secs(90) {
                     pinged = true;
-                    st.send("PING :hearth");
+                    st.send_now("PING :hearth");
                 }
             },
             res = &mut writer_task => {
@@ -1220,6 +1258,7 @@ async fn session(
 async fn write_loop(
     mut writer: LineWriter,
     mut rx: mpsc::UnboundedReceiver<String>,
+    mut urgent: mpsc::UnboundedReceiver<String>,
     throttle: bool,
     backlog: Arc<AtomicUsize>,
     stop: Arc<Notify>,
@@ -1228,24 +1267,40 @@ async fn write_loop(
     let mut tokens: f64 = 8.0;
     let mut last = Instant::now();
     let result = loop {
-        let line = tokio::select! {
+        let (line, paced) = tokio::select! {
             biased;
             _ = stop.notified() => break Ok(()),
+            Some(line) = urgent.recv() => (line, false),
             line = rx.recv() => match line {
-                Some(line) => line,
+                Some(line) => (line, throttle),
                 None => break Ok(()),
             },
         };
-        if throttle {
+        if paced {
             let now = Instant::now();
             tokens = (tokens + now.duration_since(last).as_secs_f64() / 0.4).min(8.0);
             last = now;
             if tokens < 1.0 {
                 let wait = (1.0 - tokens) * 0.4;
-                tokio::select! {
-                    biased;
-                    _ = stop.notified() => break Ok(()),
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                let wait = tokio::time::sleep(Duration::from_secs_f64(wait));
+                tokio::pin!(wait);
+                // Urgent lines go out while a paced one waits its turn.
+                let stopped = loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.notified() => break Some(Ok(())),
+                        Some(first) = urgent.recv() => {
+                            let sent = writer.send_line(&first).await;
+                            backlog.fetch_sub(1, Ordering::Relaxed);
+                            if sent.is_err() || is_quit(&first) {
+                                break Some(sent);
+                            }
+                        }
+                        _ = &mut wait => break None,
+                    }
+                };
+                if let Some(result) = stopped {
+                    break result;
                 }
                 tokens = 1.0;
                 last = Instant::now();

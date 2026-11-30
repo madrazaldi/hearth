@@ -105,7 +105,7 @@ impl Core {
         sink: impl Fn(&[Event]) + Send + 'static,
     ) -> anyhow::Result<Core> {
         let store = Store::new(config_dir, keychain.clone());
-        let config = store.load();
+        let config = store.load()?;
         let db = Arc::new(Db::open(&data_dir.join("hearth.db"))?);
         let inner = Inner {
             store,
