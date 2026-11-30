@@ -273,6 +273,7 @@ impl Db {
         Ok(rows.filter_map(|r| r.ok()).filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
     }
 
+<<<<<<< HEAD
     /// A page of a buffer's log, oldest first, as (time, row id, message):
     /// the `limit` messages after the position `after`, or the first ones.
     /// Paging by position reaches every row, however many share a time.
@@ -284,6 +285,16 @@ impl Db {
         let rows =
             stmt.query_map(params![network, target, time, id, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|(time, id, raw)| Some((time, id, serde_json::from_str(&raw).ok()?))).collect())
+=======
+    /// When (ms) the newest logged message on `network` was sent, leaving
+    /// out any dated after `latest`.
+    pub fn last_time(&self, network: &str, latest: i64) -> Option<i64> {
+        self.flush();
+        let db = self.read.lock().unwrap();
+        db.query_row("SELECT MAX(time) FROM messages WHERE network = ?1 AND time <= ?2", params![network, latest], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+>>>>>>> t3/connection-protocol-resilience
     }
 
     /// Search the log, newest first.
@@ -704,6 +715,18 @@ mod tests {
         // Filters alone list everything they match; no filters at all, nothing.
         assert_eq!(texts(SearchQuery { from: Some("ann".into()), target: Some("#b".into()), ..text("") }), ["unrelated", "deploy three"]);
         assert!(texts(text("")).is_empty());
+    }
+
+    #[test]
+    fn the_newest_time_is_per_network() {
+        let db = Db::memory().unwrap();
+        assert_eq!(db.last_time("srv", i64::MAX), None);
+        log(&db, "#a", privmsg("2026-01-01T00:00:05.250Z", "ann", "#a", "newest", None));
+        log(&db, "#b", privmsg("2026-01-01T00:00:01.000Z", "bob", "#b", "older", None));
+        db.log(LogEntry { network: "other".into(), target: "#a".into(), msg: privmsg("2026-02-01T00:00:00.000Z", "cat", "#a", "elsewhere", None) });
+        assert_eq!(db.last_time("srv", i64::MAX), parse_ms("2026-01-01T00:00:05.250Z"));
+        assert_eq!(db.last_time("srv", parse_ms("2026-01-01T00:00:02.000Z").unwrap()), parse_ms("2026-01-01T00:00:01.000Z"));
+        assert_eq!(db.last_time("none", i64::MAX), None);
     }
 
     #[test]

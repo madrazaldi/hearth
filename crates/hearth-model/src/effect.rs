@@ -54,6 +54,8 @@ pub enum Effect {
     Disconnect { server: String, reason: Option<String> },
     /// `Core::reconnect(server)`.
     Reconnect { server: String },
+    /// `Core::reconnect_all()`.
+    ReconnectAll,
     /// `Core::reset()`: forget every connection (sent once at startup).
     Reset,
     /// `Core::delete_server(id)`.

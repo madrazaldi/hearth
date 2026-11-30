@@ -89,6 +89,51 @@ async fn backoff_is_capped_at_two_minutes() {
     d.quit().await;
 }
 
+#[test]
+fn jitter_only_ever_lengthens_the_backoff_by_up_to_a_quarter() {
+    use hearth_core::irc::client::{backoff, backoff_secs};
+    for attempt in 1..=10 {
+        let base = backoff_secs(attempt) * 1000;
+        assert_eq!(backoff(attempt, 0.0), ms(base));
+        assert_eq!(backoff(attempt, 0.5), ms(base + base / 8));
+        assert_eq!(backoff(attempt, 1.0), ms(base + base / 4));
+        assert_eq!(backoff(attempt, 7.0), ms(base + base / 4), "out of range is clamped");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jittered_retries_wait_the_backoff_and_at_most_a_quarter_more() {
+    let _clock = hold_clock();
+    // Several connections, as the app makes them: with jitter.
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        let d = Direct::start_with(|_| {}, None, true).await;
+        drop(Peer::accept(&d.listener).await);
+        disconnected(&d, 1).await;
+        // Never before the 2s of the plain backoff...
+        advance(ms(1990), ms(995)).await;
+        assert!(Peer::try_accept(&d.listener, ms(50)).await.is_none(), "reconnected before 2s");
+        // ...and by 2.5s at the latest.
+        let mut waited = 1990;
+        let peer = loop {
+            advance(ms(25), ms(25)).await;
+            waited += 25;
+            if let Some(p) = Peer::try_accept(&d.listener, ms(15)).await {
+                break p;
+            }
+            assert!(waited <= 2515, "still not back after {waited}ms");
+        };
+        waits.push(waited);
+        // The countdown shown is the wait, rounded up.
+        assert!(matches!(retry_delays(&d.events)[0], Some(2 | 3)));
+        drop(peer);
+        d.quit().await;
+    }
+    waits.sort();
+    waits.dedup();
+    assert!(waits.len() > 1, "six connections all waited {waits:?}ms");
+}
+
 #[tokio::test(start_paused = true)]
 async fn quit_during_backoff_stops_the_actor() {
     let _clock = hold_clock();
@@ -101,6 +146,32 @@ async fn quit_during_backoff_stops_the_actor() {
     d.tx.send(Cmd::History { kind: hearth_core::irc::client::HistoryKind::Messages, target: "#a".into(), line: "CHATHISTORY LATEST #a * 10".into(), reply })
         .unwrap();
     assert_eq!(must("history reply", rx).await.unwrap().unwrap_err(), "not connected");
+    d.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_login_is_not_retried_until_asked() {
+    let _clock = hold_clock();
+    let d = Direct::start(
+        |s| {
+            s.sasl = hearth_core::config::SaslMechanism::Plain;
+            s.sasl_password = "pw".into();
+            s.sasl_required = true;
+        },
+        None,
+    )
+    .await;
+    let mut p = Peer::accept(&d.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :").await;
+    assert_eq!(p.closed().await.last().map(String::as_str), Some("QUIT :SASL authentication required"));
+    assert!(disconnected(&d, 1).await.unwrap().contains("does not offer SASL"));
+    assert_eq!(retry_delays(&d.events), vec![None]);
+    // However long it waits, it does not try again by itself.
+    advance(secs(600), secs(30)).await;
+    assert!(Peer::try_accept(&d.listener, ms(100)).await.is_none(), "retried");
+    d.tx.send(Cmd::Reconnect).unwrap();
+    Peer::accept(&d.listener).await;
     d.quit().await;
 }
 
@@ -127,32 +198,57 @@ async fn manual_reconnect_skips_the_backoff() {
     d.quit().await;
 }
 
+/// The lag reported in the `nth` Lag event.
+async fn lag(d: &Direct, nth: usize) -> u64 {
+    let evs = wait_count(&d.events, nth, |e| matches!(e, Event::Lag { .. })).await;
+    match &evs[nth - 1] {
+        Event::Lag { ms, .. } => *ms,
+        _ => unreachable!(),
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn keepalive_pings_and_times_out() {
+async fn keepalive_pings_measure_lag_and_time_out() {
     let _clock = hold_clock();
     let d = Direct::start(|_| {}, None).await;
     let mut p = Peer::accept(&d.listener).await;
     p.register("").await;
     d.handled("422").await;
 
-    // Silence for more than 90s draws a PING (checked every 15s).
-    advance(secs(90), secs(15)).await;
+    // A PING goes out every 30s (checked every 5s), busy link or not.
+    advance(secs(25), secs(5)).await;
+    p.send(":ann!a@h PRIVMSG #a :chatter").await;
+    d.handled("PRIVMSG").await;
     assert!(p.try_line(ms(100)).await.is_none(), "pinged too early");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert_eq!(p.line().await, "PING :hearth");
 
-    // Any traffic counts as an answer and keeps the link up.
+    // Its answer gives the lag. Someone else's PONG does not.
+    advance(ms(350), ms(50)).await;
+    p.send(":srv PONG srv :other").await;
     p.send(":srv PONG srv :hearth").await;
-    d.handled("PONG").await;
-    advance(secs(90), secs(15)).await;
+    assert_eq!(lag(&d, 1).await, 350);
+    p.send(":srv PONG srv :hearth").await;
+    p.assert_quiet().await;
+    assert_eq!(count(&d.events, |e| matches!(e, Event::Lag { .. })), 1, "an unasked PONG measures nothing");
+
+    // The next one follows 30s after the last.
+    advance(ms(24_650), secs(5)).await;
     assert!(p.try_line(ms(100)).await.is_none(), "pinged too early after PONG");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert_eq!(p.line().await, "PING :hearth");
 
-    // No answer at all: the link is dropped once 150s have passed.
-    advance(secs(45), secs(15)).await;
+    // Any traffic shows the link is alive, even with no PONG; it is pinged again.
+    advance(secs(10), secs(5)).await;
+    p.send(":ann!a@h PRIVMSG #a :still here").await;
+    wait_count(&d.events, 2, |e| matches!(e, Event::Message { msg, .. } if msg.command == "PRIVMSG")).await;
+    advance(secs(20), secs(5)).await;
+    assert_eq!(p.line().await, "PING :hearth");
+
+    // Silence: the link is dropped 20s after the PING, 50s after it was last heard.
+    advance(secs(15), secs(5)).await;
     assert!(p.try_line(ms(100)).await.is_none(), "gave up too early");
-    advance(secs(15), secs(15)).await;
+    advance(secs(5), secs(5)).await;
     assert!(p.closed().await.is_empty());
     assert_eq!(disconnected(&d, 1).await.as_deref(), Some("ping timeout"));
 

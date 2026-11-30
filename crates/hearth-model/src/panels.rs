@@ -294,9 +294,15 @@ pub struct SidebarNode {
     pub initial: String,
 }
 
+/// Lag below this is not worth a label.
+const LAG_SHOWN_MS: u64 = 2000;
+
 pub fn status_label(c: &Conn, now: i64) -> String {
     match c.status {
-        ConnStatus::Connected => String::new(),
+        ConnStatus::Connected => match c.lag_ms {
+            Some(ms) if ms >= LAG_SHOWN_MS => format!("lag {}s", (ms as f64 / 1000.0).round() as u64),
+            _ => String::new(),
+        },
         ConnStatus::Disconnected if c.retry_at > 0 => format!("retrying in {}s", ((c.retry_at - now) as f64 / 1000.0).round().max(0.0) as i64),
         ConnStatus::Disconnected => "offline".into(),
         _ => "connecting".into(),

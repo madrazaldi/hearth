@@ -932,9 +932,8 @@ impl App {
         for c in self.conns.values_mut() {
             if c.auto_away {
                 c.auto_away = false;
-                if c.away && c.status == ConnStatus::Connected {
-                    c.send("AWAY");
-                }
+                // Offline too: the engine remembers it for the next registration.
+                c.send("AWAY");
             }
         }
     }
@@ -1462,6 +1461,7 @@ impl App {
             | IrcEvent::Registered { conn, .. }
             | IrcEvent::Caps { conn, .. }
             | IrcEvent::Isupport { conn, .. }
+            | IrcEvent::Lag { conn, .. }
             | IrcEvent::Message { conn, .. } => {
                 let ev = ev.clone();
                 self.with_conn(conn, |app, c| app.handle_conn_event(c, ev));
@@ -1474,6 +1474,7 @@ impl App {
             IrcEvent::Status { status, error, retry_in, .. } => {
                 let was = conn.status;
                 conn.status = status;
+                conn.lag_ms = None;
                 conn.error = error.clone();
                 conn.retry_at = match retry_in {
                     Some(s) if s > 0 => self.now() + s as i64 * 1000,
@@ -1519,6 +1520,7 @@ impl App {
                 conn.set_isupport(isupport);
                 self.refresh_name_in(conn);
             }
+            IrcEvent::Lag { ms, .. } => conn.lag_ms = Some(ms),
             IrcEvent::Message { msg, .. } => {
                 let bouncer = msg.command == "BOUNCER";
                 crate::incoming::handle_message(self, conn, &msg);
@@ -1553,7 +1555,12 @@ impl App {
 
     fn on_connected(&mut self, conn: &mut Conn) {
         conn.error = None;
-        conn.auto_away = false;
+        // A new session starts out present, unless the engine restored the
+        // away message (draft/pre-away), which the server confirms with 306.
+        conn.away = false;
+        if !conn.has("draft/pre-away") {
+            conn.auto_away = false;
+        }
         self.maybe_restore_active(conn, "");
         if self.active.is_none() {
             self.open_in(conn, "");

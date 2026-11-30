@@ -362,4 +362,14 @@ fn export_names_the_file_after_the_network_and_the_buffer() {
     let network = app.conn(CONN).unwrap().name().to_string();
     assert_eq!(name, format!("{network}-#a"));
     assert_eq!(title, format!("#a on {network}"));
+
+#[test]
+fn reconnect_takes_this_server_or_all_of_them() {
+    use crate::Effect;
+    let mut app = in_channel(&[]);
+    app.take_effects();
+    assert!(run(&mut app, "/reconnect"));
+    assert!(matches!(app.take_effects().as_slice(), [Effect::Reconnect { server }] if server == CONN));
+    assert!(run(&mut app, "/reconnect ALL"));
+    assert!(matches!(app.take_effects().as_slice(), [Effect::ReconnectAll]));
 }

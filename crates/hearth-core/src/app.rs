@@ -263,6 +263,12 @@ impl Core {
         self.inner.irc.reconnect(server);
     }
 
+    /// Restarts every connection, waiting out no backoff. For when the
+    /// machine wakes or the network changes.
+    pub fn reconnect_all(&self) {
+        self.inner.irc.reconnect_all();
+    }
+
     /// Called when the UI (re)loads: drop every live connection so the
     /// app rebuilds its state from a clean registration burst.
     pub fn reset(&self) {
