@@ -86,6 +86,8 @@ pub struct Settings {
     pub sidebar_width: u32,
     /// Keep a local copy of messages (offline scrollback and search).
     pub store_logs: bool,
+    /// Delete saved messages older than this many days; 0 keeps everything.
+    pub log_retention_days: u32,
     /// Fetch link and image previews (through the backend).
     pub link_previews: bool,
     /// Fetch avatars people set with draft/metadata-2.
@@ -131,6 +133,7 @@ impl Default for Settings {
             show_typing: true,
             sidebar_width: 248,
             store_logs: true,
+            log_retention_days: 0,
             link_previews: false,
             load_avatars: false,
             inline_images: true,
@@ -248,6 +251,8 @@ mod tests {
         assert_eq!(s.layout, Layout::Columns);
         assert_eq!(s.font_size, 16);
         assert!(s.store_logs);
+        assert_eq!(s.log_retention_days, 0, "everything is kept unless the user says otherwise");
+        assert_eq!(Settings { log_retention_days: 90, ..Settings::default() }.to_value()["logRetentionDays"], 90);
         assert_eq!(Settings::from_value(&s.to_value()), s);
         assert_eq!(Settings::from_value(&serde_json::json!({ "layout": 3 })), Settings::default());
     }

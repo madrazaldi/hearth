@@ -12,6 +12,7 @@ use crate::irc::client::HistoryKind;
 use crate::irc::events::{Emitter, Event};
 use crate::irc::manager::Manager;
 use crate::irc::message::Message;
+use crate::irc::time::now_ms;
 use crate::paths;
 use crate::preview::{Preview, Previewer};
 use crate::runtime::{self, blocking};
@@ -76,6 +77,8 @@ struct Inner {
     keychain: Arc<dyn Keychain>,
     close_to_tray: AtomicBool,
     load_avatars: AtomicBool,
+    /// Days of log to keep; 0 keeps everything.
+    retention_days: AtomicU64,
     /// The newest queued operation per key, for [`Inner::serially`].
     ops: Mutex<HashMap<String, (u64, oneshot::Receiver<()>)>>,
     next_op: AtomicU64,
@@ -117,11 +120,22 @@ impl Core {
             keychain,
             close_to_tray: AtomicBool::new(false),
             load_avatars: AtomicBool::new(false),
+            retention_days: AtomicU64::new(0),
             ops: Mutex::new(HashMap::new()),
             next_op: AtomicU64::new(1),
         };
         inner.apply_settings(&config.settings);
-        Ok(Core { inner: Arc::new(inner) })
+        let inner = Arc::new(inner);
+        // At startup and then hourly, so a changed setting takes effect within the hour rather than at once.
+        let weak = Arc::downgrade(&inner);
+        runtime::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let _ = blocking(move || inner.prune_logs()).await;
+                tokio::time::sleep(PRUNE_EVERY).await;
+            }
+        });
+        Ok(Core { inner })
     }
 
     pub fn close_to_tray(&self) -> bool {
@@ -339,6 +353,9 @@ impl Core {
     }
 }
 
+const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
 fn buffers_key(conn: &str) -> String {
     // Cannot collide with a server id.
     format!("\0buffers:{conn}")
@@ -362,6 +379,21 @@ impl Inner {
         self.irc.db().set_logging(flag("storeLogs", true));
         self.close_to_tray.store(flag("closeToTray", false), Ordering::Relaxed);
         self.load_avatars.store(flag("loadAvatars", false), Ordering::Relaxed);
+        self.retention_days.store(settings.get("logRetentionDays").and_then(Value::as_u64).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Delete logged messages older than the retention setting allows.
+    fn prune_logs(&self) {
+        let days = self.retention_days.load(Ordering::Relaxed).min(100_000) as i64;
+        if days == 0 {
+            return;
+        }
+        match self.irc.db().prune(now_ms() - days * DAY_MS) {
+            Ok(0) => {}
+            Ok(n) => log::info!("pruned {n} logged messages older than {days} days"),
+            // A closed log is not news.
+            Err(e) => log::debug!("pruning the log failed: {e:#}"),
+        }
     }
 
     /// Runs blocking work (disk, SQLite) off the async workers.
@@ -561,6 +593,39 @@ mod tests {
         assert!(core.close_to_tray());
         // Avatars stay off unless the user opted in.
         assert_eq!(core.avatar("https://example.com/a.png").await.unwrap_err(), "avatars are turned off");
+    }
+
+    #[tokio::test]
+    async fn old_messages_are_pruned_at_startup_when_a_retention_is_set() {
+        use crate::irc::time::format_ms;
+        use crate::store::LogEntry;
+        let mut fx = Fixture::new();
+        let line = |age_days: i64, text: &str| {
+            let raw = format!("@time={} :ann!u@h PRIVMSG #a :{text}", format_ms(now_ms() - age_days * DAY_MS));
+            LogEntry { network: "c".into(), target: "#a".into(), msg: Message::parse(&raw).unwrap() }
+        };
+        let texts = |core: &Core| {
+            let history = core.local_history("c", "#a", None, None, 10);
+            async move { history.await.unwrap().iter().map(|m| m.param(1).to_string()).collect::<Vec<_>>() }
+        };
+        let a = fx.open();
+        a.inner.irc.db().log(line(40, "old"));
+        a.inner.irc.db().log(line(2, "recent"));
+        // Keeping everything is the default: nothing goes.
+        a.inner.prune_logs();
+        assert_eq!(texts(&a).await, ["old", "recent"]);
+        a.save_settings(json!({"logRetentionDays": 30})).unwrap();
+        assert_eq!(texts(&a).await, ["old", "recent"], "not the moment the setting changes");
+        a.close();
+
+        let b = fx.open();
+        for _ in 0..200 {
+            if texts(&b).await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(texts(&b).await, ["recent"]);
     }
 
     #[tokio::test]

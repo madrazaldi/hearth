@@ -539,6 +539,18 @@ impl SettingsView {
                 Self::setter(&this, |s, v| s.store_logs = v),
                 &p,
             ),
+            setting_row(
+                "Keep saved messages",
+                Some("Older ones are deleted from this computer when Hearth starts and then every hour. History kept by a server or bouncer is not affected."),
+                segmented(
+                    "retention",
+                    &[(0u32, "Forever"), (30, "30 days"), (90, "90 days"), (365, "1 year")],
+                    s.log_retention_days,
+                    Self::setter(&this, |s, v| s.log_retention_days = v),
+                    cx,
+                ),
+                &p,
+            ),
             setting_row("Saved messages", Some("Deleting them doesn't affect history kept by a server or bouncer."), clear, &p),
             switch_row(
                 "previews",
