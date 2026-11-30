@@ -92,6 +92,9 @@ pub(crate) enum Pending {
         url: String,
     },
     ClearLogs,
+    Export {
+        buf: BufId,
+    },
     Upload {
         buf: BufId,
     },
@@ -1367,6 +1370,17 @@ impl App {
             Pending::ClearLogs => match result {
                 Ok(_) => self.toast("Saved messages deleted", ToastKind::Info),
                 Err(e) => self.toast_error(e),
+            },
+            Pending::Export { buf } => match result {
+                Ok(Reply::Text(path)) => {
+                    let mut l = self.env.line(LineType::Info);
+                    l.text = format!("Saved this buffer's messages to {path}");
+                    if let Some(b) = self.buffer_mut(&buf) {
+                        b.push(l);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.toast_error(format!("Export failed: {e}")),
             },
             Pending::Upload { buf } => {
                 if let Some(b) = self.buffer_mut(&buf) {

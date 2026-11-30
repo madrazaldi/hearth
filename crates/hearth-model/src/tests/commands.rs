@@ -317,3 +317,49 @@ fn splits_multi_byte_text_without_breaking_characters() {
     assert_eq!(parts.concat(), text);
     assert!(parts.iter().all(|p| p.len() <= 400));
 }
+
+// ── /export ───────────────────────────────────────────────────
+
+#[test]
+fn export_asks_for_this_buffers_log_and_reports_where_it_went() {
+    use crate::{Effect, Reply};
+    use hearth_core::export::ExportFormat;
+    let mut app = in_channel(&[]);
+    let ask = |app: &mut App, input: &str| {
+        assert!(run(app, input));
+        match requests(app).pop() {
+            Some(Effect::ExportLog { req, conn, target, format, path, .. }) => (req, conn, target, format, path),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (req, conn, target, format, path) = ask(&mut app, "/export");
+    assert_eq!((conn.as_str(), target.as_str(), format, path), (CONN, "#a", None, None));
+    app.resolve(req, Ok(Reply::Text("/home/me/Downloads/net-#a-2026-01-01.txt".into())));
+    assert_eq!(texts(&app, "#a").last().unwrap(), "Saved this buffer's messages to /home/me/Downloads/net-#a-2026-01-01.txt");
+
+    // A format, and a file whose name has spaces.
+    let (_, _, _, format, path) = ask(&mut app, "/export json ~/My Logs/a.json");
+    assert_eq!((format, path.as_deref()), (Some(ExportFormat::Json), Some("~/My Logs/a.json")));
+    let (_, _, _, format, path) = ask(&mut app, "/export TXT");
+    assert_eq!((format, path), (Some(ExportFormat::Text), None));
+    // Anything else is the file; its extension decides in the engine.
+    let (req, _, _, format, path) = ask(&mut app, "/export notes/a.json");
+    assert_eq!((format, path.as_deref()), (None, Some("notes/a.json")));
+
+    let lines = texts(&app, "#a").len();
+    app.resolve(req, Err("/x/notes/a.json already exists".into()));
+    assert_eq!(toasts(&app).last().unwrap(), "Export failed: /x/notes/a.json already exists");
+    assert_eq!(texts(&app, "#a").len(), lines);
+    assert!(crate::commands::is_builtin("export"));
+}
+
+#[test]
+fn export_names_the_file_after_the_network_and_the_buffer() {
+    use crate::Effect;
+    let mut app = in_channel(&[]);
+    run(&mut app, "/export");
+    let Some(Effect::ExportLog { name, title, .. }) = requests(&mut app).pop() else { panic!() };
+    let network = app.conn(CONN).unwrap().name().to_string();
+    assert_eq!(name, format!("{network}-#a"));
+    assert_eq!(title, format!("#a on {network}"));
+}

@@ -74,6 +74,22 @@ pub fn app_dirs_for(env: &dyn Fn(&str) -> Option<String>, platform: Platform, ho
     Dirs { config: var("HEARTH_CONFIG_DIR").unwrap_or(config).into(), data: var("HEARTH_DATA_DIR").unwrap_or(data).into() }
 }
 
+/// Where `/export` writes unless told otherwise: the Downloads folder, or
+/// `exports` in the data directory when there is none. A moved data
+/// directory (`HEARTH_DATA_DIR`) keeps its exports too, so a throwaway run
+/// leaves nothing outside it.
+pub fn export_dir(data: &std::path::Path) -> PathBuf {
+    let moved = std::env::var("HEARTH_DATA_DIR").is_ok_and(|v| !v.is_empty());
+    export_dir_for(moved, std::env::home_dir(), data)
+}
+
+pub fn export_dir_for(data_moved: bool, home: Option<PathBuf>, data: &std::path::Path) -> PathBuf {
+    match home.map(|h| h.join("Downloads")) {
+        Some(downloads) if !data_moved && downloads.is_dir() => downloads,
+        _ => data.join("exports"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +127,17 @@ mod tests {
         assert_eq!(d.data, d.config);
         let d = dirs(Platform::Windows, r"C:\Users\me", &[("APPDATA", r"D:\Roaming")]);
         assert_eq!(d.config.to_str().unwrap(), r"D:\Roaming\app.hearth.irc");
+    }
+
+    #[test]
+    fn exports_go_to_downloads_when_there_is_one_and_the_data_directory_is_the_usual_one() {
+        let dir = crate::test_util::TempDir::new();
+        let (home, data) = (dir.path().join("home"), dir.path().join("data"));
+        assert_eq!(export_dir_for(false, Some(home.clone()), &data), data.join("exports"), "no Downloads folder");
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        assert_eq!(export_dir_for(false, Some(home.clone()), &data), home.join("Downloads"));
+        assert_eq!(export_dir_for(true, Some(home), &data), data.join("exports"), "a moved data directory keeps its exports");
+        assert_eq!(export_dir_for(false, None, &data), data.join("exports"));
     }
 
     #[test]

@@ -3,12 +3,14 @@
 //!
 //! Writes go through a dedicated thread that batches them into transactions,
 //! so logging never blocks a connection actor. Reads use their own connection
-//! (WAL mode lets them run alongside the writer).
+//! (WAL mode lets them run alongside the writer), which cannot write: every
+//! change goes through the writer thread, in the order it was asked for.
 
 use crate::irc::message::Message;
 use crate::irc::time::{format_ms, now_ms, parse_ms};
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +39,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_target ON messages (network, target, time);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_by_msgid ON messages (network, msgid) WHERE msgid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS messages_by_time ON messages (time);
+CREATE INDEX IF NOT EXISTS messages_by_nick ON messages (nick COLLATE NOCASE, time);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5 (
     text, content = 'messages', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2'
 );
@@ -72,6 +76,10 @@ fn private(path: &Path) {
     let _ = path;
 }
 
+const HISTORY_BEFORE: &str = "SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time < ?3 ORDER BY time DESC, id DESC LIMIT ?4";
+const HISTORY_AFTER: &str = "SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time > ?3 ORDER BY time ASC, id ASC LIMIT ?4";
+const PAGE: &str = "SELECT time, id, raw FROM messages WHERE network = ?1 AND target = ?2 AND (time, id) > (?3, ?4) ORDER BY time ASC, id ASC LIMIT ?5";
+
 fn schema() -> String {
     format!("{SCHEMA}{DELETE_TRIGGER}")
 }
@@ -95,10 +103,14 @@ enum Write {
         from: String,
         to: String,
     },
+    /// A change that is not a log line, run on its own between batches. Its result goes back to the caller.
+    Job(Job, mpsc::Sender<rusqlite::Result<usize>>),
     Flush(mpsc::Sender<()>),
     /// Apply what precedes it, then end the writer and close its connection.
     Close(mpsc::Sender<()>),
 }
+
+type Job = Box<dyn FnOnce(&mut Connection) -> rusqlite::Result<usize> + Send>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +167,7 @@ impl Db {
         let writer = Connection::open(path)?;
         writer.execute_batch(&schema())?;
         let read = Connection::open(path)?;
+        read.pragma_update(None, "query_only", true)?;
         // The journal files take the database's mode when SQLite creates them; ones from an older build keep theirs.
         for suffix in ["-wal", "-shm"] {
             let mut side = path.as_os_str().to_owned();
@@ -174,6 +187,7 @@ impl Db {
         let writer = Connection::open_with_flags(&uri, flags)?;
         writer.execute_batch(&schema())?;
         let read = Connection::open_with_flags(&uri, flags)?;
+        read.pragma_update(None, "query_only", true)?;
         Ok(Self::with(writer, read))
     }
 
@@ -218,6 +232,15 @@ impl Db {
         }
     }
 
+    /// Run a change on the writer thread, behind everything already queued,
+    /// and wait for its result (the number of rows it reports).
+    fn write(&self, job: impl FnOnce(&mut Connection) -> rusqlite::Result<usize> + Send + 'static) -> Result<usize> {
+        let (tx, rx) = mpsc::channel();
+        let closed = || anyhow::anyhow!("the message log is closed");
+        self.writes.send(Write::Job(Box::new(job), tx)).map_err(|_| closed())?;
+        Ok(rx.recv().map_err(|_| closed())??)
+    }
+
     /// Flush, then close the files. Windows cannot delete a database that is
     /// still open. Later writes are dropped and reads fail.
     pub fn close(&self) {
@@ -234,7 +257,7 @@ impl Db {
     pub fn history(&self, network: &str, target: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>> {
         self.flush();
         let db = self.read.lock().unwrap();
-        let mut stmt = db.prepare_cached("SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time < ?3 ORDER BY time DESC, id DESC LIMIT ?4")?;
+        let mut stmt = db.prepare_cached(HISTORY_BEFORE)?;
         let rows = stmt.query_map(params![network, target, before.unwrap_or(i64::MAX), limit as i64], |r| r.get::<_, String>(0))?;
         let mut out: Vec<Message> = rows.filter_map(|r| r.ok()).filter_map(|raw| serde_json::from_str(&raw).ok()).collect();
         out.reverse();
@@ -245,9 +268,22 @@ impl Db {
     pub fn history_after(&self, network: &str, target: &str, after: i64, limit: usize) -> Result<Vec<Message>> {
         self.flush();
         let db = self.read.lock().unwrap();
-        let mut stmt = db.prepare_cached("SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time > ?3 ORDER BY time ASC, id ASC LIMIT ?4")?;
+        let mut stmt = db.prepare_cached(HISTORY_AFTER)?;
         let rows = stmt.query_map(params![network, target, after, limit as i64], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    }
+
+    /// A page of a buffer's log, oldest first, as (time, row id, message):
+    /// the `limit` messages after the position `after`, or the first ones.
+    /// Paging by position reaches every row, however many share a time.
+    pub fn page(&self, network: &str, target: &str, after: Option<(i64, i64)>, limit: usize) -> Result<Vec<(i64, i64, Message)>> {
+        self.flush();
+        let db = self.read.lock().unwrap();
+        let mut stmt = db.prepare_cached(PAGE)?;
+        let (time, id) = after.unwrap_or((i64::MIN, i64::MIN));
+        let rows =
+            stmt.query_map(params![network, target, time, id, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|(time, id, raw)| Some((time, id, serde_json::from_str(&raw).ok()?))).collect())
     }
 
     /// Search the log, newest first.
@@ -257,25 +293,10 @@ impl Db {
         if fts.is_none() && (!q.text.trim().is_empty() || (q.from.is_none() && q.target.is_none() && q.before.is_none() && q.after.is_none())) {
             return Ok(Vec::new());
         }
-        const FILTERS: &str = "(?2 IS NULL OR m.network = ?2 OR m.network LIKE ?2 || '/%')
-               AND (?3 IS NULL OR m.target = ?3)
-               AND (?4 IS NULL OR m.nick = ?4 COLLATE NOCASE)
-               AND m.time < ?5 AND m.time > ?6";
-        let sql = if fts.is_some() {
-            format!(
-                "SELECT m.network, m.target, m.raw FROM messages_fts f JOIN messages m ON m.id = f.rowid
-                 WHERE messages_fts MATCH ?1 AND {FILTERS} ORDER BY m.time DESC LIMIT ?7"
-            )
-        } else {
-            format!(
-                "SELECT m.network, m.target, m.raw FROM messages m
-                 WHERE ?1 IS NULL AND m.command IN ('PRIVMSG', 'NOTICE') AND {FILTERS} ORDER BY m.time DESC LIMIT ?7"
-            )
-        };
+        let (sql, args) = search_sql(q, fts);
         let db = self.read.lock().unwrap();
         let mut stmt = db.prepare_cached(&sql)?;
-        let args = params![fts, q.network, q.target, q.from, q.before.unwrap_or(i64::MAX), q.after.unwrap_or(i64::MIN), q.limit as i64];
-        let rows = stmt.query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let rows = stmt.query_map(params_from_iter(args), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         Ok(rows
             .filter_map(|r| r.ok())
             .filter_map(|(network, target, raw)| Some(SearchHit { network, target, msg: serde_json::from_str(&raw).ok()? }))
@@ -284,28 +305,49 @@ impl Db {
 
     /// Forget everything logged for a server (and its bouncer networks).
     pub fn forget_server(&self, server: &str) -> Result<()> {
-        self.flush();
-        let mut db = self.read.lock().unwrap();
-        let like = format!("{server}/%");
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM messages WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
-        tx.execute("DELETE FROM buffers WHERE network = ?1 OR network LIKE ?2", params![server, like])?;
-        tx.commit()?;
+        let server = server.to_string();
+        self.write(move |db| {
+            let (lo, hi) = child_networks(&server);
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM messages WHERE network = ?1 OR (network >= ?2 AND network < ?3)", params![server, lo, hi])?;
+            tx.execute("DELETE FROM buffers WHERE network = ?1 OR (network >= ?2 AND network < ?3)", params![server, lo, hi])?;
+            tx.commit()?;
+            Ok(0)
+        })?;
         Ok(())
     }
 
     /// Without the per-row FTS trigger the delete is a truncate, and the
     /// vacuum then only copies the small tables that are left.
     pub fn clear_logs(&self) -> Result<()> {
-        self.flush();
-        let mut db = self.read.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute_batch("DROP TRIGGER messages_ad; DELETE FROM messages;")?;
-        tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
-        tx.execute_batch(DELETE_TRIGGER)?;
-        tx.commit()?;
-        db.execute_batch("VACUUM")?;
+        // Readers wait: the trigger is dropped and the file rewritten under them.
+        let _reading = self.read.lock().unwrap();
+        self.write(|db| {
+            let tx = db.transaction()?;
+            tx.execute_batch("DROP TRIGGER messages_ad; DELETE FROM messages;")?;
+            tx.execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])?;
+            tx.execute_batch(DELETE_TRIGGER)?;
+            tx.commit()?;
+            db.execute_batch("VACUUM")?;
+            Ok(0)
+        })?;
         Ok(())
+    }
+
+    /// Delete the messages older than `before` (ms); returns how many went.
+    /// In small transactions, so that incoming lines are written in between.
+    pub fn prune(&self, before: i64) -> Result<usize> {
+        const CHUNK: usize = 2000;
+        let mut total = 0;
+        loop {
+            let n = self.write(move |db| {
+                db.execute("DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE time < ?1 ORDER BY time LIMIT ?2)", params![before, CHUNK as i64])
+            })?;
+            total += n;
+            if n < CHUNK {
+                return Ok(total);
+            }
+        }
     }
 
     pub fn buffers(&self, network: &str) -> Result<Vec<SavedBuffer>> {
@@ -317,16 +359,20 @@ impl Db {
 
     /// Replace the saved buffer list for a connection. `fold` case-folds names.
     pub fn save_buffers(&self, network: &str, buffers: &[SavedBuffer], fold: impl Fn(&str) -> String) -> Result<()> {
-        let mut db = self.read.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM buffers WHERE network = ?1", [network])?;
-        for b in buffers {
-            tx.execute(
-                "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![network, fold(&b.name), b.name, b.kind, b.key],
-            )?;
-        }
-        tx.commit()?;
+        let network = network.to_string();
+        let rows: Vec<(String, SavedBuffer)> = buffers.iter().map(|b| (fold(&b.name), b.clone())).collect();
+        self.write(move |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM buffers WHERE network = ?1", [&network])?;
+            for (folded, b) in &rows {
+                tx.execute(
+                    "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![network, folded, b.name, b.kind, b.key],
+                )?;
+            }
+            tx.commit()?;
+            Ok(rows.len())
+        })?;
         Ok(())
     }
 
@@ -342,18 +388,61 @@ impl Db {
     }
 
     /// Record (or with `duration_secs == 0`, drop) a host's STS policy.
+    /// Returns once it is stored, so the next `sts_policy` sees it.
     pub fn set_sts_policy(&self, host: &str, port: u16, duration_secs: i64) {
-        let db = self.read.lock().unwrap();
         let host = host.to_ascii_lowercase();
-        let res = if duration_secs <= 0 {
-            db.execute("DELETE FROM sts WHERE host = ?1", [host])
-        } else {
-            db.execute("INSERT OR REPLACE INTO sts (host, port, expires) VALUES (?1, ?2, ?3)", params![host, port, now_ms() + duration_secs * 1000])
-        };
+        let res = self.write(move |db| {
+            if duration_secs <= 0 {
+                db.execute("DELETE FROM sts WHERE host = ?1", [host])
+            } else {
+                db.execute("INSERT OR REPLACE INTO sts (host, port, expires) VALUES (?1, ?2, ?3)", params![host, port, now_ms() + duration_secs * 1000])
+            }
+        });
         if let Err(e) = res {
             log::warn!("saving STS policy failed: {e}");
         }
     }
+}
+
+/// The bounds (from, up to but not including) of the names a server's
+/// bouncer networks log under, `<server>/<id>`. A range is served by an
+/// index where `LIKE` is not, and takes the id literally.
+fn child_networks(server: &str) -> (String, String) {
+    // '0' is the character after '/'.
+    (format!("{server}/"), format!("{server}0"))
+}
+
+/// A search's SQL and arguments. Only the filters in use are written out,
+/// so that each can be served by an index.
+fn search_sql(q: &SearchQuery, fts: Option<String>) -> (String, Vec<Value>) {
+    let mut args: Vec<Value> = Vec::new();
+    let mut arg = |v: Value| {
+        args.push(v);
+        format!("?{}", args.len())
+    };
+    let mut sql = String::from("SELECT m.network, m.target, m.raw FROM ");
+    match fts {
+        Some(words) => sql += &format!("messages_fts f JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH {}", arg(words.into())),
+        None => sql += "messages m WHERE m.command IN ('PRIVMSG', 'NOTICE')",
+    }
+    if let Some(network) = &q.network {
+        let (lo, hi) = child_networks(network);
+        sql += &format!(" AND (m.network = {} OR (m.network >= {} AND m.network < {}))", arg(network.clone().into()), arg(lo.into()), arg(hi.into()));
+    }
+    if let Some(target) = &q.target {
+        sql += &format!(" AND m.target = {}", arg(target.clone().into()));
+    }
+    if let Some(from) = &q.from {
+        sql += &format!(" AND m.nick = {} COLLATE NOCASE", arg(from.clone().into()));
+    }
+    if let Some(before) = q.before {
+        sql += &format!(" AND m.time < {}", arg(before.into()));
+    }
+    if let Some(after) = q.after {
+        sql += &format!(" AND m.time > {}", arg(after.into()));
+    }
+    sql += &format!(" ORDER BY m.time DESC LIMIT {}", arg((q.limit as i64).into()));
+    (sql, args)
 }
 
 fn write_loop(mut db: Connection, rx: mpsc::Receiver<Write>) {
@@ -367,21 +456,30 @@ fn write_loop(mut db: Connection, rx: mpsc::Receiver<Write>) {
         }
         let mut acks = Vec::new();
         let mut closing = false;
-        batch.retain(|w| match w {
-            Write::Flush(ack) => {
-                acks.push(ack.clone());
-                false
+        let mut lines = Vec::new();
+        let commit = |db: &mut Connection, lines: &mut Vec<Write>| {
+            if !lines.is_empty() {
+                if let Err(e) = apply(db, std::mem::take(lines)) {
+                    log::error!("writing message log failed: {e}");
+                }
             }
-            Write::Close(ack) => {
-                acks.push(ack.clone());
-                closing = true;
-                false
+        };
+        for w in batch {
+            match w {
+                Write::Flush(ack) => acks.push(ack),
+                Write::Close(ack) => {
+                    acks.push(ack);
+                    closing = true;
+                }
+                // What was queued before a job is on disk before it runs.
+                Write::Job(job, ack) => {
+                    commit(&mut db, &mut lines);
+                    let _ = ack.send(job(&mut db));
+                }
+                w => lines.push(w),
             }
-            _ => true,
-        });
-        if let Err(e) = apply(&mut db, batch) {
-            log::error!("writing message log failed: {e}");
         }
+        commit(&mut db, &mut lines);
         if closing {
             // Closed before the acks, so the files are free once close() returns.
             drop(db);
@@ -422,7 +520,7 @@ fn apply(db: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
                 Write::Rename { network, from, to } => {
                     rename.execute(params![network, from, to])?;
                 }
-                Write::Flush(_) | Write::Close(_) => {}
+                Write::Job(..) | Write::Flush(_) | Write::Close(_) => {}
             }
         }
     }
@@ -651,6 +749,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_writer_thread_can_change_the_database() {
+        let dir = crate::test_util::TempDir::new();
+        for db in [Db::memory().unwrap(), Db::open(&dir.path().join("hearth.db")).unwrap()] {
+            assert!(db.read.lock().unwrap().execute("DELETE FROM sts", []).is_err(), "the read connection is read-only");
+            // Everything that changes the database still works, and in the order it was asked for.
+            log(&db, "#a", privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "queued before the delete", None));
+            db.forget_server("srv").unwrap();
+            log(&db, "#a", privmsg("2026-01-01T00:00:02.000Z", "ann", "#a", "queued after it", None));
+            let texts: Vec<_> = db.history("srv", "#a", None, 10).unwrap().iter().map(|m| m.param(1).to_string()).collect();
+            assert_eq!(texts, ["queued after it"]);
+            db.save_buffers("srv", &[SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new() }], |s| s.to_lowercase()).unwrap();
+            assert_eq!(db.buffers("srv").unwrap().len(), 1);
+            db.set_sts_policy("irc.example", 6697, 60);
+            assert!(db.sts_policy("irc.example").is_some());
+            db.clear_logs().unwrap();
+            assert!(db.history("srv", "#a", None, 10).unwrap().is_empty());
+            db.close();
+            assert!(db.clear_logs().is_err(), "a closed log reports it");
+        }
+    }
+
+    #[test]
     fn reads_see_writes_that_are_still_queued() {
         let db = Db::memory().unwrap();
         log(&db, "#a", privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "queued", None));
@@ -671,6 +791,158 @@ mod tests {
         assert_eq!(networks(SearchQuery { network: Some("soju".into()), ..text("needle") }), ["soju/1"]);
         db.forget_server("soju").unwrap();
         assert_eq!(networks(text("needle")), ["other"]);
+    }
+
+    #[test]
+    fn a_server_id_is_taken_literally_and_only_its_own_networks_match() {
+        let db = Db::memory().unwrap();
+        for network in ["soju", "soju/1", "soju-2", "sojuX", "s%ju/1", "SOJU/9"] {
+            db.log(LogEntry { network: network.into(), target: "#a".into(), msg: privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "needle", None) });
+        }
+        let networks = |server: &str| {
+            let q = SearchQuery { network: Some(server.into()), ..text("needle") };
+            let mut found: Vec<_> = db.search(&q).unwrap().into_iter().map(|h| h.network).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(networks("soju"), ["soju", "soju/1"]);
+        assert_eq!(networks("s%ju"), ["s%ju/1"]);
+        db.forget_server("s%ju").unwrap();
+        assert_eq!(networks("soju"), ["soju", "soju/1"], "a wildcard in an id deletes nothing else");
+        db.forget_server("soju").unwrap();
+        let left: Vec<_> = db.search(&text("needle")).unwrap().into_iter().map(|h| h.network).collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+    }
+
+    #[test]
+    fn pruning_deletes_only_what_is_older_and_search_follows() {
+        let db = Db::memory().unwrap();
+        for i in 0..4500 {
+            log(&db, "#a", privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", &format!("old {i}"), None));
+        }
+        log(&db, "#a", privmsg("2026-03-01T00:00:00.000Z", "ann", "#a", "kept line", None));
+        let cut = parse_ms("2026-02-01T00:00:00.000Z").unwrap();
+        assert_eq!(db.prune(cut).unwrap(), 4500, "more than one chunk");
+        assert_eq!(db.prune(cut).unwrap(), 0);
+        let left: Vec<_> = db.history("srv", "#a", None, 10).unwrap().iter().map(|m| m.param(1).to_string()).collect();
+        assert_eq!(left, ["kept line"]);
+        assert!(db.search(&text("old")).unwrap().is_empty(), "the text index forgot them too");
+        assert_eq!(db.search(&text("kept")).unwrap().len(), 1);
+        let p = plan(&db, "SELECT id FROM messages WHERE time < ?1 ORDER BY time LIMIT ?2", vec![cut.into(), 10.into()]);
+        assert!(p.contains("messages_by_time"), "{p}");
+    }
+
+    /// The query plan, one step per line.
+    fn plan(db: &Db, sql: &str, args: Vec<Value>) -> String {
+        let read = db.read.lock().unwrap();
+        let mut stmt = read.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<String> = stmt.query_map(params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect();
+        steps.join("\n")
+    }
+
+    fn search_plan(db: &Db, q: SearchQuery) -> String {
+        let (sql, args) = search_sql(&q, fts_query(&q.text));
+        plan(db, &sql, args)
+    }
+
+    #[test]
+    fn searches_and_history_are_served_by_indexes() {
+        let db = Db::memory().unwrap();
+        let list = |q: SearchQuery| search_plan(&db, SearchQuery { limit: 50, ..q });
+        let no_scan = |p: &str| assert!(!p.contains("SCAN m") && !p.contains("TEMP B-TREE"), "{p}");
+
+        // Everything a nick said, newest first: no scan and no sort.
+        let p = list(SearchQuery { from: Some("Ann".into()), ..Default::default() });
+        assert!(p.contains("USING INDEX messages_by_nick (nick=?)"), "{p}");
+        no_scan(&p);
+        let p = list(SearchQuery { from: Some("Ann".into()), after: Some(5), before: Some(9), ..Default::default() });
+        assert!(p.contains("USING INDEX messages_by_nick (nick=? AND time>? AND time<?)"), "{p}");
+
+        // A time window alone.
+        let p = list(SearchQuery { after: Some(5), ..Default::default() });
+        assert!(p.contains("USING INDEX messages_by_time (time>?)"), "{p}");
+        no_scan(&p);
+
+        // One buffer.
+        let p = list(SearchQuery { network: Some("srv".into()), target: Some("#a".into()), before: Some(9), ..Default::default() });
+        assert!(p.contains("USING INDEX messages_by_target (network=? AND target=? AND time<?)"), "{p}");
+        assert!(!p.contains("SCAN m"), "{p}");
+
+        // A server and its bouncer networks: an equality and a range, where LIKE was a scan.
+        let (sql, args) = search_sql(&SearchQuery { network: Some("srv".into()), target: Some("#a".into()), limit: 50, ..Default::default() }, None);
+        assert!(!sql.contains("LIKE"), "{sql}");
+        let p = plan(&db, &sql, args);
+        assert!(p.contains("messages_by_target (network=? AND target=?)") && p.contains("messages_by_target (network>? AND network<?)"), "{p}");
+        assert!(!p.contains("SCAN m"), "{p}");
+
+        // Full text: the index finds the rows, the table is read by rowid.
+        let p = list(SearchQuery { from: Some("ann".into()), ..text("deploy") });
+        assert!(p.contains("VIRTUAL TABLE INDEX") && p.contains("SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"), "{p}");
+
+        let p = plan(&db, PAGE, vec!["srv".to_string().into(), "#a".to_string().into(), 5.into(), 5.into(), 50.into()]);
+        assert!(p.contains("USING INDEX messages_by_target (network=? AND target=?"), "{p}");
+        no_scan(&p);
+
+        for sql in [HISTORY_BEFORE, HISTORY_AFTER] {
+            let p = plan(&db, sql, vec!["srv".to_string().into(), "#a".to_string().into(), 5.into(), 50.into()]);
+            assert!(p.contains("USING INDEX messages_by_target (network=? AND target=? AND time"), "{p}");
+            no_scan(&p);
+        }
+    }
+
+    /// The tables as v0.2.0 made them.
+    const SCHEMA_0_2: &str = "
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, network TEXT NOT NULL, target TEXT NOT NULL, time INTEGER NOT NULL, msgid TEXT,
+            nick TEXT NOT NULL, command TEXT NOT NULL, text TEXT NOT NULL, raw TEXT NOT NULL);
+        CREATE INDEX messages_by_target ON messages (network, target, time);
+        CREATE UNIQUE INDEX messages_by_msgid ON messages (network, msgid) WHERE msgid IS NOT NULL;
+        CREATE VIRTUAL TABLE messages_fts USING fts5 (text, content = 'messages', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2');
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text); END;
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+            INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text); END;
+        CREATE TABLE buffers (network TEXT NOT NULL, folded TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (network, folded));
+        CREATE TABLE sts (host TEXT PRIMARY KEY, port INTEGER NOT NULL, expires INTEGER NOT NULL);";
+
+    #[test]
+    fn a_database_from_the_previous_release_gains_the_indexes_and_keeps_its_rows() {
+        let dir = crate::test_util::TempDir::new();
+        let path = dir.path().join("hearth.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(SCHEMA_0_2).unwrap();
+            for (i, nick) in ["Ann", "bob", "ann"].iter().enumerate() {
+                let msg = privmsg(&format!("2026-01-01T00:00:0{i}.000Z"), nick, "#a", &format!("deploy {i}"), None);
+                let time = parse_ms(msg.tag("time").unwrap()).unwrap();
+                old.execute(
+                    "INSERT INTO messages (network, target, time, msgid, nick, command, text, raw) VALUES ('srv', '#a', ?1, NULL, ?2, 'PRIVMSG', ?3, ?4)",
+                    params![time, nick, msg.param(1), serde_json::to_string(&msg).unwrap()],
+                )
+                .unwrap();
+            }
+            old.execute("INSERT INTO buffers (network, folded, name, kind) VALUES ('srv', '#a', '#A', 'channel')", []).unwrap();
+            old.execute("INSERT INTO sts (host, port, expires) VALUES ('irc.example', 6697, ?1)", [now_ms() + 60_000]).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let indexes: Vec<String> = {
+            let read = db.read.lock().unwrap();
+            let mut stmt = read.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'").unwrap();
+            let names = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            names
+        };
+        assert!(indexes.contains(&"messages_by_time".to_string()) && indexes.contains(&"messages_by_nick".to_string()), "{indexes:?}");
+        assert_eq!(db.history("srv", "#a", None, 10).unwrap().len(), 3);
+        assert_eq!(db.search(&SearchQuery { from: Some("ANN".into()), ..text("deploy") }).unwrap().len(), 2);
+        assert_eq!(db.search(&SearchQuery { from: Some("ann".into()), limit: 10, ..Default::default() }).unwrap().len(), 2);
+        assert_eq!(db.buffers("srv").unwrap()[0].name, "#A");
+        assert_eq!(db.sts_policy("irc.example").unwrap().port, 6697);
+        // New lines land beside the old ones, and the old ones can still be deleted.
+        log(&db, "#a", privmsg("2026-01-01T00:00:09.000Z", "cat", "#a", "deploy again", None));
+        assert_eq!(db.search(&text("deploy")).unwrap().len(), 4);
+        db.forget_server("srv").unwrap();
+        assert!(db.search(&text("deploy")).unwrap().is_empty());
+        db.close();
     }
 
     #[test]

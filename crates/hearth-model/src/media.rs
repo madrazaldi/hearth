@@ -3,7 +3,7 @@
 use crate::format::strip_formatting;
 use hearth_core::preview::Preview;
 use regex::Regex;
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 pub const THUMB_W: u32 = 360;
@@ -89,19 +89,27 @@ pub fn media_label(p: &Preview) -> String {
     parts.join(" · ")
 }
 
-/// A map that keeps its most recently set entries within an entry and a byte
-/// budget, so cached data URLs can't pile up.
+/// A map that keeps its most recently used entries within an entry and a
+/// byte budget, so cached data URLs can't pile up. Reading an entry counts as
+/// using it.
 pub struct ByteLru<V> {
-    order: VecDeque<String>,
-    map: std::collections::HashMap<String, (V, usize)>,
+    map: std::collections::HashMap<String, Slot<V>>,
+    /// Counts uses. Atomic so that a read through `&self` can stamp an entry.
+    clock: AtomicU64,
     max_entries: usize,
     max_bytes: usize,
     total: usize,
 }
 
+struct Slot<V> {
+    value: V,
+    bytes: usize,
+    used: AtomicU64,
+}
+
 impl<V> ByteLru<V> {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        ByteLru { order: VecDeque::new(), map: Default::default(), max_entries, max_bytes, total: 0 }
+        ByteLru { map: Default::default(), clock: AtomicU64::new(0), max_entries, max_bytes, total: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -116,29 +124,36 @@ impl<V> ByteLru<V> {
         self.total
     }
 
+    /// Whether `key` is cached. Does not count as a use.
     pub fn has(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
 
+    fn now(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn get(&self, key: &str) -> Option<&V> {
-        self.map.get(key).map(|(v, _)| v)
+        let slot = self.map.get(key)?;
+        slot.used.store(self.now(), Ordering::Relaxed);
+        Some(&slot.value)
     }
 
     pub fn set(&mut self, key: &str, value: V, bytes: usize) {
         self.delete(key);
-        self.map.insert(key.to_string(), (value, bytes));
-        self.order.push_back(key.to_string());
+        let used = AtomicU64::new(self.now());
+        self.map.insert(key.to_string(), Slot { value, bytes, used });
         self.total += bytes;
         while self.map.len() > 1 && (self.map.len() > self.max_entries || self.total > self.max_bytes) {
-            let Some(oldest) = self.order.front().cloned() else { break };
+            // The entry just set is the newest, so it is never the one to go.
+            let Some(oldest) = self.map.iter().min_by_key(|(_, s)| s.used.load(Ordering::Relaxed)).map(|(k, _)| k.clone()) else { break };
             self.delete(&oldest);
         }
     }
 
     pub fn delete(&mut self, key: &str) {
-        if let Some((_, bytes)) = self.map.remove(key) {
-            self.total -= bytes;
-            self.order.retain(|k| k != key);
+        if let Some(slot) = self.map.remove(key) {
+            self.total -= slot.bytes;
         }
     }
 }
@@ -210,5 +225,29 @@ mod tests {
         assert_eq!(c.get("huge"), Some(&"h"));
         c.set("huge", "h2", 10);
         assert_eq!(c.bytes(), 10);
+    }
+
+    #[test]
+    fn reading_an_entry_keeps_it_over_ones_set_later_but_not_read() {
+        let mut c = ByteLru::new(3, 1000);
+        c.set("a", 1, 10);
+        c.set("b", 2, 10);
+        c.set("c", 3, 10);
+        assert_eq!(c.get("a"), Some(&1));
+        c.set("d", 4, 10);
+        assert_eq!([c.has("a"), c.has("b"), c.has("c"), c.has("d")], [true, false, true, true]);
+        // Asking whether it is there is not a use.
+        assert!(c.has("c"));
+        c.set("e", 5, 10);
+        assert_eq!([c.has("a"), c.has("c"), c.has("d"), c.has("e")], [true, false, true, true]);
+        // The byte budget evicts by use as well.
+        let mut c = ByteLru::new(10, 30);
+        c.set("a", 1, 10);
+        c.set("b", 2, 10);
+        c.set("c", 3, 10);
+        c.get("a");
+        c.set("d", 4, 15);
+        assert_eq!([c.has("a"), c.has("b"), c.has("c"), c.has("d")], [true, false, false, true]);
+        assert_eq!(c.bytes(), 25);
     }
 }
