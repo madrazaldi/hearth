@@ -125,6 +125,9 @@ pub struct Spec {
     pub db: Arc<Db>,
     /// Lines queued for the socket but not yet written.
     pub backlog: Arc<AtomicUsize>,
+    /// Stretch each retry wait by a random amount (see [`backoff`]). Off in
+    /// tests that count the seconds.
+    pub jitter: bool,
 }
 
 enum End {
@@ -194,11 +197,12 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
         attempt = attempt.saturating_add(1);
         // None waits for a command instead of the clock.
         let delay = match &error {
-            None => Some(0),
-            Some(_) if retry => Some(backoff_secs(attempt)),
+            None => Some(Duration::ZERO),
+            Some(_) if retry => Some(backoff(attempt, if spec.jitter { random_unit() } else { 0.0 })),
             Some(_) => None,
         };
-        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in: delay.filter(|_| error.is_some()) });
+        let retry_in = delay.filter(|_| error.is_some()).map(|d| d.as_millis().div_ceil(1000) as u64);
+        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in });
 
         // What arrived while the session was ending cuts the wait short.
         let mut reconnect = false;
@@ -222,7 +226,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
 
         let sleep = async {
             match delay {
-                Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                Some(wait) => tokio::time::sleep(wait).await,
                 None => std::future::pending().await,
             }
         };
@@ -250,6 +254,23 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
 /// Backoff after `attempt` consecutive failures: 2s, 4s, ... capped at two minutes.
 pub fn backoff_secs(attempt: u32) -> u64 {
     2u64.pow(attempt.min(7)).min(120)
+}
+
+/// The wait before retry number `attempt`: the backoff, stretched by up to a
+/// quarter (`spread` runs from 0 to 1). Connections that dropped together,
+/// such as a bouncer's networks, then don't all come back in the same instant.
+pub fn backoff(attempt: u32, spread: f64) -> Duration {
+    let base = backoff_secs(attempt) * 1000;
+    Duration::from_millis(base + (base as f64 * 0.25 * spread.clamp(0.0, 1.0)) as u64)
+}
+
+/// A random number from 0 to 1.
+fn random_unit() -> f64 {
+    let mut bytes = [0u8; 2];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => f64::from(u16::from_le_bytes(bytes)) / f64::from(u16::MAX),
+        Err(_) => 0.5,
+    }
 }
 
 struct Pending {

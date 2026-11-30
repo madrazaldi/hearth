@@ -89,6 +89,51 @@ async fn backoff_is_capped_at_two_minutes() {
     d.quit().await;
 }
 
+#[test]
+fn jitter_only_ever_lengthens_the_backoff_by_up_to_a_quarter() {
+    use hearth_core::irc::client::{backoff, backoff_secs};
+    for attempt in 1..=10 {
+        let base = backoff_secs(attempt) * 1000;
+        assert_eq!(backoff(attempt, 0.0), ms(base));
+        assert_eq!(backoff(attempt, 0.5), ms(base + base / 8));
+        assert_eq!(backoff(attempt, 1.0), ms(base + base / 4));
+        assert_eq!(backoff(attempt, 7.0), ms(base + base / 4), "out of range is clamped");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jittered_retries_wait_the_backoff_and_at_most_a_quarter_more() {
+    let _clock = hold_clock();
+    // Several connections, as the app makes them: with jitter.
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        let d = Direct::start_with(|_| {}, None, true).await;
+        drop(Peer::accept(&d.listener).await);
+        disconnected(&d, 1).await;
+        // Never before the 2s of the plain backoff...
+        advance(ms(1990), ms(995)).await;
+        assert!(Peer::try_accept(&d.listener, ms(50)).await.is_none(), "reconnected before 2s");
+        // ...and by 2.5s at the latest.
+        let mut waited = 1990;
+        let peer = loop {
+            advance(ms(25), ms(25)).await;
+            waited += 25;
+            if let Some(p) = Peer::try_accept(&d.listener, ms(15)).await {
+                break p;
+            }
+            assert!(waited <= 2515, "still not back after {waited}ms");
+        };
+        waits.push(waited);
+        // The countdown shown is the wait, rounded up.
+        assert!(matches!(retry_delays(&d.events)[0], Some(2 | 3)));
+        drop(peer);
+        d.quit().await;
+    }
+    waits.sort();
+    waits.dedup();
+    assert!(waits.len() > 1, "six connections all waited {waits:?}ms");
+}
+
 #[tokio::test(start_paused = true)]
 async fn quit_during_backoff_stops_the_actor() {
     let _clock = hold_clock();

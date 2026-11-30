@@ -73,7 +73,7 @@ impl Manager {
             parent: bind.as_ref().map(|_| server.id.clone()),
             netid: bind.clone(),
         });
-        let spec = Spec { id, server: server.clone(), bind, generation, db: self.db.clone(), backlog };
+        let spec = Spec { id, server: server.clone(), bind, generation, db: self.db.clone(), backlog, jitter: true };
         let task = client::spawn(spec, rx, self.emitter.clone(), me);
         let mut running = self.running.lock().unwrap();
         running.retain(|t| !t.is_finished());
