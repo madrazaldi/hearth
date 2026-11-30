@@ -95,7 +95,7 @@ async fn multiline_cap_ls_requests_only_wanted_caps() {
     p.send(":srv CAP * LS * :echo-message extended-join invite-notify labeled-response message-tags").await;
     // Nothing is requested until the last line of the listing.
     p.assert_quiet().await;
-    p.send(":srv CAP * LS :multi-prefix server-time setname sasl=PLAIN znc.in/self-message draft/unknown=1").await;
+    p.send(":srv CAP * LS :multi-prefix server-time setname sasl=PLAIN znc.in/server-time-iso draft/unknown=1").await;
     let req = p.expect("CAP REQ").await;
     assert!(req.len() < 512);
     let want = "account-notify away-notify batch cap-notify chghost draft/chathistory echo-message extended-join \
@@ -123,10 +123,10 @@ async fn every_wanted_cap_is_requested_in_lines_under_the_limit() {
     p.expect("CAP LS").await;
     let all = "account-notify account-tag away-notify batch cap-notify chghost draft/account-registration \
                draft/channel-rename draft/chathistory draft/event-playback draft/extended-monitor \
-               draft/message-redaction draft/metadata-2 draft/multiline draft/read-marker echo-message \
+               draft/message-redaction draft/metadata-2 draft/multiline draft/pre-away draft/read-marker echo-message \
                extended-join extended-monitor invite-notify labeled-response message-tags multi-prefix sasl \
                server-time setname soju.im/bouncer-networks soju.im/bouncer-networks-notify soju.im/search \
-               standard-replies userhost-in-names";
+               standard-replies userhost-in-names znc.in/batch znc.in/playback znc.in/self-message";
     p.send(&format!(":srv CAP * LS :{all}")).await;
     let want: BTreeSet<String> = all.split_whitespace().map(str::to_string).collect();
     let mut got = BTreeSet::new();

@@ -6,7 +6,7 @@ use super::events::{Emitter, Event, Status};
 use super::manager::Manager;
 use super::message::{casefold, Message, Source};
 use super::scram::{Hash, Scram};
-use super::time::{format_ms, now_ms};
+use super::time::{format_ms, now_ms, parse_ms};
 use super::transport::{self, Endpoint, LineWriter};
 use crate::config::{SaslMechanism, ServerConfig};
 use crate::store::{Db, LogEntry};
@@ -50,6 +50,9 @@ const WANTED_CAPS: &[&str] = &[
     "soju.im/search",
     "standard-replies",
     "userhost-in-names",
+    "znc.in/batch",
+    "znc.in/playback",
+    "znc.in/self-message",
 ];
 
 /// Metadata keys the UI shows (draft/metadata-2).
@@ -130,6 +133,9 @@ enum End {
 struct Carry {
     /// The away message the user last set, restored with draft/pre-away.
     away: Option<String>,
+    /// When (ms) the newest message this actor has seen was sent, so ZNC is
+    /// asked to play back only what came after it.
+    last_seen: i64,
 }
 
 impl Carry {
@@ -1078,7 +1084,7 @@ impl State<'_> {
         }
     }
 
-    fn log_live(&self, msg: &Message) {
+    fn log_live(&mut self, msg: &Message) {
         if self.is_control() {
             return;
         }
@@ -1091,12 +1097,29 @@ impl State<'_> {
             self.spec.db.rename_target(&self.spec.id, &self.fold(msg.param(0)), &self.fold(msg.param(1)));
             return;
         }
-        if !self.spec.db.logging() || !loggable(msg) {
+        if !loggable(msg) {
             return;
         }
-        if let Some(target) = self.log_target(msg) {
+        let Some(target) = self.log_target(msg) else { return };
+        if let Some(t) = msg.tag("time").and_then(parse_ms).filter(|t| *t <= latest_plausible()) {
+            self.carry.last_seen = self.carry.last_seen.max(t);
+        }
+        if self.spec.db.logging() {
             self.spec.db.log(LogEntry { network: self.conn(), target, msg: msg.clone() });
         }
+    }
+
+    /// With znc.in/playback ZNC replays nothing by itself; ask for what was
+    /// missed, rather than the whole buffer again on every reconnect.
+    fn request_playback(&self) {
+        let logged = self.spec.db.last_time(&self.spec.id, latest_plausible()).unwrap_or(0);
+        // ZNC keeps microseconds and plays what is later than the time given,
+        // so the millisecond we saw last is stepped over.
+        let since = match self.carry.last_seen.max(logged) {
+            0 => 0,
+            t => t + 1,
+        };
+        self.send(format!("PRIVMSG *playback :PLAY * {}.{:03}", since / 1000, since % 1000));
     }
 
     /// Without echo-message the server never reflects our own messages, so
@@ -1135,6 +1158,9 @@ impl State<'_> {
         if self.is_control() {
             return;
         }
+        if self.enabled.contains("znc.in/playback") {
+            self.request_playback();
+        }
         // Bouncers restore channels themselves; only join when talking to a network directly.
         let s = &self.spec.server;
         if self.spec.bind.is_none() {
@@ -1149,6 +1175,13 @@ impl State<'_> {
             }
         }
     }
+}
+
+/// The latest time (ms) a message can claim and still count as seen: a
+/// server's clock may run ahead of ours, but a time far in the future would
+/// hide everything sent until then from ZNC's playback.
+fn latest_plausible() -> i64 {
+    now_ms() + 24 * 60 * 60 * 1000
 }
 
 /// An STS `port`: digits only, and a real port.
