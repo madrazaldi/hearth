@@ -577,17 +577,21 @@ impl State<'_> {
 
     /// Returns Err to tear the session down.
     fn handle(&mut self, mut msg: Message) -> Result<()> {
+        // Fold multiline batches into one message before any other routing.
+        // The opening line is not stamped: without a time of its own, the
+        // message takes its first line's.
+        if msg.command == "BATCH" && msg.param(1) == "draft/multiline" {
+            if let Some(r) = msg.param(0).strip_prefix('+') {
+                self.multiline.insert(r.to_string(), Multiline { open: msg, parts: Vec::new() });
+                return Ok(());
+            }
+        }
         // Stamp arrival time once so the UI and the local log agree on it.
         if !msg.tags.contains_key("time") {
             msg.tags.insert("time".into(), format_ms(now_ms()));
         }
-        // Fold multiline batches into one message before any other routing.
         if msg.command == "BATCH" {
             let reference = msg.param(0);
-            if let Some(r) = reference.strip_prefix('+').filter(|_| msg.param(1) == "draft/multiline") {
-                self.multiline.insert(r.to_string(), Multiline { open: msg, parts: Vec::new() });
-                return Ok(());
-            }
             if let Some(ml) = reference.strip_prefix('-').and_then(|r| self.multiline.remove(r)) {
                 return match ml.combine() {
                     Some(combined) => self.handle(combined),

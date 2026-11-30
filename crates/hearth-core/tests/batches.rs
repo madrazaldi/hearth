@@ -203,6 +203,31 @@ async fn nested_batches_inside_history_stay_in_the_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_multiline_message_whose_opening_line_has_no_time_takes_its_first_lines() {
+    let (h, mut p) = registered("batch draft/chathistory draft/multiline").await;
+    let (a, _) = request(&h, &mut p, HistoryKind::Messages, "#a", "CHATHISTORY LATEST #a * 10").await;
+    p.send(":srv BATCH +h chathistory #a").await;
+    p.send("@batch=h;msgid=2 :x!u@h BATCH +ml draft/multiline #a").await;
+    p.send("@batch=ml;time=2026-01-01T00:00:01.000Z :x!u@h PRIVMSG #a :line one").await;
+    p.send("@batch=ml;time=2026-01-01T00:00:02.000Z :x!u@h PRIVMSG #a :line two").await;
+    p.send("@batch=h :x!u@h BATCH -ml").await;
+    p.send(":srv BATCH -h").await;
+    let got = result(a).await.unwrap();
+    assert_eq!(texts(&got), ["line one\nline two"]);
+    assert_eq!(got[0].tag("time"), Some("2026-01-01T00:00:01.000Z"), "not the time it arrived");
+    assert_eq!(got[0].tag("msgid"), Some("2"));
+
+    // Live, with no time anywhere, it is still stamped on arrival.
+    let before = now_ms();
+    p.send(":x!u@h BATCH +live draft/multiline #a").await;
+    p.send("@batch=live :x!u@h PRIVMSG #a :live one").await;
+    p.send(":x!u@h BATCH -live").await;
+    let live = h.event(|m| m.command == "PRIVMSG").await;
+    assert!(parse_ms(live.tag("time").unwrap()).unwrap() >= before);
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pending_requests_fail_when_the_link_drops() {
     let (h, mut p) = registered("batch draft/chathistory").await;
     let (a, _) = request(&h, &mut p, HistoryKind::Messages, "#a", "CHATHISTORY LATEST #a * 10").await;
