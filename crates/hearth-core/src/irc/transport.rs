@@ -67,11 +67,7 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
     } else {
         None
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((ep.host.as_str(), ep.port)))
-        .await
-        .map_err(|_| anyhow!("timed out connecting to {}:{}", ep.host, ep.port))?
-        .with_context(|| format!("could not reach {}:{}", ep.host, ep.port))?;
-    tcp.set_nodelay(true).ok();
+    let tcp = open_tcp(&ep.host, ep.port).await?;
 
     let stream: BoxStream = match connector {
         Some(connector) => {
@@ -103,6 +99,19 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
             Ok((LineReader::Raw { reader: BufReader::new(r), partial: Vec::new() }, LineWriter::Raw(w)))
         }
     }
+}
+
+async fn open_tcp(host: &str, port: u16) -> Result<TcpStream> {
+    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| anyhow!("timed out connecting to {host}:{port}"))?
+        .with_context(|| format!("could not reach {host}:{port}"))?;
+    tcp.set_nodelay(true).ok();
+    // After sleep or a network change the peer may be gone without a FIN or a
+    // reset; probing lets the kernel fail the socket well before the IRC ping would.
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15));
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive).ok();
+    Ok(tcp)
 }
 
 impl LineReader {
@@ -353,6 +362,15 @@ mod tests {
         drop(listener);
         let err = connect(&ep).await.err().expect("nothing listens there");
         assert!(format!("{err:#}").contains(&format!("could not reach 127.0.0.1:{}", ep.port)), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn the_socket_probes_an_idle_link() {
+        let (listener, ep) = listen().await;
+        let tcp = open_tcp(&ep.host, ep.port).await.unwrap();
+        assert!(socket2::SockRef::from(&tcp).keepalive().unwrap());
+        assert!(tcp.nodelay().unwrap());
+        drop(listener);
     }
 
     #[test]
