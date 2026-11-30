@@ -362,6 +362,7 @@ fn export_names_the_file_after_the_network_and_the_buffer() {
     let network = app.conn(CONN).unwrap().name().to_string();
     assert_eq!(name, format!("{network}-#a"));
     assert_eq!(title, format!("#a on {network}"));
+}
 
 #[test]
 fn reconnect_takes_this_server_or_all_of_them() {
