@@ -105,6 +105,32 @@ async fn quit_during_backoff_stops_the_actor() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_login_is_not_retried_until_asked() {
+    let _clock = hold_clock();
+    let d = Direct::start(
+        |s| {
+            s.sasl = hearth_core::config::SaslMechanism::Plain;
+            s.sasl_password = "pw".into();
+            s.sasl_required = true;
+        },
+        None,
+    )
+    .await;
+    let mut p = Peer::accept(&d.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :").await;
+    assert_eq!(p.closed().await.last().map(String::as_str), Some("QUIT :SASL authentication required"));
+    assert!(disconnected(&d, 1).await.unwrap().contains("does not offer SASL"));
+    assert_eq!(retry_delays(&d.events), vec![None]);
+    // However long it waits, it does not try again by itself.
+    advance(secs(600), secs(30)).await;
+    assert!(Peer::try_accept(&d.listener, ms(100)).await.is_none(), "retried");
+    d.tx.send(Cmd::Reconnect).unwrap();
+    Peer::accept(&d.listener).await;
+    d.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn manual_reconnect_skips_the_backoff() {
     let _clock = hold_clock();
     let d = Direct::start(|_| {}, None).await;

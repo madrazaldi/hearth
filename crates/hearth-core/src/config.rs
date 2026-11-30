@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub sasl: SaslMechanism,
     pub sasl_username: String,
     pub sasl_password: String,
+    /// Disconnect rather than register without logging in.
+    pub sasl_required: bool,
     pub autoconnect: bool,
     pub autojoin: Vec<String>,
     /// Raw lines sent after registration.
@@ -80,6 +82,7 @@ impl Default for ServerConfig {
             sasl: SaslMechanism::None,
             sasl_username: String::new(),
             sasl_password: String::new(),
+            sasl_required: false,
             autoconnect: true,
             autojoin: Vec::new(),
             perform: Vec::new(),
@@ -244,6 +247,7 @@ mod tests {
         assert_eq!((s.id.as_str(), s.host.as_str(), s.nick.as_str()), ("a", "irc.example", "me"));
         assert_eq!((s.port, s.tls, s.autoconnect, s.websocket_path.as_str()), (6697, true, true, "/"));
         assert_eq!(s.sasl, SaslMechanism::None);
+        assert!(!s.sasl_required);
         // A null counts as missing.
         write(&dir, json!({"servers": [{"id": "a", "port": null, "tls": null}], "settings": null}));
         let c = store(&dir).0.load().unwrap();
@@ -300,6 +304,7 @@ mod tests {
             "sasl",
             "saslUsername",
             "saslPassword",
+            "saslRequired",
             "autoconnect",
             "autojoin",
             "perform",

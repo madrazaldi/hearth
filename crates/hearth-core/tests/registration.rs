@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use hearth_core::config::{SaslMechanism, ServerConfig};
-use hearth_core::irc::events::Event;
+use hearth_core::irc::events::{Event, Status};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -311,6 +311,94 @@ async fn sasl_failures_end_negotiation_and_register_anyway() {
         h.event(|m| m.command == numeric).await;
         h.mgr.disconnect_all();
     }
+}
+
+/// The session ended for good: an error, no retry, and the server saw a QUIT.
+async fn refused(h: &Harness, p: &mut Peer, why: &str) {
+    let lines = p.closed().await;
+    assert_eq!(lines.last().map(String::as_str), Some("QUIT :SASL authentication required"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "CAP END" || l.starts_with("JOIN")), "{lines:?}");
+    let ev = wait_event(&h.events, "the session to end", |e| is_status(e, "t", Status::Disconnected)).await;
+    let Event::Status { error, retry_in, .. } = ev else { unreachable!() };
+    assert!(error.as_deref().is_some_and(|e| e.contains(why)), "{error:?}");
+    assert_eq!(retry_in, None, "must not be retried");
+    assert!(Peer::try_accept(&h.listener, ms(300)).await.is_none(), "reconnected");
+    assert!(h.mgr.has("t"), "the connection stays, showing its error");
+}
+
+fn required(user: &str, password: &str) -> impl FnOnce(&mut ServerConfig) {
+    let configure = plain(user, password);
+    move |s| {
+        configure(s);
+        s.sasl_required = true;
+        s.autojoin = vec!["#a".into()];
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_that_fails_quits_instead_of_registering() {
+    for numeric in ["902", "904", "905", "906"] {
+        let (h, mut p) = start(required("acct", "pw")).await;
+        sasl_start(&mut p, "sasl=PLAIN").await;
+        assert_eq!(p.line().await, "AUTHENTICATE PLAIN");
+        p.send("AUTHENTICATE +").await;
+        p.expect("AUTHENTICATE ").await;
+        p.send(&format!(":srv {numeric} me :SASL says no")).await;
+        refused(&h, &mut p, "SASL says no").await;
+        h.mgr.disconnect_all();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_refuses_a_server_that_does_not_offer_it() {
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :server-time").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :server-time").await;
+    refused(&h, &mut p, "does not offer SASL").await;
+    h.mgr.disconnect_all();
+
+    // Nor one that refuses the request for it.
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :sasl").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * NAK :sasl").await;
+    refused(&h, &mut p, "did not complete").await;
+    h.mgr.disconnect_all();
+
+    // Nor one without CAP at all, which welcomes us straight away.
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("USER").await;
+    p.welcome().await;
+    refused(&h, &mut p, "does not offer SASL").await;
+    assert_eq!(count(&h.events, |e| is_status(e, "t", Status::Connected)), 0);
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_that_succeeds_registers_and_a_refused_one_can_be_reconnected() {
+    let (h, mut p) = start(required("acct", "pw")).await;
+    sasl_start(&mut p, "sasl=PLAIN").await;
+    p.expect("AUTHENTICATE PLAIN").await;
+    p.send("AUTHENTICATE +").await;
+    p.expect("AUTHENTICATE ").await;
+    p.send(":srv 904 me :wrong password").await;
+    refused(&h, &mut p, "wrong password").await;
+
+    // Asking again is the only way back.
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    sasl_start(&mut p, "sasl=PLAIN").await;
+    p.expect("AUTHENTICATE PLAIN").await;
+    p.send("AUTHENTICATE +").await;
+    p.expect("AUTHENTICATE ").await;
+    p.send(":srv 903 me :SASL authentication successful").await;
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+    assert_eq!(p.expect("JOIN").await, "JOIN #a");
+    h.mgr.disconnect_all();
 }
 
 #[tokio::test(flavor = "multi_thread")]

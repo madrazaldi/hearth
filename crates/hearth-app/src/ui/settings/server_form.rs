@@ -445,7 +445,23 @@ impl Render for ServerForm {
                             .child(field("Real name", Input::new(&self.realname)).flex_1()),
                     )
                     .child(v_flex().gap(px(7.)).child(label("Authentication")).child(auth))
-                    .children(auth_fields),
+                    .children(auth_fields)
+                    .when(self.cfg.sasl != SaslMechanism::None, |d| {
+                        let t = this.clone();
+                        d.child(switch_inline(
+                            "form-sasl-required",
+                            "Require login",
+                            Some("Disconnect instead of connecting without your account, which would show your address uncloaked."),
+                            self.cfg.sasl_required,
+                            move |v, _, cx| {
+                                t.update(cx, |f, cx| {
+                                    f.cfg.sasl_required = v;
+                                    cx.notify()
+                                })
+                            },
+                            &p,
+                        ))
+                    }),
             )
             .child(sep(&p))
             .child(

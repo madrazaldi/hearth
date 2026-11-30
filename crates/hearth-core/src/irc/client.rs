@@ -118,6 +118,8 @@ enum End {
     Quit,
     Reconnect,
     Error(anyhow::Error, bool),
+    /// Retrying cannot help, so the actor waits to be told to reconnect.
+    Fatal(String),
     /// The server's STS policy asks us to reconnect over TLS on this port.
     Upgrade(u16),
 }
@@ -130,6 +132,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
     let mut early: Vec<Cmd> = Vec::new();
     loop {
         emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Connecting, error: None, retry_in: None });
+        let mut retry = true;
         let error = match session(&spec, upgrade, &mut rx, &mut early, &emitter, &manager).await {
             End::Quit => break,
             End::Reconnect => {
@@ -148,11 +151,21 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                 }
                 Some(format!("{e:#}"))
             }
+            End::Fatal(reason) => {
+                attempt = 0;
+                retry = false;
+                Some(reason)
+            }
         };
 
         attempt = attempt.saturating_add(1);
-        let delay = if error.is_none() { 0 } else { backoff_secs(attempt) };
-        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in: error.as_ref().map(|_| delay) });
+        // None waits for a command instead of the clock.
+        let delay = match &error {
+            None => Some(0),
+            Some(_) if retry => Some(backoff_secs(attempt)),
+            Some(_) => None,
+        };
+        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in: delay.filter(|_| error.is_some()) });
 
         // What arrived while the session was ending cuts the wait short.
         let mut reconnect = false;
@@ -174,7 +187,12 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
             continue;
         }
 
-        let sleep = tokio::time::sleep(Duration::from_secs(delay));
+        let sleep = async {
+            match delay {
+                Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::pin!(sleep);
         let quit = loop {
             tokio::select! {
@@ -295,6 +313,11 @@ struct State<'a> {
     sasl_step: u8,
     sasl_in: String,
     sasl_fell_back: bool,
+    sasl_ok: bool,
+    /// Why SASL failed, in the server's words.
+    sasl_error: Option<String>,
+    /// Set when the session must end and not be retried.
+    fatal: Option<String>,
     sts_upgrade: Option<u16>,
     /// The user sent QUIT themselves: the link closing is expected.
     user_quit: bool,
@@ -491,9 +514,31 @@ impl State<'_> {
         }
     }
 
+    /// "Require SASL" is on and we are not logged in.
+    fn sasl_missing(&self) -> bool {
+        let s = &self.spec.server;
+        s.sasl_required && s.sasl != SaslMechanism::None && !self.sasl_ok
+    }
+
+    /// Leave rather than register (and join channels) without the account,
+    /// which would show the user's address uncloaked.
+    fn refuse_without_sasl(&mut self) {
+        let why = match self.sasl_error.take() {
+            Some(e) => format!("SASL authentication failed ({e})"),
+            None if !self.sasl_wanted() => "no SASL credentials are set".to_string(),
+            None if !self.available.contains_key("sasl") => "the server does not offer SASL".to_string(),
+            None => "SASL authentication did not complete".to_string(),
+        };
+        self.send_now("QUIT :SASL authentication required");
+        self.fatal = Some(format!("{why}; this server is set to require it, so the connection was closed"));
+    }
+
     fn finish_cap(&mut self) {
-        if self.cap_ended {
+        if self.cap_ended || self.fatal.is_some() {
             return;
+        }
+        if self.sasl_missing() {
+            return self.refuse_without_sasl();
         }
         self.cap_ended = true;
         if let Some(netid) = &self.spec.bind {
@@ -638,6 +683,7 @@ impl State<'_> {
             "AUTHENTICATE" => self.handle_authenticate(msg.param(0)),
             "903" | "907" => {
                 self.sasl = None;
+                self.sasl_ok = true;
                 self.finish_cap();
             }
             "904" if matches!(self.sasl, Some(Sasl::Scram(_))) && !self.sasl_fell_back => {
@@ -650,12 +696,16 @@ impl State<'_> {
                     return Ok(());
                 }
                 self.sasl = None;
+                self.sasl_error = Some(msg.params.last().cloned().unwrap_or_default());
                 self.finish_cap();
             }
             "902" | "904" | "905" | "906" => {
                 self.sasl = None;
+                self.sasl_error = Some(msg.params.last().cloned().unwrap_or_default());
                 self.finish_cap();
             }
+            // A server that ignores CAP welcomes us without it.
+            "001" if self.sasl_missing() => self.refuse_without_sasl(),
             "001" => {
                 self.registered = true;
                 self.nick = msg.param(0).to_string();
@@ -729,6 +779,11 @@ impl State<'_> {
                 return Err(anyhow!("{}", if reason.is_empty() { "server closed the connection".into() } else { reason }));
             }
             _ => {}
+        }
+        if let Some(reason) = &self.fatal {
+            let reason = reason.clone();
+            self.forward(msg);
+            return Err(anyhow!(reason));
         }
         self.log_live(&msg);
         self.forward(msg);
@@ -1150,6 +1205,9 @@ async fn session(
         sasl_step: 0,
         sasl_in: String::new(),
         sasl_fell_back: false,
+        sasl_ok: false,
+        sasl_error: None,
+        fatal: None,
         sts_upgrade: None,
         user_quit: false,
         urgent: urgent_tx,
@@ -1201,6 +1259,9 @@ async fn session(
                     if let Err(e) = st.handle(msg) {
                         if let Some(port) = st.sts_upgrade {
                             break End::Upgrade(port);
+                        }
+                        if let Some(reason) = st.fatal.take() {
+                            break End::Fatal(reason);
                         }
                         break st.ended(e);
                     }
