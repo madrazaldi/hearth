@@ -115,7 +115,7 @@ impl Core {
             config: Mutex::new(config.clone()),
             persist: Mutex::new(()),
             irc: Manager::new(Emitter::spawn(sink), db),
-            previews: Previewer::new(),
+            previews: Previewer::with_disk_cache(data_dir.join("cache")),
             config_dir: config_dir.to_path_buf(),
             keychain,
             close_to_tray: AtomicBool::new(false),
@@ -298,8 +298,12 @@ impl Core {
         self.inner.serially(buffers_key(&conn), move |inner| inner.irc.db().save_buffers(&conn, &buffers, |s| s.to_lowercase()).map_err(err))
     }
 
+    /// Deletes the message log, and with it the pictures and previews cached for those messages.
     pub fn clear_logs(&self) -> Pending<CmdResult<()>> {
-        self.inner.offload(|inner| inner.irc.db().clear_logs().map_err(err))
+        self.inner.offload(|inner| {
+            inner.previews.clear();
+            inner.irc.db().clear_logs().map_err(err)
+        })
     }
 
     pub fn link_preview(&self, url: &str) -> Pending<CmdResult<Preview>> {
