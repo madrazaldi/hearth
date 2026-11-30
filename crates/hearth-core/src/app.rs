@@ -338,8 +338,8 @@ impl Core {
         };
         let (url, path) = (url.to_string(), path.to_string());
         run(async move {
-            let body = tokio::fs::read(&path).await.map_err(err)?;
             let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "file".into());
+            let body = upload::Payload::open(Path::new(&path)).await.map_err(err)?;
             upload::upload(&cfg, &url, &name, upload::guess_type(&name), body).await.map_err(err)
         })
     }

@@ -530,8 +530,8 @@ fn permitted(ip: &IpAddr, loopback: bool) -> bool {
 /// redirect to a name like `127.0.0.1.nip.io` (or a rebinding DNS answer)
 /// reach the LAN. The addresses it returns are the ones connected to, so a
 /// second lookup cannot give a different answer.
-struct PublicResolver {
-    loopback: bool,
+pub(crate) struct PublicResolver {
+    pub(crate) loopback: bool,
 }
 
 impl reqwest::dns::Resolve for PublicResolver {
@@ -588,7 +588,7 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
 
 /// Refuse unless the URL is http(s) to a public address. What can be judged
 /// from the URL alone is, before anything is resolved.
-async fn check_public(url: &reqwest::Url, loopback: bool) -> Result<()> {
+pub(crate) async fn check_public(url: &reqwest::Url, loopback: bool) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(anyhow!("only http and https links are previewed"));
     }
