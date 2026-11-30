@@ -9,6 +9,7 @@ pub mod app;
 pub mod certs;
 pub mod config;
 mod disk_cache;
+pub mod export;
 pub mod irc;
 pub mod paths;
 pub mod preview;

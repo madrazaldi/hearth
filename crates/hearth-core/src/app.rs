@@ -8,6 +8,7 @@
 
 use crate::certs::{self, CertInfo};
 use crate::config::{Config, SaslMechanism, ServerConfig, Store};
+use crate::export::{self, ExportFormat};
 use crate::irc::client::HistoryKind;
 use crate::irc::events::{Emitter, Event};
 use crate::irc::manager::Manager;
@@ -74,6 +75,8 @@ struct Inner {
     irc: Arc<Manager>,
     previews: Previewer,
     config_dir: PathBuf,
+    /// Where `/export` writes when no path is given.
+    export_dir: PathBuf,
     keychain: Arc<dyn Keychain>,
     close_to_tray: AtomicBool,
     load_avatars: AtomicBool,
@@ -96,7 +99,7 @@ impl Core {
     /// existing config and log carry over.
     pub fn open_default(sink: impl Fn(&[Event]) + Send + 'static) -> anyhow::Result<Core> {
         let dirs = paths::app_dirs();
-        Self::open(&dirs.config, &dirs.data, sink)
+        Self::open_in(&dirs.config, &dirs.data, paths::export_dir(&dirs.data), secrets::system(), sink)
     }
 
     /// [`Core::open`] with the secrets kept somewhere other than the system
@@ -104,6 +107,17 @@ impl Core {
     pub fn open_with_keychain(
         config_dir: &Path,
         data_dir: &Path,
+        keychain: Arc<dyn Keychain>,
+        sink: impl Fn(&[Event]) + Send + 'static,
+    ) -> anyhow::Result<Core> {
+        // Exports stay inside the given directories, which tests and throwaway runs own.
+        Self::open_in(config_dir, data_dir, data_dir.join("exports"), keychain, sink)
+    }
+
+    fn open_in(
+        config_dir: &Path,
+        data_dir: &Path,
+        export_dir: PathBuf,
         keychain: Arc<dyn Keychain>,
         sink: impl Fn(&[Event]) + Send + 'static,
     ) -> anyhow::Result<Core> {
@@ -117,6 +131,7 @@ impl Core {
             irc: Manager::new(Emitter::spawn(sink), db),
             previews: Previewer::with_disk_cache(data_dir.join("cache")),
             config_dir: config_dir.to_path_buf(),
+            export_dir,
             keychain,
             close_to_tray: AtomicBool::new(false),
             load_avatars: AtomicBool::new(false),
@@ -303,6 +318,28 @@ impl Core {
         self.inner.offload(|inner| {
             inner.previews.clear();
             inner.irc.db().clear_logs().map_err(err)
+        })
+    }
+
+    /// Writes the local log of a buffer (`target` is its case-folded name) to
+    /// a file and resolves to the file's path. `path` is where the user wants
+    /// it (see [`export::destination`]); without one it goes to the Downloads
+    /// folder under `name` and today's date. Nothing is overwritten.
+    pub fn export_log(
+        &self,
+        conn: &str,
+        target: &str,
+        name: &str,
+        title: &str,
+        format: Option<ExportFormat>,
+        path: Option<String>,
+    ) -> Pending<CmdResult<String>> {
+        let (conn, target, name, title) = (conn.to_string(), target.to_string(), name.to_string(), title.to_string());
+        self.inner.offload(move |inner| {
+            let home = std::env::home_dir();
+            let (file, format) = export::destination(&inner.export_dir, home.as_deref(), &name, format, path.as_deref());
+            export::export(inner.irc.db(), &conn, &target, &title, &file, format).map_err(err)?;
+            Ok(file.to_string_lossy().into_owned())
         })
     }
 
@@ -630,6 +667,32 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(texts(&b).await, ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn a_buffer_is_exported_to_the_default_folder_or_where_asked() {
+        use crate::store::LogEntry;
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        for i in 0..3 {
+            let raw = format!("@time=2026-01-01T10:00:0{i}.000Z :ann!u@h PRIVMSG #a :line {i}");
+            core.inner.irc.db().log(LogEntry { network: "c".into(), target: "#a".into(), msg: Message::parse(&raw).unwrap() });
+        }
+        let path = core.export_log("c", "#a", "Libera-#a", "#a on Libera", None, None).await.unwrap();
+        let file = PathBuf::from(&path);
+        assert_eq!(file.parent().unwrap(), fx.dir.path().join("exports"));
+        assert!(file.file_name().unwrap().to_string_lossy().starts_with("Libera-#a-") && path.ends_with(".txt"), "{path}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 4);
+
+        let chosen = fx.dir.path().join("mine.json");
+        let path = core.export_log("c", "#a", "Libera-#a", "", None, Some(chosen.to_string_lossy().into_owned())).await.unwrap();
+        assert_eq!(PathBuf::from(&path), chosen);
+        assert_eq!(serde_json::from_str::<Vec<Message>>(&std::fs::read_to_string(&chosen).unwrap()).unwrap().len(), 3);
+        // The same file again is refused, as is a buffer with no log.
+        let again = core.export_log("c", "#a", "Libera-#a", "", None, Some(path));
+        assert!(again.await.unwrap_err().ends_with("already exists"));
+        let err = core.export_log("c", "#empty", "x", "", Some(ExportFormat::Json), None).await.unwrap_err();
+        assert!(err.contains("no messages are saved"), "{err}");
     }
 
     #[tokio::test]

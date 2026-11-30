@@ -786,6 +786,7 @@ impl MockBackend {
                 ok(app, req, Reply::Hits(hits));
             }
             Effect::ClearLogs { req } => ok(app, req, Reply::Unit),
+            Effect::ExportLog { req, .. } => app.resolve(req, Err("the demo keeps no messages on this computer".into())),
             Effect::LinkPreview { req, url } => self.after(now, 120, Due::Answer(req, preview(&url).map(Reply::Preview))),
             Effect::Avatar { req, url } => ok(app, req, Reply::Text(mock_avatar(&url))),
             Effect::CertInfo { req, .. } => app.resolve(req, Err("file not found".into())),

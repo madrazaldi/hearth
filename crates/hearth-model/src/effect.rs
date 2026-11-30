@@ -5,6 +5,7 @@
 
 use crate::types::{ServerConfig, Settings};
 use hearth_core::certs::CertInfo;
+use hearth_core::export::ExportFormat;
 use hearth_core::irc::message::Message as IrcMessage;
 use hearth_core::preview::Preview;
 use hearth_core::store::{SavedBuffer, SearchHit, SearchQuery};
@@ -87,6 +88,8 @@ pub enum Effect {
     Search { req: ReqId, query: SearchQuery },
     /// `Core::clear_logs()`. Answer: `Reply::Unit`.
     ClearLogs { req: ReqId },
+    /// `Core::export_log(conn, target, name, title, format, path)`; `target` is the folded buffer name. Answer: `Reply::Text` (the file written).
+    ExportLog { req: ReqId, conn: String, target: String, name: String, title: String, format: Option<ExportFormat>, path: Option<String> },
     /// `Core::link_preview(url)`. Answer: `Reply::Preview`.
     LinkPreview { req: ReqId, url: String },
     /// `Core::avatar(url)`. Answer: `Reply::Text` (a data: URL).
@@ -111,6 +114,7 @@ impl Effect {
             | Effect::LocalHistory { req, .. }
             | Effect::Search { req, .. }
             | Effect::ClearLogs { req }
+            | Effect::ExportLog { req, .. }
             | Effect::LinkPreview { req, .. }
             | Effect::Avatar { req, .. }
             | Effect::GenerateCert { req, .. }

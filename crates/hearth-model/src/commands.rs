@@ -41,6 +41,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("motd", "/motd", "Show the message of the day"),
     ("list", "/list", "Browse the channels on this network"),
     ("search", "/search [text]", "Search message history"),
+    ("export", "/export [text|json] [file]", "Save this buffer's stored messages to a file (Downloads by default)"),
     ("ignore", "/ignore [nick|mask]", "Hide messages from someone (no argument lists ignores)"),
     ("unignore", "/unignore <nick|mask>", "Stop ignoring someone"),
     ("watch", "/watch [nick]", "Get told when someone comes online (no argument lists them)"),
@@ -299,6 +300,29 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
         "search" => {
             let rest = ctx.rest.clone();
             ctx.app.open_search(&rest);
+        }
+        "export" => {
+            use hearth_core::export::ExportFormat;
+            let format = match a0.to_ascii_lowercase().as_str() {
+                "json" => Some(ExportFormat::Json),
+                "text" | "txt" => Some(ExportFormat::Text),
+                _ => None,
+            };
+            // The rest is the file, spaces and all.
+            let rest = ctx.rest.trim();
+            let path = if format.is_some() { rest.split_once(char::is_whitespace).map_or("", |(_, p)| p.trim()) } else { rest };
+            let (network, buffer) = (ctx.conn.name().to_string(), ctx.name());
+            let req = ctx.app.env.next_req();
+            ctx.app.pending.insert(req, crate::state::Pending::Export { buf: BufId::new(&ctx.conn.id, ctx.key) });
+            ctx.app.env.emit(Effect::ExportLog {
+                req,
+                conn: ctx.conn.id.clone(),
+                target: ctx.key.to_string(),
+                name: format!("{network}-{buffer}"),
+                title: format!("{buffer} on {network}"),
+                format,
+                path: (!path.is_empty()).then(|| path.to_string()),
+            });
         }
         "ignore" => {
             if a0.is_empty() {

@@ -352,6 +352,9 @@ impl Hearth {
             }
             Effect::Search { req, query } => self.spawn_request(req, core.search(query), Reply::Hits, cx),
             Effect::ClearLogs { req } => self.spawn_request(req, core.clear_logs(), |()| Reply::Unit, cx),
+            Effect::ExportLog { req, conn, target, name, title, format, path } => {
+                self.spawn_request(req, core.export_log(&conn, &target, &name, &title, format, path), Reply::Text, cx)
+            }
             Effect::LinkPreview { req, url } => self.spawn_request(req, core.link_preview(&url), Reply::Preview, cx),
             Effect::Avatar { req, url } => self.spawn_request(req, core.avatar(&url), Reply::Text, cx),
             Effect::GenerateCert { req, server } => self.app.resolve(req, core.generate_cert(&server).map(Reply::Cert)),

@@ -31,9 +31,10 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 - `irc/manager.rs`: owns the connections, spawns a child connection per soju network, and caps the send backlog (`MAX_BACKLOG`).
 - `irc/events.rs`: an emitter that batches events into one delivery per burst.
 - `irc/transport.rs`: TCP/TLS/WebSocket as a line reader and writer, including client certificates.
-- `store.rs`: SQLite (rusqlite, WAL, FTS5). Writes are queued and flushed in batches; reads flush first. Use `Db::memory()` in tests.
+- `store.rs`: SQLite (rusqlite, WAL, FTS5). Every write goes through the writer thread (log lines batched, anything else as a `Db::write` job); the read connection is query-only, and reads flush first. Use `Db::memory()` in tests.
+- `export.rs`: `/export`, a buffer's log as a text or JSON file.
 - `secrets.rs`: the keychain (service `app.hearth.irc`), behind a `Keychain` trait. Entries match what the old Bun build wrote (`Bun.secrets`), so saved passwords carry over. Tests use `MemoryKeychain`; never touch the real keychain from a test.
-- `preview.rs`: link previews and avatars with SSRF guards. Every hop must pass the public-address check.
+- `preview.rs`: link previews and avatars with SSRF guards. Every hop must pass the public-address check. Results are cached in memory (LRU, bounded by bytes) and in `<data>/cache` (`disk_cache.rs`: bounded, expiring; check what comes back from it).
 - `paths.rs`: config/data directories; `HEARTH_CONFIG_DIR`/`HEARTH_DATA_DIR` override them.
 
 **Client state (`crates/hearth-model`)**

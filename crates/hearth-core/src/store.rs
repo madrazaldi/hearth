@@ -78,6 +78,7 @@ fn private(path: &Path) {
 
 const HISTORY_BEFORE: &str = "SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time < ?3 ORDER BY time DESC, id DESC LIMIT ?4";
 const HISTORY_AFTER: &str = "SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time > ?3 ORDER BY time ASC, id ASC LIMIT ?4";
+const PAGE: &str = "SELECT time, id, raw FROM messages WHERE network = ?1 AND target = ?2 AND (time, id) > (?3, ?4) ORDER BY time ASC, id ASC LIMIT ?5";
 
 fn schema() -> String {
     format!("{SCHEMA}{DELETE_TRIGGER}")
@@ -270,6 +271,19 @@ impl Db {
         let mut stmt = db.prepare_cached(HISTORY_AFTER)?;
         let rows = stmt.query_map(params![network, target, after, limit as i64], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    }
+
+    /// A page of a buffer's log, oldest first, as (time, row id, message):
+    /// the `limit` messages after the position `after`, or the first ones.
+    /// Paging by position reaches every row, however many share a time.
+    pub fn page(&self, network: &str, target: &str, after: Option<(i64, i64)>, limit: usize) -> Result<Vec<(i64, i64, Message)>> {
+        self.flush();
+        let db = self.read.lock().unwrap();
+        let mut stmt = db.prepare_cached(PAGE)?;
+        let (time, id) = after.unwrap_or((i64::MIN, i64::MIN));
+        let rows =
+            stmt.query_map(params![network, target, time, id, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|(time, id, raw)| Some((time, id, serde_json::from_str(&raw).ok()?))).collect())
     }
 
     /// Search the log, newest first.
@@ -864,6 +878,10 @@ mod tests {
         // Full text: the index finds the rows, the table is read by rowid.
         let p = list(SearchQuery { from: Some("ann".into()), ..text("deploy") });
         assert!(p.contains("VIRTUAL TABLE INDEX") && p.contains("SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"), "{p}");
+
+        let p = plan(&db, PAGE, vec!["srv".to_string().into(), "#a".to_string().into(), 5.into(), 5.into(), 50.into()]);
+        assert!(p.contains("USING INDEX messages_by_target (network=? AND target=?"), "{p}");
+        no_scan(&p);
 
         for sql in [HISTORY_BEFORE, HISTORY_AFTER] {
             let p = plan(&db, sql, vec!["srv".to_string().into(), "#a".to_string().into(), 5.into(), 50.into()]);
