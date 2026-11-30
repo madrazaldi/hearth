@@ -541,7 +541,7 @@ impl SettingsView {
             ),
             setting_row(
                 "Keep saved messages",
-                Some("Older ones are deleted from this computer when Hearth starts and then every hour. History kept by a server or bouncer is not affected."),
+                Some("Older ones are deleted when Hearth starts, then hourly. Servers and bouncers keep their own history."),
                 segmented(
                     "retention",
                     &[(0u32, "Forever"), (30, "30 days"), (90, "90 days"), (365, "1 year")],
