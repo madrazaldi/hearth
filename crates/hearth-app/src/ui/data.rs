@@ -79,6 +79,8 @@ pub struct NetworkGroup {
     /// A bouncer's own entry: drawn as the small uppercase section label.
     pub is_control: bool,
     pub collapsed: bool,
+    /// Mentions in the buffers hidden while collapsed.
+    pub hidden_highlights: usize,
     /// The server buffer, opened by clicking the row.
     pub server_buffer: BufferId,
     pub buffers: Vec<BufferRow>,

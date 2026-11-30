@@ -230,6 +230,62 @@ fn sidebar_lists_the_network_then_its_buffers_and_hides_a_collapsed_tree() {
     assert!(app.sidebar().iter().all(|n| n.buf.is_none() || n.active));
 }
 
+#[test]
+fn a_collapsed_network_counts_the_mentions_it_hides() {
+    let mut app = channel_app();
+    app.set_focused(false);
+    app.set_now(NOW + 1000);
+    feed(&mut app, &[":bob!b@h PRIVMSG #hearth :me: ping", ":bob!b@h PRIVMSG #hearth :and me again"]);
+    assert_eq!(app.sidebar()[0].hidden_highlights, 0, "the rows themselves show them while expanded");
+    app.set_collapsed(CONN, true);
+    assert_eq!(app.sidebar()[0].hidden_highlights, 2);
+}
+
+#[test]
+fn the_dock_badge_follows_the_mentions_waiting() {
+    let badges = |app: &mut App| -> Vec<u32> {
+        app.take_effects().into_iter().filter_map(|e| if let Effect::SetBadge { count } = e { Some(count) } else { None }).collect()
+    };
+    let mut app = channel_app();
+    let id = id_of(&app, "#hearth");
+    app.open(&id);
+    app.set_focused(false);
+    assert!(badges(&mut app).is_empty(), "nothing waiting yet");
+    app.set_now(NOW + 1000);
+    feed(&mut app, &[":bob!b@h PRIVMSG #hearth :me: ping"]);
+    assert_eq!(badges(&mut app), [1]);
+    feed(&mut app, &[":bob!b@h PRIVMSG #hearth :no mention here"]);
+    assert!(badges(&mut app).is_empty(), "sent only when the count changes");
+    app.set_focused(true);
+    app.mark_read(&id);
+    assert_eq!(badges(&mut app), [0]);
+}
+
+#[test]
+fn commands_that_carry_a_password_are_not_kept_for_recall() {
+    let mut app = channel_app();
+    let id = id_of(&app, "#hearth");
+    for secret in [
+        "/msg NickServ IDENTIFY hunter2",
+        "/ns identify hunter2",
+        "/quote PASS hunter2",
+        "/raw PRIVMSG NickServ :identify hunter2",
+        "/oper root hunter2",
+        "/join #vault hunter2",
+        "  /MSG nickserv set password hunter2",
+    ] {
+        assert!(crate::state::secret_input(secret), "{secret}");
+    }
+    for plain in ["/msg ann identify yourself", "/join #a", "/join #a,#b", "/me passes the salt", "/registered", "hello /oper", "/quote WHOIS ann"] {
+        assert!(!crate::state::secret_input(plain), "{plain}");
+    }
+    type_text(&mut app, &id, "/msg NickServ IDENTIFY hunter2");
+    assert_eq!(app.composer_key(&id, ComposerKey::Enter, false), KeyOutcome::Sent);
+    type_text(&mut app, &id, "hello");
+    assert_eq!(app.composer_key(&id, ComposerKey::Enter, false), KeyOutcome::Sent);
+    assert_eq!(app.input_history(), ["hello"]);
+}
+
 // ── Scroll to a line ──────────────────────────────────────────
 
 #[test]

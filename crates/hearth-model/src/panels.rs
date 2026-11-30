@@ -280,6 +280,8 @@ pub struct SidebarNode {
     pub active: bool,
     pub unread: usize,
     pub highlights: usize,
+    /// Mentions in the buffers a collapsed network hides (network rows).
+    pub hidden_highlights: usize,
     pub level: Option<NotifyLevel>,
     pub joined: bool,
     /// A query's MONITOR state, when known.
@@ -342,6 +344,7 @@ impl App {
                 active: self.active.as_ref() == Some(&net_id),
                 unread: sum.unread,
                 highlights: sum.highlights,
+                hidden_highlights: if c.collapsed && !c.is_control() { hl_total } else { 0 },
                 level: sum.level,
                 joined: true,
                 online: None,
@@ -370,6 +373,7 @@ impl App {
                     active: self.active.as_ref() == Some(&id),
                     unread: sum.unread,
                     highlights: sum.highlights,
+                    hidden_highlights: 0,
                     level: sum.level,
                     joined: b.joined,
                     online,

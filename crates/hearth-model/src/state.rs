@@ -126,9 +126,24 @@ pub enum AvatarState {
 /// Composer input that carries a password and must not be kept for recall.
 pub fn secret_input(line: &str) -> bool {
     let l = line.trim_start().to_lowercase();
-    ["/register", "/verify"]
-        .iter()
-        .any(|c| l.strip_prefix(c).is_some_and(|rest| rest.is_empty() || !rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')))
+    let mut words = l.split_whitespace();
+    let Some(cmd) = words.next().and_then(|w| w.strip_prefix('/')) else { return false };
+    let services =
+        |w: &str| matches!(w, "nickserv" | "ns" | "chanserv" | "cs" | "saslserv" | "operserv" | "os" | "x@channels.undernet.org" | "q@cserve.quakenet.org");
+    match cmd {
+        "register" | "verify" | "oper" | "pass" | "nickserv" | "ns" | "identify" | "auth" | "authenticate" => true,
+        // A services command may carry a password (IDENTIFY, REGISTER, SET PASSWORD, GHOST…).
+        "msg" | "query" | "notice" | "privmsg" | "squery" => words.next().is_some_and(services),
+        "raw" | "quote" => match words.next() {
+            Some("pass" | "oper" | "authenticate" | "identify" | "auth" | "register" | "verify") => true,
+            Some(w) if services(w) => true,
+            Some("privmsg" | "notice" | "squery") => words.next().is_some_and(services),
+            _ => false,
+        },
+        // The third word is the channel's key.
+        "join" | "j" => words.nth(1).is_some(),
+        _ => false,
+    }
 }
 
 pub struct App {
@@ -144,6 +159,8 @@ pub struct App {
     pub ready: bool,
     /// Whether the message list is scrolled to the newest line (set by the UI).
     pub at_bottom: bool,
+    /// The count last sent to the dock badge.
+    badge: u32,
     pub switcher: Option<Switcher>,
     pub search_panel: SearchPanel,
     pub browser: BrowserState,
@@ -205,6 +222,7 @@ impl App {
             focused: true,
             ready: false,
             at_bottom: true,
+            badge: 0,
             switcher: None,
             search_panel: SearchPanel::default(),
             browser: BrowserState::default(),
@@ -251,6 +269,11 @@ impl App {
 
     /// Everything the model wants done since the last call, in order.
     pub fn take_effects(&mut self) -> Vec<Effect> {
+        let waiting = self.attention();
+        if waiting != self.badge {
+            self.badge = waiting;
+            self.env.emit(Effect::SetBadge { count: waiting });
+        }
         self.env.take_effects()
     }
 
@@ -1217,6 +1240,9 @@ impl App {
     }
 
     pub(crate) fn push_input_history(&mut self, value: &str) {
+        if secret_input(value) {
+            return;
+        }
         self.recall.retain(|h| h != value);
         self.recall.insert(0, value.to_string());
         self.recall.truncate(100);

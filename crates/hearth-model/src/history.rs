@@ -131,13 +131,31 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
         if b.pending == Some(req) {
             b.pending = None;
         }
+        let mut more = false;
         match result {
             Ok(Reply::Messages(msgs)) => {
                 apply_history(app, conn, &id.key, &msgs);
+                let now = app.now();
                 let b = conn.buf_mut(&id.key).unwrap();
                 b.history = if mode != HistMode::After && msgs.len() < limit { HistoryState::Done } else { HistoryState::Idle };
+                // A full page of what was missed while away may not be all of it: mark what lies between
+                // it and the lines that came in live, or with none yet, ask for the next page.
+                if let Some(end) = msgs.last().filter(|_| mode == HistMode::After && msgs.len() >= limit).map(|m| msg_time(&m.tags, now)) {
+                    match b.lines().iter().find(|l| l.time > end).map(|l| l.time) {
+                        Some(next) => {
+                            if !b.gaps.iter().any(|g| g.after <= end && end < g.before) {
+                                b.gaps.push(Gap { after: end, before: next });
+                                b.gaps.sort_by_key(|g| g.after);
+                            }
+                        }
+                        None => more = true,
+                    }
+                }
             }
             _ => b.history = HistoryState::Idle,
+        }
+        if more {
+            fetch_history(app, conn, &id.key, HistMode::After);
         }
         let b = conn.buf_mut(&id.key).unwrap();
         b.touch();

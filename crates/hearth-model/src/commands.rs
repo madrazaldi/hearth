@@ -284,7 +284,11 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
         }
         "clear" => {
             if let Some(b) = ctx.conn.buf_mut(ctx.key) {
-                b.set_lines(Vec::new());
+                // What pointed into the old lines goes with them.
+                b.clear();
+                b.divider = 0;
+                b.focus = None;
+                b.reply_to = None;
                 b.history = crate::buffer::HistoryState::Done;
             }
         }

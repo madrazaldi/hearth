@@ -211,6 +211,22 @@ fn clear_empties_the_buffer() {
 }
 
 #[test]
+fn clear_also_drops_what_pointed_into_the_old_lines() {
+    let mut app = in_channel(&[]);
+    feed(&mut app, &["@msgid=m1 :ann!a@h PRIVMSG #a :one"]);
+    let id = id_of(&app, "#a");
+    let line = buf(&app, "#a").lines()[0].clone();
+    let b = app.buffer_mut(&id).unwrap();
+    b.gaps = vec![crate::buffer::Gap { after: 1, before: 2 }];
+    b.divider = line.time;
+    b.focus = Some(crate::buffer::Focus { time: line.time, msgid: None, seq: 1 });
+    b.reply_to = Some(line);
+    run(&mut app, "/clear");
+    let b = buf(&app, "#a");
+    assert!(b.gaps.is_empty() && b.divider == 0 && b.focus.is_none() && b.reply_to.is_none());
+}
+
+#[test]
 fn whois_in_a_query_defaults_to_the_peer() {
     let mut app = new_app();
     connect(&mut app, &[], &[]);

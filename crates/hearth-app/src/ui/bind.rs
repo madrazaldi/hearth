@@ -41,6 +41,7 @@ pub fn sidebar(h: &Hearth) -> SidebarView {
                 status_label: n.status_label,
                 is_control: n.is_control,
                 collapsed: n.collapsed,
+                hidden_highlights: n.hidden_highlights,
                 server_buffer: BufId::server(&n.conn),
                 buffers: Vec::new(),
             });

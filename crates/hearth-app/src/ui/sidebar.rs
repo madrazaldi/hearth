@@ -141,7 +141,7 @@ fn network(net: &NetworkGroup, view: &SidebarView, dispatch: &Dispatch, p: &Pale
             .when(!net.status_label.is_empty(), |d| d.child(div().ml_auto().text_size(px(11.)).text_color(label_color).child(net.status_label.clone())))
     } else {
         let hue = nick_hue(&net.name);
-        let hl: usize = if net.collapsed { net.buffers.iter().map(|b| b.highlights).sum() } else { 0 };
+        let hl = net.hidden_highlights;
         let group = SharedString::from(format!("netrow-{id}"));
         let toggle = {
             let (d, id) = (dispatch.clone(), net.id.clone());
