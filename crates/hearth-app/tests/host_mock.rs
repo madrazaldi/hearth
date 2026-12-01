@@ -418,7 +418,8 @@ fn stress_frames_stay_cheap() {
 fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     use gpui_kit::base::TextSelection;
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
-    let (mut cx, window, _, _) = open_with(MockOptions::default());
+    use hearth_model::types::LineType;
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
     // A selection in the draft from before the drag gives way to the chat's.
     cx.simulate_input(window, "draft");
     cx.simulate_keystrokes(window, &primary("a"));
@@ -439,6 +440,38 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     cx.simulate_keystrokes(window, &primary("c"));
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert_eq!(copied, selected.trim());
+    // Across messages each keeps who said it and when.
+    let said = copied.lines().filter(|l| l.starts_with('[') && l.contains("] <") && l.contains("> ")).count();
+    assert!(said > 1, "nick and time on each message, got {copied:?}");
+
+    // Within one message the text copies as it is: drag along the last text line of a plain message on screen.
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(15, cx)));
+    draw(&mut cx, window);
+    let row = cx.update(|app| {
+        let b = host(app).app.buffer(&id).unwrap();
+        b.lines()
+            .iter()
+            .rev()
+            .filter(|l| l.kind == LineType::Privmsg && l.text.len() > 30 && !l.text.contains("://") && l.reactions.is_empty() && l.reply_to.is_none())
+            .find_map(|l| {
+                let bounds = list.read(app).item_bounds(list.read(app).item_of(l.id, app)?)?;
+                (bounds.top() > px(80.) && bounds.bottom() < px(700.)).then_some(bounds)
+            })
+    });
+    let row = row.expect("a plain message on screen");
+    let y = row.bottom() - px(14.);
+    let (a, b) = (point(row.left() + px(90.), y), point(row.left() + px(200.), y));
+    vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: a, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+    for step in 1..=4 {
+        let at = a + (b - a) * (step as f32 / 4.);
+        vcx.simulate_event(MouseMoveEvent { position: at, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() });
+        draw(&mut cx, window);
+    }
+    vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: b, modifiers: Modifiers::default(), click_count: 1 });
+    draw(&mut cx, window);
+    let within = cx.update_window(window, |_, w, cx| TextSelection::selected_text(w, cx)).unwrap();
+    assert!(!within.is_empty() && !within.contains('\n') && !within.starts_with('['), "a part of one message, got {within:?}");
 
     // One made in the draft after it is the one copied.
     cx.simulate_keystrokes(window, &primary("a"));

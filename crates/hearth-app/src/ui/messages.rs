@@ -766,6 +766,12 @@ fn message_row(data: RowData, order: u64, cont: bool, c: &RowCtx, p: &Palette, w
             }
             rt.segments(&segs, p);
         }
+        rt.copy_prefix(match l.kind {
+            // An action's text already starts with "* nick".
+            LineType::Action => format!("[{clock}] "),
+            LineType::Notice => format!("[{clock}] -{}- ", l.nick),
+            _ => format!("[{clock}] <{}> ", l.nick),
+        });
         rt.finish(SharedString::from(format!("body-{}", l.id)), order, c.dispatch.clone())
     };
 
@@ -1120,7 +1126,7 @@ pub fn image_box(im: &ImageView, w: f32, h: f32, radius: f32) -> AnyElement {
 // ── Events ──────────────────────────────────────────────────
 
 /// An event sentence as one wrapped text element, plus buttons it carries.
-fn event_text(l: &Line, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -> AnyElement {
+fn event_text(l: &Line, clock: &str, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -> AnyElement {
     let muted = p.muted_foreground;
     let mut rt = RichText::new(if l.kind == LineType::Error { p.destructive } else { muted });
     let nicks = c.st.nick_colors;
@@ -1139,6 +1145,7 @@ fn event_text(l: &Line, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -
             EventPart::JoinButton(channel) => join = Some(channel),
         }
     }
+    rt.copy_prefix(format!("[{clock}] "));
     let text = rt.finish(id, order, c.dispatch.clone());
     match join {
         None => text,
@@ -1166,7 +1173,8 @@ fn event_row(l: &Line, order: u64, c: &RowCtx, p: &Palette, cx: &App) -> AnyElem
     let error = l.kind == LineType::Error;
     let gcolor = if error { p.destructive } else { p.muted_foreground };
     let g = || div().font_family(MONO).text_size(px(12.)).text_color(gcolor).child(event_glyph(l.kind));
-    let text = div().flex_1().min_w_0().text_size(px(c.st.font_size * 0.9)).child(event_text(l, order, c, p, SharedString::from(format!("ev-{}", l.id))));
+    let text =
+        div().flex_1().min_w_0().text_size(px(c.st.font_size * 0.9)).child(event_text(l, &clock, order, c, p, SharedString::from(format!("ev-{}", l.id))));
     let row = shell(("line", l.id), &group, false, c.view.flash == Some(l.id), p, c).py(px(2.));
     match c.st.layout {
         Layout::Cozy => row
@@ -1236,12 +1244,13 @@ fn run_row(key: &str, lines: &[usize], c: &RowCtx, p: &Palette, cx: &App) -> Any
 
     let details = open.then(|| {
         v_flex().mt(px(4.)).mb(px(2.)).gap(px(1.)).children(all.iter().map(|(li, l)| {
+            let clock = h.app.clock(l.time);
             h_flex()
                 .gap(px(8.))
                 .items_baseline()
-                .child(mono_time(h.app.clock(l.time), 11., p))
+                .child(mono_time(clock.clone(), 11., p))
                 .child(div().font_family(MONO).text_size(px(12.)).text_color(p.muted_foreground).child(event_glyph(l.kind)))
-                .child(div().child(event_text(l, text_order(*li), c, p, SharedString::from(format!("run-ev-{}", l.id)))))
+                .child(div().child(event_text(l, &clock, text_order(*li), c, p, SharedString::from(format!("run-ev-{}", l.id)))))
         }))
     });
     let clock = h.app.clock(first.time);
