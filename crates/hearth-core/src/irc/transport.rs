@@ -1069,7 +1069,12 @@ mod tests {
                 socks5_accept(&listener, 0).await;
                 socks5_accept(&listener, 5).await;
                 let (mut sock, _) = listener.accept().await.unwrap();
+                // Read the greeting and stay until the client hangs up: closing with unread bytes
+                // resets the link on Windows, and the reset can beat the reply to the client.
+                let mut greeting = [0u8; 3];
+                sock.read_exact(&mut greeting).await.unwrap();
                 sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
+                let _ = sock.read_to_end(&mut Vec::new()).await;
             });
             let err = format!("{:#}", connect(&ep).await.err().unwrap());
             assert_eq!(err, "proxy: the username or password was rejected");
