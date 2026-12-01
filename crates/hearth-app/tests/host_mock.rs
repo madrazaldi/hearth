@@ -1006,3 +1006,47 @@ fn the_header_info_button_swaps_the_member_list_for_the_channel_info() {
     advance(&mut cx, window, 100);
     assert!(cx.update(|app| !host(app).app.channel_info_open && host(app).app.settings.show_members));
 }
+
+fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'static str) {
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+    let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen"));
+    vcx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+    advance(cx, window, 100);
+}
+
+#[test]
+fn the_composer_pickers_insert_an_emoji_and_a_colour_code() {
+    let (mut cx, window, id) = open();
+    cx.simulate_input(window, "hi ");
+    click_at(&mut cx, window, "emoji-btn");
+    click_at(&mut cx, window, "emoji-0");
+    let first = hearth_model::emoji::search_emoji("", 1)[0].ch;
+    assert_eq!(draft(&cx, &id), format!("hi {first}"));
+
+    click_at(&mut cx, window, "color-btn");
+    click_at(&mut cx, window, "color-4");
+    assert_eq!(draft(&cx, &id), format!("hi {first}\x0304"), "red starts at the caret");
+}
+
+#[test]
+fn more_reactions_opens_the_picker_and_a_pick_reacts_and_closes_it() {
+    use hearth_app::ui::data::UiAction;
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let line = cx
+        .update(|app| {
+            let a = &host(app).app;
+            let b = a.buffer(&id)?;
+            b.lines().iter().rev().find(|l| a.can_react(&id, l) && !l.is_self && l.reactions.is_empty()).map(|l| l.id)
+        })
+        .expect("the mock has a message to react to");
+    cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(UiAction::ReactMore(line), w, cx))).unwrap();
+    advance(&mut cx, window, 100);
+    assert_eq!(cx.update(|app| chat.read(app).reacting_to()), Some(line));
+    cx.simulate_input(window, "tada");
+    advance(&mut cx, window, 100);
+    click_at(&mut cx, window, "emoji-0");
+    assert_eq!(cx.update(|app| chat.read(app).reacting_to()), None, "the picker closed");
+    advance(&mut cx, window, 500);
+    let reacted = cx.update(|app| host(app).app.buffer(&id).and_then(|b| b.line_by_id(line)).map(|l| l.reactions.clone()));
+    assert!(reacted.is_some_and(|r| r.iter().any(|(e, _)| e == "🎉")), "the search found :tada: and it was sent");
+}

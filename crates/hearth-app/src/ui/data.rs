@@ -222,6 +222,8 @@ pub enum UiAction {
     JumpToReply(u64),
     CancelReply,
     React(u64, String),
+    /// The full emoji picker, to react to message `id` with any emoji.
+    ReactMore(u64),
     CopyLine(u64),
     DeleteLine(u64),
     /// Right-click on a message: its menu.

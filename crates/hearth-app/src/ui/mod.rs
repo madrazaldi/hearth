@@ -18,6 +18,7 @@ pub mod menus;
 pub mod messages;
 pub mod nick_menu;
 pub mod overlay;
+pub mod pickers;
 pub mod prelude;
 pub mod rich_text;
 pub mod search;

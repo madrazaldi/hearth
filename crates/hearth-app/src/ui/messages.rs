@@ -1364,25 +1364,34 @@ fn tools(l: &Line, can_reply: bool, can_delete: bool, c: &RowCtx, p: &Palette, g
         // One row of emoji under the toolbar, right-aligned with it, as before.
         Popover::new(SharedString::from(format!("react-{id}"))).anchor(Anchor::TopRight).p(px(4.)).trigger(trigger).content(move |_, _, cx| {
             let state = cx.entity();
-            h_flex().gap(px(1.)).children(REACTIONS.map(|e| {
-                let d = d.clone();
-                let state = state.clone();
-                div()
-                    .id(SharedString::from(format!("react-{id}-{e}")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(32.))
-                    .rounded(px(6.75))
-                    .text_size(px(16.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .child(e)
-                    .on_click(move |_, w, cx| {
+            h_flex()
+                .gap(px(1.))
+                .children(REACTIONS.map(|e| {
+                    let d = d.clone();
+                    let state = state.clone();
+                    div()
+                        .id(SharedString::from(format!("react-{id}-{e}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.))
+                        .rounded(px(6.75))
+                        .text_size(px(16.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(e)
+                        .on_click(move |_, w, cx| {
+                            state.update(cx, |s, cx| s.dismiss(w, cx));
+                            d(UiAction::React(id, e.to_string()), w, cx);
+                        })
+                }))
+                .child({
+                    let (d, state) = (d.clone(), state.clone());
+                    icon_button(SharedString::from(format!("react-more-{id}")), "plus", (32., 15.), muted, hover, Some("More reactions"), move |w, cx| {
                         state.update(cx, |s, cx| s.dismiss(w, cx));
-                        d(UiAction::React(id, e.to_string()), w, cx);
+                        d(UiAction::ReactMore(id), w, cx);
                     })
-            }))
+                })
         })
     });
     h_flex()

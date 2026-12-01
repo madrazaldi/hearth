@@ -18,6 +18,7 @@ use super::mentions::MentionsPanel;
 use super::messages::{MessageList, MessageSettings};
 use super::nick_menu::{message_menu, nick_menu};
 use super::overlay::{self, Spec};
+use super::pickers::{EmojiPicker, OnPick};
 use super::prelude::*;
 use super::search::SearchPanel;
 use super::settings::SettingsView;
@@ -49,10 +50,11 @@ enum Overlay {
     Shortcuts,
     Image,
     Mentions,
+    Reaction,
 }
 
-const OVERLAYS: [Overlay; 7] =
-    [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image, Overlay::Mentions];
+const OVERLAYS: [Overlay; 8] =
+    [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image, Overlay::Mentions, Overlay::Reaction];
 
 struct Shown {
     kind: Overlay,
@@ -96,9 +98,11 @@ pub struct ChatWindow {
     shown: Option<Shown>,
     serial: u64,
     /// The overlay flags as of the last sync, to notice which one was raised.
-    flags: [bool; 7],
+    flags: [bool; 8],
     image: Option<(String, ImageView)>,
     lightbox: Option<Entity<Lightbox>>,
+    /// The message the reaction picker is open for.
+    react_for: Option<u64>,
     welcome: Option<Entity<Welcome>>,
     member_filter: Entity<InputState>,
     /// The message filter in the header: open until closed or the buffer changes.
@@ -191,9 +195,10 @@ impl ChatWindow {
             dispatch,
             shown: None,
             serial: 0,
-            flags: [false; 7],
+            flags: [false; 8],
             image: None,
             lightbox: None,
+            react_for: None,
             welcome: None,
             member_filter,
             filter,
@@ -362,7 +367,7 @@ impl ChatWindow {
 
     // ── Overlays ────────────────────────────────────────────
 
-    fn flags_now(&self, cx: &App) -> [bool; 7] {
+    fn flags_now(&self, cx: &App) -> [bool; 8] {
         let a = &self.hearth.read(cx).app;
         [
             a.switcher.is_some(),
@@ -372,6 +377,7 @@ impl ChatWindow {
             a.shortcuts_open,
             self.image.is_some(),
             a.mentions_open,
+            self.react_for.is_some(),
         ]
     }
 
@@ -400,6 +406,9 @@ impl ChatWindow {
         if keep != Overlay::Image {
             self.image = None;
             self.lightbox = None;
+        }
+        if keep != Overlay::Reaction {
+            self.react_for = None;
         }
     }
 
@@ -498,6 +507,20 @@ impl ChatWindow {
                 let e = cx.new(|_| ShortcutsHelp);
                 overlay::open(window, cx, e.into(), Spec { width: 448., top: None, close_button: true }, |_, _| {}, closed);
             }
+            Overlay::Reaction => {
+                let Some(id) = self.react_for else { return };
+                let on_pick: OnPick = Rc::new(move |ch, w, cx| d(UiAction::React(id, ch.to_string()), w, cx));
+                let e = cx.new(|cx| EmojiPicker::new(on_pick, window, cx));
+                let f = e.clone();
+                overlay::open(
+                    window,
+                    cx,
+                    e.into(),
+                    Spec { width: 340., top: None, close_button: false },
+                    move |w, cx| f.update(cx, |p, cx| p.focus(w, cx)),
+                    closed,
+                );
+            }
             Overlay::Mentions => {
                 let e = cx.new(|cx| MentionsPanel::new(d, window, cx));
                 overlay::open(window, cx, e.into(), Spec { width: 560., top: Some(96.), close_button: true }, |_, _| {}, closed);
@@ -529,8 +552,12 @@ impl ChatWindow {
                     app.toggle_mentions()
                 }
             }
-            Overlay::Image => {}
+            Overlay::Image | Overlay::Reaction => {}
         });
+        if kind == Overlay::Reaction {
+            self.react_for = None;
+            self.flags[7] = false;
+        }
         if kind == Overlay::Image {
             self.image = None;
             self.lightbox = None;
@@ -811,6 +838,14 @@ impl ChatWindow {
                 if let Some((buf, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.react(&buf, &line, &emoji));
                 }
+                // A pick in the reaction picker closes it.
+                if self.react_for.take().is_some() {
+                    self.sync(window, cx);
+                }
+            }
+            UiAction::ReactMore(id) => {
+                self.react_for = Some(id);
+                self.sync(window, cx);
             }
             UiAction::ScrollMessages(to) => self.messages.update(cx, |m, cx| m.scroll_by_key(to, cx)),
             UiAction::JumpToReply(id) => {
@@ -914,6 +949,11 @@ impl ChatWindow {
             UiAction::Kick(nick) => self.run(&format!("/kick {nick}"), cx),
             UiAction::Ban(mask) => self.run(&format!("/ban {mask}"), cx),
         }
+    }
+
+    /// The message the reaction picker is open for (tests).
+    pub fn reacting_to(&self) -> Option<u64> {
+        self.react_for
     }
 
     /// The image viewer (tests).

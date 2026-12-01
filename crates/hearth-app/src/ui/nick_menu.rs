@@ -157,10 +157,18 @@ pub fn message_menu(menu: PopupMenu, v: &MessageMenu, dispatch: &Dispatch, windo
     if v.can_react {
         let d = dispatch.clone();
         menu = menu.submenu_with_icon(Some(icon("smile", 15., fg)), "React", window, cx, move |m, _, _| {
-            REACTIONS.iter().fold(m, |m, e| {
+            let more = {
                 let d = d.clone();
-                m.item(PopupMenuItem::new(*e).on_click(move |_, w, cx| d(UiAction::React(id, e.to_string()), w, cx)))
-            })
+                PopupMenuItem::new("More…").on_click(move |_, w, cx| d(UiAction::ReactMore(id), w, cx))
+            };
+            REACTIONS
+                .iter()
+                .fold(m, |m, e| {
+                    let d = d.clone();
+                    m.item(PopupMenuItem::new(*e).on_click(move |_, w, cx| d(UiAction::React(id, e.to_string()), w, cx)))
+                })
+                .separator()
+                .item(more)
         });
     }
     if v.can_copy {

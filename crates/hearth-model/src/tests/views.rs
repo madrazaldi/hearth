@@ -152,3 +152,31 @@ fn the_member_toggle_brings_the_list_back_over_the_info_drawer() {
     app.toggle_members();
     assert!(!app.settings.show_members);
 }
+
+#[test]
+fn the_pickers_insert_at_the_caret_and_colour_the_selection() {
+    let mut app = chat(&[]);
+    let id = id_of(&app, "#a");
+    app.composer_edit(&id, "hi there", 2);
+    app.composer_insert_at(&id, 2, 2, "👋");
+    let c = app.composer(&id).unwrap();
+    assert_eq!((c.text.as_str(), c.caret), ("hi👋 there", 6));
+    // A selection is replaced.
+    app.composer_insert_at(&id, 7, 12, "🌍");
+    assert_eq!(app.composer(&id).unwrap().text, "hi👋 🌍");
+
+    app.composer_edit(&id, "red alert", 0);
+    app.composer_color(&id, 0, 3, 4);
+    let c = app.composer(&id).unwrap();
+    assert_eq!(c.text, "\x0304red\x03 alert");
+    assert_eq!(c.caret, "\x0304red\x03".len());
+    let spans = crate::format::parse_formatting(&c.text);
+    assert_eq!(spans[0].text, "red");
+    assert!(spans[0].fg.is_some(), "the code parses as a colour");
+    // Without a selection the colour starts at the caret, two digits so "1" typed next stays text.
+    app.composer_edit(&id, "x", 1);
+    app.composer_color(&id, 1, 1, 2);
+    assert_eq!(app.composer(&id).unwrap().text, "x\x0302");
+    assert_eq!(crate::format::IRC_COLOR_NAMES.len(), 16);
+    assert!(!crate::emoji::search_emoji("", 64).is_empty(), "an empty search shows emoji to pick from");
+}
