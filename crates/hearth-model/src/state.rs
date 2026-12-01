@@ -190,6 +190,7 @@ pub struct App {
     pub(crate) browser_cache: crate::panels::BrowserCache,
     /// The line to flash after a jump (its id).
     pub(crate) flash: Option<u64>,
+    pub(crate) nav: crate::nav::Nav,
     previews: HashSet<String>,
     preview_cache: ByteLru<Option<Arc<Preview>>>,
     avatars: HashSet<String>,
@@ -204,6 +205,13 @@ pub struct App {
 pub(crate) struct ConnMeta {
     pub parent_id: Option<String>,
     pub name: String,
+}
+
+/// The bytes of text one PRIVMSG or NOTICE to `target` can carry: 510 less room for
+/// ":nick!user@host CMD target :" (the host as others see it is unknown) and CTCP wrapping.
+pub(crate) fn text_budget(conn: &Conn, cmd: &str, target: &str, action: bool) -> usize {
+    let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+    budget.max(60) as usize
 }
 
 impl Default for App {
@@ -252,6 +260,7 @@ impl App {
             timeline_cache: std::cell::RefCell::new(HashMap::new()),
             browser_cache: Default::default(),
             flash: None,
+            nav: Default::default(),
             previews: HashSet::new(),
             preview_cache: ByteLru::new(500, 48 * 1024 * 1024),
             avatars: HashSet::new(),
@@ -383,6 +392,7 @@ impl App {
             }
             Timer::ToastExpire { id } => self.dismiss_toast(id),
             Timer::SaveSettings => self.env.emit(Effect::SaveSettings { settings: self.settings.clone() }),
+            Timer::SaveDrafts => self.save_drafts(),
             Timer::SearchDebounce { run } => crate::search_panel::debounce_fired(self, run),
             Timer::ClearFlash { line } => {
                 if self.flash == Some(line) {
@@ -565,7 +575,7 @@ impl App {
         for id in self.ordered_conn_ids() {
             if let Some(c) = self.conns.get(&id) {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -578,7 +588,7 @@ impl App {
             let c = if id == conn.id { Some(conn) } else { self.conns.get(&id) };
             if let Some(c) = c {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -633,11 +643,14 @@ impl App {
         }
         if let Some(prev) = self.active.clone() {
             if let Some(b) = self.buffer_in(conn, &prev) {
+                b.hold_unread = false;
                 b.divider = 0;
                 b.touch();
             }
         }
-        self.active = Some(id);
+        let prev = self.active.replace(id.clone());
+        self.nav.opened(prev, &id);
+        crate::saved::restore_draft(self, conn, key);
         let b = conn.buf_mut(key).unwrap();
         b.divider = if b.unread() > 0 { b.read_marker } else { 0 };
         b.touch();
@@ -688,6 +701,26 @@ impl App {
         }
     }
 
+    /// The newest lines are on screen: they count as read, unless the user just marked the buffer unread.
+    pub fn mark_seen(&mut self, id: &BufId) {
+        if !self.buffer(id).is_some_and(|b| b.hold_unread) {
+            self.mark_read(id);
+        }
+    }
+
+    pub fn mark_unread(&mut self, id: &BufId) {
+        if let Some(c) = self.conns.get_mut(&id.conn) {
+            crate::unread::mark_unread(c, &id.key);
+        }
+    }
+
+    /// Mark everything on one network read.
+    pub fn mark_network_read(&mut self, conn: &str) {
+        if let Some(c) = self.conns.get_mut(conn) {
+            crate::unread::mark_conn_read(c);
+        }
+    }
+
     /// Load older (or newer) history for a buffer.
     pub fn fetch_history(&mut self, id: &BufId, mode: HistMode) {
         let key = id.key.clone();
@@ -722,6 +755,7 @@ impl App {
             *k = new.to_string();
         }
         self.timeline_cache.borrow_mut().remove(&BufId::new(conn_id, old));
+        self.nav.rekey(conn_id, old, new);
         for p in self.pending.values_mut() {
             match p {
                 Pending::History { buf, .. } | Pending::Around { buf, .. } | Pending::Gap { buf, .. } | Pending::Upload { buf } if same(buf) => to(buf),
@@ -751,6 +785,11 @@ impl App {
         let list = self.all_buffer_ids_in(conn);
         let id = conn.buf_id(key);
         let i = list.iter().position(|x| *x == id);
+        if let Some(pref) = conn.buf(key).map(|b| b.pref_key()).filter(|p| self.settings.drafts.contains_key(p)) {
+            self.update_settings(|s| {
+                s.drafts.remove(&pref);
+            });
+        }
         conn.remove_buffer(key);
         self.timeline_cache.borrow_mut().remove(&id);
         if kind == BufferKind::Query && conn.can_monitor() && !crate::monitor::is_watched(self, conn, &name) {
@@ -983,10 +1022,9 @@ impl App {
         let target = buf.name.clone();
         let reply = reply_to.filter(|_| conn.can_tag("draft/reply"));
         let cmd = kind.command();
-        // Leave room for ":nick!user@host CMD target :" plus CTCP wrapping.
-        let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+        let budget = text_budget(conn, cmd, &target, action);
         let echo = conn.has("echo-message");
-        for (i, part) in split_message(text, budget.max(60) as usize).into_iter().enumerate() {
+        for (i, part) in split_message(text, budget).into_iter().enumerate() {
             let body = if action { format!("\x01ACTION {part}\x01") } else { part.clone() };
             let tags = match reply.filter(|_| i == 0) {
                 Some(r) => format!("@+draft/reply={} ", escape_tag(r)),
@@ -1023,6 +1061,28 @@ impl App {
         self.with_conn(&id.conn, |app, conn| app.send_multiline_in(conn, &key, text, reply.as_deref())).unwrap_or(false)
     }
 
+    /// The number of messages the composer's text will go out as, when a line is
+    /// too long for the server and gets split; `None` when each line fits (or is
+    /// a command, or goes in a multiline batch that the other side joins up again).
+    pub fn composer_split_count(&self, id: &BufId) -> Option<usize> {
+        let c = self.conns.get(&id.conn)?;
+        let b = c.buf(&id.key).filter(|b| b.kind != BufferKind::Server)?;
+        let input = b.composer.text.as_str();
+        let (text, action) = match input.strip_prefix('/') {
+            Some(rest) if rest.starts_with('/') => (rest, false),
+            Some(rest) => (rest.strip_prefix("me ").or_else(|| rest.strip_prefix("ME "))?, true),
+            None => (input, false),
+        };
+        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let batched = !action && lines.len() > 1 && c.has("batch") && parse_multiline_cap(c.cap_values.get("draft/multiline").map(String::as_str)).is_some();
+        if lines.is_empty() || batched {
+            return None;
+        }
+        let budget = text_budget(c, "PRIVMSG", &b.name, action);
+        let parts: usize = if action { split_message(text, budget).len() } else { lines.iter().map(|l| split_message(l, budget).len()).sum() };
+        (parts > if action { 1 } else { lines.len() }).then_some(parts)
+    }
+
     pub(crate) fn send_multiline_in(&mut self, conn: &mut Conn, key: &str, text: &str, reply_to: Option<&str>) -> bool {
         let Some(buf) = conn.buf(key) else { return false };
         let Some(limits) = parse_multiline_cap(conn.cap_values.get("draft/multiline").map(String::as_str)) else { return false };
@@ -1034,8 +1094,7 @@ impl App {
             return false;
         }
         let target = buf.name.clone();
-        let budget = 510_i64 - (conn.nick.len() + 100 + "PRIVMSG".len() + target.len()) as i64;
-        let batches = multiline_batches(text, limits, budget.max(60) as usize);
+        let batches = multiline_batches(text, limits, text_budget(conn, "PRIVMSG", &target, false));
         if batches.is_empty() {
             return false;
         }
@@ -1182,6 +1241,7 @@ impl App {
 
     pub(crate) fn browse_channels_in(&mut self, conn: &mut Conn) {
         self.browser_conn = Some(conn.id.clone());
+        self.browser.selected = 0;
         let now = self.now();
         let stale = match &conn.channel_list {
             None => true,
@@ -1482,7 +1542,8 @@ impl App {
         match ev {
             IrcEvent::ConnAdded { conn, server, parent, netid } => {
                 if !self.conns.contains_key(conn) {
-                    let c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    let mut c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    c.collapsed = self.settings.collapsed.contains(&c.pref_key());
                     self.conns.insert(conn.clone(), c);
                     self.refresh_names();
                 }
@@ -1519,6 +1580,7 @@ impl App {
                         b.touch();
                     }
                     conn.online.clear();
+                    conn.who_pending.clear();
                     conn.metadata.clear();
                     conn.touch_roster();
                     if was == ConnStatus::Connected || error.is_some() {

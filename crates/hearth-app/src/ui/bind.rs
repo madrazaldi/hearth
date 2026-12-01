@@ -63,6 +63,8 @@ pub fn sidebar(h: &Hearth) -> SidebarView {
             online: n.online,
             typing: n.typing,
             picture,
+            pinned: n.pinned,
+            draft: n.draft,
         });
     }
 
@@ -122,6 +124,7 @@ pub fn header(h: &Hearth) -> Option<HeaderView> {
         member_count: b.member_count(),
         show_members: app.settings.show_members,
         picture: if b.kind == BufferKind::Query { nick_pic(h, c, &b.name) } else { Pic(None) },
+        pinned: app.is_pinned(b),
     })
 }
 
@@ -174,6 +177,7 @@ pub fn composer(h: &Hearth) -> Option<ComposerView> {
         suggestions: app.composer_suggestions(&id),
         can_upload: app.can_upload(&id),
         uploading: b.composer.uploading,
+        split_into: app.composer_split_count(&id),
         buffer: id,
     })
 }

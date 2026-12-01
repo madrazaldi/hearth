@@ -168,11 +168,13 @@ pub struct BrowserState {
     pub sort: ChannelSort,
     /// Largest, last or Z to A first. Users start descending (the busiest channels first), the others ascending.
     pub descending: bool,
+    /// The row Up and Down move and Enter joins.
+    pub selected: usize,
 }
 
 impl Default for BrowserState {
     fn default() -> Self {
-        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true }
+        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true, selected: 0 }
     }
 }
 
@@ -287,6 +289,7 @@ impl App {
 
     pub fn browser_set_query(&mut self, q: &str) {
         self.browser.query = q.to_string();
+        self.browser.selected = 0;
         self.env.touch();
     }
 
@@ -298,7 +301,25 @@ impl App {
             self.browser.sort = sort;
             self.browser.descending = sort == ChannelSort::Users;
         }
+        self.browser.selected = 0;
         self.env.touch();
+    }
+
+    /// Move the browser's highlighted row (Up and Down), stopping at the ends.
+    pub fn browser_move(&mut self, delta: i32) {
+        let n = self.browser_view().map_or(0, |v| v.items.len());
+        if n == 0 {
+            return;
+        }
+        self.browser.selected = (self.browser.selected as i64 + delta as i64).clamp(0, n as i64 - 1) as usize;
+        self.env.touch();
+    }
+
+    /// Enter: join (or open) the highlighted channel. False if there is none.
+    pub fn browser_join_selected(&mut self) -> bool {
+        let Some(name) = self.browser_view().and_then(|v| v.items.get(self.browser.selected).map(|c| c.name.clone())) else { return false };
+        self.browser_join(&name);
+        true
     }
 
     /// Join (or open) a channel from the browser and close it.
@@ -346,6 +367,10 @@ pub struct SidebarNode {
     pub online: Option<bool>,
     /// Someone is typing in this conversation.
     pub typing: bool,
+    /// Pinned to the top of its network.
+    pub pinned: bool,
+    /// Has unsent text in its composer (buffers other than the open one).
+    pub draft: bool,
     /// For screen readers.
     pub label: String,
     /// The first letter, for a network tile.
@@ -413,13 +438,15 @@ impl App {
                 joined: true,
                 online: None,
                 typing: false,
+                pinned: false,
+                draft: false,
                 label: parts.join(", "),
                 initial: crate::rows::initial(c.name()),
             });
             if !c.is_control() && c.collapsed {
                 continue;
             }
-            for b in c.channel_buffers() {
+            for b in self.ordered_buffers(c) {
                 let id = b.id();
                 let sum = self.summary(&id);
                 let online = (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten();
@@ -442,6 +469,8 @@ impl App {
                     joined: b.joined,
                     online,
                     typing,
+                    pinned: self.is_pinned(b),
+                    draft: self.active.as_ref() != Some(&id) && self.has_draft(b),
                     label: crate::a11y::buffer_label(&crate::a11y::BufferLabel {
                         name: &b.name,
                         kind: b.kind,
@@ -461,16 +490,24 @@ impl App {
     }
 
     pub fn toggle_collapsed(&mut self, conn: &str) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = !c.collapsed;
-            self.env.touch();
+        if let Some(c) = self.conns.get(conn) {
+            self.set_collapsed(conn, !c.collapsed);
         }
     }
 
+    /// Fold or unfold a network in the sidebar; remembered across restarts.
     pub fn set_collapsed(&mut self, conn: &str, collapsed: bool) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = collapsed;
-            self.env.touch();
+        let Some(c) = self.conns.get_mut(conn) else { return };
+        c.collapsed = collapsed;
+        let pref = c.pref_key();
+        self.env.touch();
+        if self.settings.collapsed.contains(&pref) != collapsed {
+            self.update_settings(|s| {
+                s.collapsed.retain(|p| *p != pref);
+                if collapsed {
+                    s.collapsed.push(pref);
+                }
+            });
         }
     }
 
@@ -481,6 +518,10 @@ impl App {
 
     pub fn toggle_members(&mut self) {
         self.update_settings(|s| s.show_members = !s.show_members);
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.update_settings(|s| s.show_sidebar = !s.show_sidebar);
     }
 }
 

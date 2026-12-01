@@ -329,7 +329,7 @@ impl ChatWindow {
                     app.at_bottom = true;
                 }
                 if app.focused && app.at_bottom {
-                    app.mark_read(&id);
+                    app.mark_seen(&id);
                 }
             });
         }
@@ -653,6 +653,10 @@ impl ChatWindow {
         self.act(cx, |app| app.toggle_members());
     }
 
+    pub(super) fn toggle_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.act(cx, |app| app.toggle_sidebar());
+    }
+
     fn browsing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         !self.locked() && !overlay::is_open(window, cx)
     }
@@ -660,6 +664,13 @@ impl ChatWindow {
     pub(super) fn step_buffer(&mut self, delta: i32, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.browsing(window, cx) {
             self.act(cx, |app| app.step(delta, unread));
+        }
+    }
+
+    /// Move between buffers by history (back, forward, recent), outside dialogs.
+    pub(super) fn navigate(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut hearth_model::App)) {
+        if self.browsing(window, cx) {
+            self.act(cx, f);
         }
     }
 
@@ -716,6 +727,10 @@ impl ChatWindow {
                 }
             }),
             UiAction::MarkRead(id) => self.act(cx, |app| app.mark_read(&id)),
+            UiAction::MarkUnread(id) => self.act(cx, |app| app.mark_unread(&id)),
+            UiAction::MarkNetworkRead(conn) => self.act(cx, |app| app.mark_network_read(&conn)),
+            UiAction::MarkAllRead => self.act(cx, |app| app.mark_all_read()),
+            UiAction::SetPinned(id, pinned) => self.act(cx, |app| app.set_pinned(&id, pinned)),
             UiAction::SetNotify(id, level) => self.act(cx, |app| app.set_notify(&id, level)),
             UiAction::OpenNick(nick) => self.open_nick(&nick, window, cx),
             UiAction::JoinChannel(name) => {
@@ -845,9 +860,9 @@ impl Render for ChatWindow {
                 .children(toast_layer(&self.hearth, &p, cx))
                 .into_any_element();
         }
-        let (show_members, sidebar_w) = {
+        let (show_members, show_sidebar, sidebar_w) = {
             let s = &host(cx).app.settings;
-            (s.show_members, s.sidebar_width as f32)
+            (s.show_members, s.show_sidebar, s.sidebar_width as f32)
         };
 
         // Built in `sync`, when the model last changed something they show.
@@ -900,6 +915,29 @@ impl Render for ChatWindow {
         let menu =
             self.nick_menu.as_ref().map(|(m, at, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(m.clone())).with_priority(1));
         let _ = window;
+        // The conversation is a panel inset into the window, which is the sidebar's colour.
+        let conversation = div().size_full().pt(px(8.)).pr(px(8.)).pb(px(8.)).child(
+            div().relative().size_full().overflow_hidden().rounded(px(14.)).bg(p.background).border_1().border_color(p.border).shadow_xs().child(main).child(
+                // Invisible until files are dragged over the window; the drag style fades it in.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(14.))
+                    .opacity(0.)
+                    .bg(p.background.opacity(0.85))
+                    .border_2()
+                    .border_color(p.brand)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.brand)
+                    .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths, cx)))
+                    .child(drop_label),
+            ),
+        );
         div()
             .size_full()
             .bg(p.sidebar)
@@ -920,7 +958,7 @@ impl Render for ChatWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(if show_sidebar {
                 h_resizable("shell")
                     .with_state(&self.resizable)
                     .on_resize(move |state, window, cx| {
@@ -929,44 +967,11 @@ impl Render for ChatWindow {
                         }
                     })
                     .child(resizable_panel().size(px(sidebar_w)).size_range(px(190.)..px(420.)).fixed().child(sidebar))
-                    .child(
-                        resizable_panel().child(
-                            // The conversation is a panel inset into the window, which is the sidebar's colour.
-                            div().size_full().pt(px(8.)).pr(px(8.)).pb(px(8.)).child(
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .overflow_hidden()
-                                    .rounded(px(14.))
-                                    .bg(p.background)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .shadow_xs()
-                                    .child(main)
-                                    .child(
-                                        // Invisible until files are dragged over the window; the drag style fades it in.
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(14.))
-                                            .opacity(0.)
-                                            .bg(p.background.opacity(0.85))
-                                            .border_2()
-                                            .border_color(p.brand)
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.brand)
-                                            .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
-                                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths, cx)))
-                                            .child(drop_label),
-                                    ),
-                            ),
-                        ),
-                    ),
-            )
+                    .child(resizable_panel().child(conversation))
+                    .into_any_element()
+            } else {
+                div().size_full().pl(px(8.)).child(conversation).into_any_element()
+            })
             .children(menu)
             .children(toast_layer(&self.hearth, &p, cx))
             .into_any_element()

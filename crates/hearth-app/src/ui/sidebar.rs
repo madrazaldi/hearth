@@ -272,13 +272,13 @@ fn buffer_row(b: &BufferRow, ix: usize, view: &SidebarView, dispatch: &Dispatch,
 
     let more = {
         let (dispatch, id) = (dispatch.clone(), b.id.clone());
-        let (kind, joined, level) = (b.kind, b.joined, b.level);
+        let (kind, joined, level, pinned) = (b.kind, b.joined, b.level, b.pinned);
         div().invisible().group_hover(group.clone(), |s| s.visible()).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
             Button::new(("buf-more", ix))
                 .ghost()
                 .xsmall()
                 .icon(icon("ellipsis", 14., p.muted_foreground))
-                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level }, &dispatch, w, cx)),
+                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level, pinned }, &dispatch, w, cx)),
         )
     };
 
@@ -319,7 +319,7 @@ fn buffer_row(b: &BufferRow, ix: usize, view: &SidebarView, dispatch: &Dispatch,
         )
 }
 
-/// Mention badge, mute marker, or typing dots; hidden while the row is hovered.
+/// Mention badge, mute marker, typing dots, draft or pin; hidden while the row is hovered.
 fn trailing(b: &BufferRow, p: &Palette, cx: &App) -> AnyElement {
     if b.muted() {
         div().pr(px(4.)).child(icon("bell-off", 12., p.muted_foreground.opacity(0.7))).into_any_element()
@@ -327,6 +327,10 @@ fn trailing(b: &BufferRow, p: &Palette, cx: &App) -> AnyElement {
         count_badge(b.highlights, cx).into_any_element()
     } else if b.typing && b.kind == BufferKind::Query {
         h_flex().gap(px(2.)).pr(px(4.)).children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(p.muted_foreground))).into_any_element()
+    } else if b.draft {
+        div().pr(px(4.)).child(icon("pencil", 12., p.muted_foreground.opacity(0.8))).into_any_element()
+    } else if b.pinned {
+        div().pr(px(4.)).child(icon("pin", 12., p.muted_foreground.opacity(0.5))).into_any_element()
     } else {
         div().into_any_element()
     }

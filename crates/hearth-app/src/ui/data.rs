@@ -61,6 +61,9 @@ pub struct BufferRow {
     pub typing: bool,
     /// The person's picture (queries).
     pub picture: Pic,
+    pub pinned: bool,
+    /// Unsent text waits in its composer.
+    pub draft: bool,
 }
 
 impl BufferRow {
@@ -121,6 +124,7 @@ pub struct HeaderView {
     pub member_count: usize,
     pub show_members: bool,
     pub picture: Pic,
+    pub pinned: bool,
 }
 
 // ── Messages ────────────────────────────────────────────────
@@ -189,6 +193,8 @@ pub struct ComposerView {
     pub can_upload: bool,
     /// Uploads in flight for this buffer.
     pub uploading: u32,
+    /// A line is too long for the server: the text will go out as this many messages.
+    pub split_into: Option<usize>,
 }
 
 // ── Actions ─────────────────────────────────────────────────
@@ -200,6 +206,11 @@ pub enum UiAction {
     CloseBuffer(BufferId),
     Rejoin(BufferId),
     MarkRead(BufferId),
+    MarkUnread(BufferId),
+    /// Every buffer of a connection (by id).
+    MarkNetworkRead(String),
+    MarkAllRead,
+    SetPinned(BufferId, bool),
     SetNotify(BufferId, Option<NotifyLevel>),
     OpenNick(String),
     OpenUrl(String),

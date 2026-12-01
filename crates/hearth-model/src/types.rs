@@ -84,6 +84,7 @@ pub struct Settings {
     pub send_typing: bool,
     pub show_typing: bool,
     pub sidebar_width: u32,
+    pub show_sidebar: bool,
     /// Keep a local copy of messages (offline scrollback and search).
     pub store_logs: bool,
     /// Delete saved messages older than this many days; 0 keeps everything.
@@ -115,6 +116,12 @@ pub struct Settings {
     pub aliases: BTreeMap<String, String>,
     /// Not acted on yet (the composer has no spellchecker); kept so a saved choice survives.
     pub spellcheck: bool,
+    /// Buffers listed first in their network, by `Buffer::pref_key`.
+    pub pinned: Vec<String>,
+    /// Networks folded in the sidebar, by `Conn::pref_key`.
+    pub collapsed: Vec<String>,
+    /// Unsent composer text, by `Buffer::pref_key`.
+    pub drafts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -134,6 +141,7 @@ impl Default for Settings {
             send_typing: true,
             show_typing: true,
             sidebar_width: 248,
+            show_sidebar: true,
             store_logs: true,
             log_retention_days: 0,
             link_previews: false,
@@ -150,6 +158,9 @@ impl Default for Settings {
             network_highlights: BTreeMap::new(),
             aliases: BTreeMap::new(),
             spellcheck: true,
+            pinned: Vec::new(),
+            collapsed: Vec::new(),
+            drafts: BTreeMap::new(),
         }
     }
 }

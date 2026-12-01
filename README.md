@@ -123,16 +123,21 @@ Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `
 | ⌘K | Jump to any buffer (type a `#channel` to join it) |
 | ⌥↑ / ⌥↓ | Previous / next buffer (add ⇧ for unread only) |
 | ⌘1–9 | Go to the Nth channel |
+| Ctrl+Tab / Ctrl+⇧Tab | Recently used buffers (keep tapping Tab to go further back) |
+| ⌘[ / ⌘] | Back / forward through opened buffers (Alt+← / Alt+→ on Windows and Linux) |
 | ⌘F | Filter messages in the current buffer |
 | ⌘⇧F | Search messages |
 | ⌘W | Close the window (Ctrl+W closes or leaves the buffer on Windows and Linux) |
+| ⌘⇧W | Close or leave the buffer |
 | ⌘⇧M | Toggle the member list |
+| ⌘⇧D | Toggle the sidebar |
 | ⌘, | Open Settings |
 | ⌘/ | Show all keyboard shortcuts |
 | Esc | Close a panel or cancel a reply |
 | Tab / ⇧Tab | Complete a nick, channel, command or alias |
 | ↑ / ↓ | Input history |
 | ⇧↵ | New line |
+| ⌘B / ⌘I / ⌘U | Bold, italic or underline the selection |
 | PgUp / PgDn | Scroll the messages |
 | Home / End | Oldest / newest messages, from an empty box |
 

@@ -22,6 +22,7 @@ pub fn count_highlights(lines: &[Line], read_marker: i64, everything: bool) -> u
 pub(crate) fn mark_read(conn: &mut Conn, key: &str) {
     let has_marker = conn.has("draft/read-marker");
     let Some(b) = conn.buf_mut(key) else { return };
+    b.hold_unread = false;
     let Some(last) = b.last_line().map(|l| l.time) else { return };
     if last <= b.read_marker {
         return;
@@ -32,6 +33,25 @@ pub(crate) fn mark_read(conn: &mut Conn, key: &str) {
     }
     // Debounced so scrolling through a burst sends one MARKREAD.
     conn.env.schedule(400, Timer::MarkRead { conn: conn.id.clone(), key: key.to_string() });
+}
+
+/// Move the read marker back to just before the newest message from someone else,
+/// so the buffer counts as unread again. Local only: read markers on the server only move forward.
+pub(crate) fn mark_unread(conn: &mut Conn, key: &str) {
+    let Some(b) = conn.buf_mut(key) else { return };
+    let Some(t) = b.lines().iter().rev().find(|l| !l.is_self && counted(l.kind)).map(|l| l.time) else { return };
+    if b.read_marker >= t {
+        b.set_read_marker(t - 1);
+    }
+    b.divider = b.read_marker;
+    b.hold_unread = true;
+}
+
+/// Mark every buffer of a connection read.
+pub(crate) fn mark_conn_read(conn: &mut Conn) {
+    for key in std::iter::once(String::new()).chain(conn.keys()) {
+        mark_read(conn, &key);
+    }
 }
 
 #[cfg(test)]
