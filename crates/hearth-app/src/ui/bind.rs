@@ -41,6 +41,7 @@ pub fn sidebar(h: &Hearth) -> SidebarView {
                 status_label: n.status_label,
                 is_control: n.is_control,
                 collapsed: n.collapsed,
+                hidden_highlights: n.hidden_highlights,
                 server_buffer: BufId::server(&n.conn),
                 buffers: Vec::new(),
             });
@@ -62,6 +63,8 @@ pub fn sidebar(h: &Hearth) -> SidebarView {
             online: n.online,
             typing: n.typing,
             picture,
+            pinned: n.pinned,
+            draft: n.draft,
         });
     }
 
@@ -120,7 +123,9 @@ pub fn header(h: &Hearth) -> Option<HeaderView> {
         online: (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten(),
         member_count: b.member_count(),
         show_members: app.settings.show_members,
+        info_open: app.channel_info_open,
         picture: if b.kind == BufferKind::Query { nick_pic(h, c, &b.name) } else { Pic(None) },
+        pinned: app.is_pinned(b),
     })
 }
 
@@ -173,6 +178,7 @@ pub fn composer(h: &Hearth) -> Option<ComposerView> {
         suggestions: app.composer_suggestions(&id),
         can_upload: app.can_upload(&id),
         uploading: b.composer.uploading,
+        split_into: app.composer_split_count(&id),
         buffer: id,
     })
 }
@@ -201,9 +207,15 @@ pub fn nick_menu(h: &Hearth, nick: &str) -> Option<NickMenuView> {
         can_moderate: m.can_moderate,
         is_op: m.is_op,
         is_voice: m.is_voice,
+        ban_mask: m.ban_mask,
         show_avatar: h.app.settings.load_avatars && m.avatar.is_some(),
         picture: if c.profile(nick).avatar.is_some() { picture } else { Pic(None) },
     })
+}
+
+/// What the menu on a message of the open buffer offers.
+pub fn message_menu(h: &Hearth, line_id: u64) -> Option<MessageMenu> {
+    h.app.message_menu(h.app.active()?, line_id)
 }
 
 pub fn settings_data(h: &Hearth) -> SettingsData {

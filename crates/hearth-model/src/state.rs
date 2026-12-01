@@ -92,9 +92,13 @@ pub(crate) enum Pending {
         url: String,
     },
     ClearLogs,
+    Export {
+        buf: BufId,
+    },
     Upload {
         buf: BufId,
     },
+    SaveFile,
     /// Answered for the UI to pick up with `App::take_result`.
     Ui,
 }
@@ -124,11 +128,30 @@ pub enum AvatarState {
 }
 
 /// Composer input that carries a password and must not be kept for recall.
+/// A services nick (lowercase), whose conversations carry passwords.
+pub(crate) fn is_services(w: &str) -> bool {
+    matches!(w, "nickserv" | "ns" | "chanserv" | "cs" | "saslserv" | "operserv" | "os" | "x@channels.undernet.org" | "q@cserve.quakenet.org")
+}
+
 pub fn secret_input(line: &str) -> bool {
     let l = line.trim_start().to_lowercase();
-    ["/register", "/verify"]
-        .iter()
-        .any(|c| l.strip_prefix(c).is_some_and(|rest| rest.is_empty() || !rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')))
+    let mut words = l.split_whitespace();
+    let Some(cmd) = words.next().and_then(|w| w.strip_prefix('/')) else { return false };
+    let services = is_services;
+    match cmd {
+        "register" | "verify" | "oper" | "pass" | "nickserv" | "ns" | "chanserv" | "cs" | "operserv" | "os" | "identify" | "auth" | "authenticate" => true,
+        // A services command may carry a password (IDENTIFY, REGISTER, SET PASSWORD, GHOST…).
+        "msg" | "query" | "notice" | "privmsg" | "squery" => words.next().is_some_and(services),
+        "raw" | "quote" => match words.next() {
+            Some("pass" | "oper" | "authenticate" | "identify" | "auth" | "register" | "verify") => true,
+            Some(w) if services(w) => true,
+            Some("privmsg" | "notice" | "squery") => words.next().is_some_and(services),
+            _ => false,
+        },
+        // The third word is the channel's key.
+        "join" | "j" => words.nth(1).is_some(),
+        _ => false,
+    }
 }
 
 pub struct App {
@@ -144,6 +167,8 @@ pub struct App {
     pub ready: bool,
     /// Whether the message list is scrolled to the newest line (set by the UI).
     pub at_bottom: bool,
+    /// The count last sent to the dock badge.
+    badge: u32,
     pub switcher: Option<Switcher>,
     pub search_panel: SearchPanel,
     pub browser: BrowserState,
@@ -151,6 +176,14 @@ pub struct App {
     pub browser_conn: Option<String>,
     pub settings_open: Option<SettingsView>,
     pub shortcuts_open: bool,
+    /// The mentions panel is showing.
+    pub mentions_open: bool,
+    /// The channel info drawer replaces the member list.
+    pub channel_info_open: bool,
+    /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
+    pub server_draft: Option<ServerConfig>,
+    /// `irc://` links for a server whose connection has not been added yet, by server id.
+    pub(crate) pending_urls: Vec<(String, crate::irc_url::IrcUrl)>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
     pub onboarding: bool,
     pub welcome: WelcomeFlow,
@@ -165,20 +198,31 @@ pub struct App {
     pub(crate) searches: HashMap<u64, crate::search::Job>,
     pub(crate) search_pages: HashMap<u64, crate::search::SearchPage>,
     pub(crate) timeline_cache: std::cell::RefCell<HashMap<BufId, (crate::timeline::TimelineKey, Arc<crate::timeline::Timeline>)>>,
+    pub(crate) browser_cache: crate::panels::BrowserCache,
     /// The line to flash after a jump (its id).
     pub(crate) flash: Option<u64>,
+    pub(crate) nav: crate::nav::Nav,
     previews: HashSet<String>,
     preview_cache: ByteLru<Option<Arc<Preview>>>,
     avatars: HashSet<String>,
     avatar_cache: ByteLru<Option<Arc<str>>>,
     last_prune: i64,
     last_away_check: i64,
+    /// The seconds the reconnect countdowns showed at the last tick, folded into one number.
+    last_countdown: i64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ConnMeta {
     pub parent_id: Option<String>,
     pub name: String,
+}
+
+/// The bytes of text one PRIVMSG or NOTICE to `target` can carry: 510 less room for
+/// ":nick!user@host CMD target :" (the host as others see it is unknown) and CTCP wrapping.
+pub(crate) fn text_budget(conn: &Conn, cmd: &str, target: &str, action: bool) -> usize {
+    let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+    budget.max(60) as usize
 }
 
 impl Default for App {
@@ -205,12 +249,17 @@ impl App {
             focused: true,
             ready: false,
             at_bottom: true,
+            badge: 0,
             switcher: None,
             search_panel: SearchPanel::default(),
             browser: BrowserState::default(),
             browser_conn: None,
             settings_open: None,
             shortcuts_open: false,
+            mentions_open: false,
+            channel_info_open: false,
+            server_draft: None,
+            pending_urls: Vec::new(),
             onboarding: false,
             welcome: WelcomeFlow::default(),
             toasts: Vec::new(),
@@ -223,13 +272,16 @@ impl App {
             searches: HashMap::new(),
             search_pages: HashMap::new(),
             timeline_cache: std::cell::RefCell::new(HashMap::new()),
+            browser_cache: Default::default(),
             flash: None,
+            nav: Default::default(),
             previews: HashSet::new(),
             preview_cache: ByteLru::new(500, 48 * 1024 * 1024),
             avatars: HashSet::new(),
             avatar_cache: ByteLru::new(1000, 16 * 1024 * 1024),
             last_prune: now,
             last_away_check: now,
+            last_countdown: 0,
         }
     }
 
@@ -251,12 +303,25 @@ impl App {
 
     /// Everything the model wants done since the last call, in order.
     pub fn take_effects(&mut self) -> Vec<Effect> {
+        let waiting = self.attention();
+        if waiting != self.badge {
+            self.badge = waiting;
+            self.env.emit(Effect::SetBadge { count: waiting });
+        }
         self.env.take_effects()
     }
 
     /// Bumps on every change; redraw when it differs from the last one you saw.
     pub fn revision(&self) -> u64 {
         self.env.revision()
+    }
+
+    /// Like [`App::revision`], but still while only a draft changes (typing,
+    /// the caret, completion). Everything but the composer can go by this one;
+    /// a member list goes by [`Buffer::members_rev`] and [`Conn::roster_rev`],
+    /// a message list by [`Buffer::lines_rev`].
+    pub fn chrome_revision(&self) -> u64 {
+        self.env.chrome_revision()
     }
 
     /// When [`App::tick`] next has work, in epoch milliseconds, if ever.
@@ -272,8 +337,9 @@ impl App {
         if self.settings.auto_away_minutes > 0 && !self.focused {
             consider(self.last_away_check + 30_000);
         }
-        if self.conns.values().any(|c| c.retry_at > now) {
-            consider(now + 1000);
+        // The countdown shows whole seconds, rounded: wake when the nearest one changes.
+        for c in self.conns.values().filter(|c| c.retry_at > now) {
+            consider(now + (c.retry_at - now + 500).rem_euclid(1000) + 1);
         }
         if !self.toasts.is_empty() {
             // Toasts have their own timers.
@@ -288,6 +354,16 @@ impl App {
             self.run_timer(t);
         }
         let now = self.now();
+        // The sidebar counts the seconds down to a reconnect: a new number is a change to show.
+        let countdown = self
+            .conns
+            .values()
+            .filter(|c| c.retry_at > 0)
+            .fold(0i64, |acc, c| acc.wrapping_mul(31).wrapping_add((c.retry_at - now + 500).div_euclid(1000).max(0)));
+        if countdown != self.last_countdown {
+            self.last_countdown = countdown;
+            self.env.touch();
+        }
         if now - self.last_prune >= 2000 {
             self.last_prune = now;
             self.prune_typing();
@@ -330,6 +406,7 @@ impl App {
             }
             Timer::ToastExpire { id } => self.dismiss_toast(id),
             Timer::SaveSettings => self.env.emit(Effect::SaveSettings { settings: self.settings.clone() }),
+            Timer::SaveDrafts => self.save_drafts(),
             Timer::SearchDebounce { run } => crate::search_panel::debounce_fired(self, run),
             Timer::ClearFlash { line } => {
                 if self.flash == Some(line) {
@@ -512,7 +589,7 @@ impl App {
         for id in self.ordered_conn_ids() {
             if let Some(c) = self.conns.get(&id) {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -525,7 +602,7 @@ impl App {
             let c = if id == conn.id { Some(conn) } else { self.conns.get(&id) };
             if let Some(c) = c {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -580,11 +657,14 @@ impl App {
         }
         if let Some(prev) = self.active.clone() {
             if let Some(b) = self.buffer_in(conn, &prev) {
+                b.hold_unread = false;
                 b.divider = 0;
                 b.touch();
             }
         }
-        self.active = Some(id);
+        let prev = self.active.replace(id.clone());
+        self.nav.opened(prev, &id);
+        crate::saved::restore_draft(self, conn, key);
         let b = conn.buf_mut(key).unwrap();
         b.divider = if b.unread() > 0 { b.read_marker } else { 0 };
         b.touch();
@@ -635,6 +715,33 @@ impl App {
         }
     }
 
+    /// The newest lines are on screen: they count as read, unless the user just marked the buffer unread.
+    pub fn mark_seen(&mut self, id: &BufId) {
+        if !self.buffer(id).is_some_and(|b| b.hold_unread) {
+            self.mark_read(id);
+        }
+    }
+
+    pub fn mark_unread(&mut self, id: &BufId) {
+        let open = self.active.as_ref() == Some(id);
+        if let Some(c) = self.conns.get_mut(&id.conn) {
+            crate::unread::mark_unread(c, &id.key);
+            // Held only while it stays open; one marked from the sidebar is read when next opened.
+            if let Some(b) = c.buf_mut(&id.key) {
+                // Only if there was something to mark: `unread::mark_unread` sets it then.
+                b.hold_unread &= open;
+                b.touch();
+            }
+        }
+    }
+
+    /// Mark everything on one network read.
+    pub fn mark_network_read(&mut self, conn: &str) {
+        if let Some(c) = self.conns.get_mut(conn) {
+            crate::unread::mark_conn_read(c);
+        }
+    }
+
     /// Load older (or newer) history for a buffer.
     pub fn fetch_history(&mut self, id: &BufId, mode: HistMode) {
         let key = id.key.clone();
@@ -669,6 +776,7 @@ impl App {
             *k = new.to_string();
         }
         self.timeline_cache.borrow_mut().remove(&BufId::new(conn_id, old));
+        self.nav.rekey(conn_id, old, new);
         for p in self.pending.values_mut() {
             match p {
                 Pending::History { buf, .. } | Pending::Around { buf, .. } | Pending::Gap { buf, .. } | Pending::Upload { buf } if same(buf) => to(buf),
@@ -698,7 +806,13 @@ impl App {
         let list = self.all_buffer_ids_in(conn);
         let id = conn.buf_id(key);
         let i = list.iter().position(|x| *x == id);
+        if let Some(pref) = conn.buf(key).map(|b| b.pref_key()).filter(|p| self.settings.drafts.contains_key(p)) {
+            self.update_settings(|s| {
+                s.drafts.remove(&pref);
+            });
+        }
         conn.remove_buffer(key);
+        self.timeline_cache.borrow_mut().remove(&id);
         if kind == BufferKind::Query && conn.can_monitor() && !crate::monitor::is_watched(self, conn, &name) {
             conn.send(format!("MONITOR - {name}"));
         }
@@ -774,6 +888,7 @@ impl App {
             return;
         }
         self.meta.remove(id);
+        self.timeline_cache.borrow_mut().retain(|b, _| b.conn != id);
         if self.active.as_ref().is_some_and(|a| a.conn == id) {
             self.active = None;
             if let Some(first) = self.all_buffer_ids().into_iter().next() {
@@ -881,7 +996,8 @@ impl App {
     }
 
     /// Decides whether a message deserves a system notification and queues it.
-    pub(crate) fn maybe_notify_in(&mut self, conn: &Conn, key: &str, nick: &str, text: &str, important: bool) {
+    /// `at` is the message's time and msgid, so clicking the notification can jump to it.
+    pub(crate) fn maybe_notify_in(&mut self, conn: &Conn, key: &str, nick: &str, text: &str, important: bool, at: (i64, Option<&str>)) {
         let Some(b) = conn.buf(key) else { return };
         let level = self.notify_level(b);
         let is_query = b.kind == BufferKind::Query;
@@ -890,7 +1006,8 @@ impl App {
             return;
         }
         let place = if is_query { nick.to_string() } else { format!("{nick} in {}", b.name) };
-        self.env.emit(crate::notify::notification(&format!("{place} · {}", conn.name()), &strip_formatting(text)));
+        let target = crate::effect::NotifyTarget { buf: conn.buf_id(key), time: at.0, msgid: at.1.map(String::from) };
+        self.env.emit(crate::notify::notification(&format!("{place} · {}", conn.name()), &strip_formatting(text), Some(target)));
     }
 
     // ── Presence ─────────────────────────────────────────────
@@ -906,9 +1023,8 @@ impl App {
         for c in self.conns.values_mut() {
             if c.auto_away {
                 c.auto_away = false;
-                if c.away && c.status == ConnStatus::Connected {
-                    c.send("AWAY");
-                }
+                // Offline too: the engine remembers it for the next registration.
+                c.send("AWAY");
             }
         }
     }
@@ -927,10 +1043,9 @@ impl App {
         let target = buf.name.clone();
         let reply = reply_to.filter(|_| conn.can_tag("draft/reply"));
         let cmd = kind.command();
-        // Leave room for ":nick!user@host CMD target :" plus CTCP wrapping.
-        let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+        let budget = text_budget(conn, cmd, &target, action);
         let echo = conn.has("echo-message");
-        for (i, part) in split_message(text, budget.max(60) as usize).into_iter().enumerate() {
+        for (i, part) in split_message(text, budget).into_iter().enumerate() {
             let body = if action { format!("\x01ACTION {part}\x01") } else { part.clone() };
             let tags = match reply.filter(|_| i == 0) {
                 Some(r) => format!("@+draft/reply={} ", escape_tag(r)),
@@ -967,6 +1082,28 @@ impl App {
         self.with_conn(&id.conn, |app, conn| app.send_multiline_in(conn, &key, text, reply.as_deref())).unwrap_or(false)
     }
 
+    /// The number of messages the composer's text will go out as, when a line is
+    /// too long for the server and gets split; `None` when each line fits (or is
+    /// a command, or goes in a multiline batch that the other side joins up again).
+    pub fn composer_split_count(&self, id: &BufId) -> Option<usize> {
+        let c = self.conns.get(&id.conn)?;
+        let b = c.buf(&id.key).filter(|b| b.kind != BufferKind::Server)?;
+        let input = b.composer.text.as_str();
+        let (text, action) = match input.strip_prefix('/') {
+            Some(rest) if rest.starts_with('/') => (rest, false),
+            Some(rest) => (rest.strip_prefix("me ").or_else(|| rest.strip_prefix("ME "))?, true),
+            None => (input, false),
+        };
+        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let batched = !action && lines.len() > 1 && c.has("batch") && parse_multiline_cap(c.cap_values.get("draft/multiline").map(String::as_str)).is_some();
+        if lines.is_empty() || batched {
+            return None;
+        }
+        let budget = text_budget(c, "PRIVMSG", &b.name, action);
+        let parts: usize = if action { split_message(text, budget).len() } else { lines.iter().map(|l| split_message(l, budget).len()).sum() };
+        (parts > if action { 1 } else { lines.len() }).then_some(parts)
+    }
+
     pub(crate) fn send_multiline_in(&mut self, conn: &mut Conn, key: &str, text: &str, reply_to: Option<&str>) -> bool {
         let Some(buf) = conn.buf(key) else { return false };
         let Some(limits) = parse_multiline_cap(conn.cap_values.get("draft/multiline").map(String::as_str)) else { return false };
@@ -978,8 +1115,7 @@ impl App {
             return false;
         }
         let target = buf.name.clone();
-        let budget = 510_i64 - (conn.nick.len() + 100 + "PRIVMSG".len() + target.len()) as i64;
-        let batches = multiline_batches(text, limits, budget.max(60) as usize);
+        let batches = multiline_batches(text, limits, text_budget(conn, "PRIVMSG", &target, false));
         if batches.is_empty() {
             return false;
         }
@@ -1126,6 +1262,7 @@ impl App {
 
     pub(crate) fn browse_channels_in(&mut self, conn: &mut Conn) {
         self.browser_conn = Some(conn.id.clone());
+        self.browser.selected = 0;
         let now = self.now();
         let stale = match &conn.channel_list {
             None => true,
@@ -1133,7 +1270,7 @@ impl App {
         };
         if stale && conn.status == ConnStatus::Connected {
             let items = conn.channel_list.take().map(|l| l.items).unwrap_or_default();
-            conn.channel_list = Some(crate::conn::ChannelList { loading: true, items, at: now });
+            conn.channel_list = Some(crate::conn::ChannelList::new(true, items, now));
             conn.send("LIST");
         }
         self.env.touch();
@@ -1217,6 +1354,9 @@ impl App {
     }
 
     pub(crate) fn push_input_history(&mut self, value: &str) {
+        if secret_input(value) {
+            return;
+        }
         self.recall.retain(|h| h != value);
         self.recall.insert(0, value.to_string());
         self.recall.truncate(100);
@@ -1276,6 +1416,13 @@ impl App {
             b.touch();
         }
         self.env.emit(Effect::UploadBytes { req, server, url, name: name.to_string(), content_type: content_type.to_string(), data: Secret(data) });
+    }
+
+    /// Write a picture from the image viewer to `path` (chosen in the save dialog).
+    pub fn save_file(&mut self, path: &str, data: Vec<u8>) {
+        let req = self.env.next_req();
+        self.pending.insert(req, Pending::SaveFile);
+        self.env.emit(Effect::SaveFile { req, path: path.to_string(), data: Secret(data) });
     }
 
     /// Upload a file by path.
@@ -1341,6 +1488,22 @@ impl App {
             Pending::ClearLogs => match result {
                 Ok(_) => self.toast("Saved messages deleted", ToastKind::Info),
                 Err(e) => self.toast_error(e),
+            },
+            Pending::SaveFile => match result {
+                Ok(Reply::Text(path)) => self.toast(format!("Saved to {path}"), ToastKind::Info),
+                Ok(_) => {}
+                Err(e) => self.toast_error(format!("Couldn't save the image: {e}")),
+            },
+            Pending::Export { buf } => match result {
+                Ok(Reply::Text(path)) => {
+                    let mut l = self.env.line(LineType::Info);
+                    l.text = format!("Saved this buffer's messages to {path}");
+                    if let Some(b) = self.buffer_mut(&buf) {
+                        b.push(l);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.toast_error(format!("Export failed: {e}")),
             },
             Pending::Upload { buf } => {
                 if let Some(b) = self.buffer_mut(&buf) {
@@ -1412,9 +1575,13 @@ impl App {
         match ev {
             IrcEvent::ConnAdded { conn, server, parent, netid } => {
                 if !self.conns.contains_key(conn) {
-                    let c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    let mut c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    c.collapsed = self.settings.collapsed.contains(&c.pref_key());
                     self.conns.insert(conn.clone(), c);
                     self.refresh_names();
+                    if parent.is_none() {
+                        self.open_pending_urls(server, conn);
+                    }
                 }
             }
             IrcEvent::ConnRemoved { conn } => self.remove_conn(conn),
@@ -1422,6 +1589,7 @@ impl App {
             | IrcEvent::Registered { conn, .. }
             | IrcEvent::Caps { conn, .. }
             | IrcEvent::Isupport { conn, .. }
+            | IrcEvent::Lag { conn, .. }
             | IrcEvent::Message { conn, .. } => {
                 let ev = ev.clone();
                 self.with_conn(conn, |app, c| app.handle_conn_event(c, ev));
@@ -1434,6 +1602,7 @@ impl App {
             IrcEvent::Status { status, error, retry_in, .. } => {
                 let was = conn.status;
                 conn.status = status;
+                conn.lag_ms = None;
                 conn.error = error.clone();
                 conn.retry_at = match retry_in {
                     Some(s) if s > 0 => self.now() + s as i64 * 1000,
@@ -1447,7 +1616,9 @@ impl App {
                         b.touch();
                     }
                     conn.online.clear();
+                    conn.who_pending.clear();
                     conn.metadata.clear();
+                    conn.touch_roster();
                     if was == ConnStatus::Connected || error.is_some() {
                         let mut text = String::from("Disconnected");
                         if let Some(e) = &error {
@@ -1479,6 +1650,7 @@ impl App {
                 conn.set_isupport(isupport);
                 self.refresh_name_in(conn);
             }
+            IrcEvent::Lag { ms, .. } => conn.lag_ms = Some(ms),
             IrcEvent::Message { msg, .. } => {
                 let bouncer = msg.command == "BOUNCER";
                 crate::incoming::handle_message(self, conn, &msg);
@@ -1513,7 +1685,12 @@ impl App {
 
     fn on_connected(&mut self, conn: &mut Conn) {
         conn.error = None;
-        conn.auto_away = false;
+        // A new session starts out present, unless the engine restored the
+        // away message (draft/pre-away), which the server confirms with 306.
+        conn.away = false;
+        if !conn.has("draft/pre-away") {
+            conn.auto_away = false;
+        }
         self.maybe_restore_active(conn, "");
         if self.active.is_none() {
             self.open_in(conn, "");

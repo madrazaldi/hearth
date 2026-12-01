@@ -138,7 +138,8 @@ impl SettingsView {
         let is_new = id == "new";
         let row = self.data.servers.iter().find(|r| r.config.id == id).cloned();
         let cfg: ServerConfig = if is_new {
-            ServerConfig::default()
+            // Filled in by an irc:// link to a server we do not know yet.
+            hearth(cx).update(cx, |h, _| h.app.server_draft.take()).unwrap_or_default()
         } else if let Some(r) = &row {
             r.config.clone()
         } else {
@@ -370,10 +371,16 @@ impl SettingsView {
         let p = cx.hearth().clone();
         let this = cx.entity();
         let s = &self.data.settings;
-        let (phase, version, unavailable) = {
+        let (phase, version, unavailable, notes) = {
             let h = host(cx);
-            (h.updates.phase.clone(), env!("CARGO_PKG_VERSION"), h.updates.unavailable_reason())
+            (h.updates.phase.clone(), env!("CARGO_PKG_VERSION"), h.updates.unavailable_reason(), h.updates.notes.clone())
         };
+        // What the offered release changes, under its version.
+        let notes = notes
+            .filter(|_| matches!(phase, UpdatePhase::Available(_) | UpdatePhase::Installing { .. }))
+            .map(|n| crate::host::updates::notes_excerpt(&n))
+            .filter(|n| !n.is_empty())
+            .map(|n| div().id("update-notes").text_size(px(12.)).text_color(p.muted_foreground).whitespace_normal().child(n));
         let busy = matches!(phase, UpdatePhase::Checking | UpdatePhase::Installing { .. });
         let status = match (&unavailable, &phase) {
             (Some(why), _) => why.clone(),
@@ -409,6 +416,14 @@ impl SettingsView {
                     Self::setter(&this, |s, v| s.close_to_tray = v),
                     &p,
                 ),
+                switch_row(
+                    "launch-at-login",
+                    "Open at login",
+                    Some("Start Hearth when you log in to this computer."),
+                    s.launch_at_login,
+                    Self::setter(&this, |s, v| s.launch_at_login = v),
+                    &p,
+                ),
                 setting_row(
                     "Mark me away",
                     Some("When Hearth has been in the background this long. You're marked back when you return."),
@@ -435,12 +450,18 @@ impl SettingsView {
                     .gap(px(16.))
                     .items_center()
                     .child(
-                        v_flex().flex_1().min_w_0().gap(px(2.)).child(div().text_size(px(13.5)).child(format!("Hearth {version}"))).child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if matches!(phase, UpdatePhase::Error(_)) { p.destructive } else { p.muted_foreground })
-                                .child(status),
-                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).child(format!("Hearth {version}")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if matches!(phase, UpdatePhase::Error(_)) { p.destructive } else { p.muted_foreground })
+                                    .child(status),
+                            )
+                            .children(notes),
                     )
                     .child(div().flex_none().child(button))
                     .into_any_element(),
@@ -537,6 +558,18 @@ impl SettingsView {
                 Some("Keeps scrollback across restarts and makes messages searchable. Stored only on this device."),
                 s.store_logs,
                 Self::setter(&this, |s, v| s.store_logs = v),
+                &p,
+            ),
+            setting_row(
+                "Keep saved messages",
+                Some("Older ones are deleted when Hearth starts, then hourly. Servers and bouncers keep their own history."),
+                segmented(
+                    "retention",
+                    &[(0u32, "Forever"), (30, "30 days"), (90, "90 days"), (365, "1 year")],
+                    s.log_retention_days,
+                    Self::setter(&this, |s, v| s.log_retention_days = v),
+                    cx,
+                ),
                 &p,
             ),
             setting_row("Saved messages", Some("Deleting them doesn't affect history kept by a server or bouncer."), clear, &p),

@@ -7,7 +7,7 @@ use crate::commands::{command_infos, CommandInfo};
 use crate::effect::Effect;
 use crate::emoji::{emoji_query, search_emoji, typed_shortcode, Emoji};
 use crate::state::{App, ToastKind, TypingState};
-use crate::types::Line;
+use crate::types::{Line, LineType};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -138,7 +138,7 @@ impl App {
         let b = self.buffer_mut(id)?;
         let r = f(&mut b.composer, &aliases);
         b.composer.refresh_selection(&aliases);
-        b.touch();
+        b.touch_draft();
         Some(r)
     }
 
@@ -199,6 +199,54 @@ impl App {
         });
     }
 
+    /// Wrap the selection (`start..end`, bytes) in a formatting code such as
+    /// bold (`\x02`), or put a pair at the caret to type between.
+    pub fn composer_wrap(&mut self, id: &BufId, start: usize, end: usize, code: char) {
+        self.with_composer(id, |c, _| {
+            let (start, end) = (start.min(end), start.max(end));
+            if end > c.text.len() || !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) {
+                return;
+            }
+            let t = format!("{}{code}{}{code}{}", &c.text[..start], &c.text[start..end], &c.text[end..]);
+            // After the closing code with a selection; between the pair without one.
+            let caret = if start == end { start + code.len_utf8() } else { end + 2 * code.len_utf8() };
+            c.set_text(t, caret);
+            c.completion = None;
+        });
+    }
+
+    /// Replace the selection (`start..end`, bytes) with `s` (an emoji from the picker), caret after it.
+    pub fn composer_insert_at(&mut self, id: &BufId, start: usize, end: usize, s: &str) {
+        self.with_composer(id, |c, _| {
+            let (start, end) = (start.min(end).min(c.text.len()), start.max(end).min(c.text.len()));
+            if !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) {
+                return;
+            }
+            let t = format!("{}{s}{}", &c.text[..start], &c.text[end..]);
+            c.set_text(t, start + s.len());
+            c.completion = None;
+        });
+    }
+
+    /// Colour the selection with mIRC colour `n` (0–15), or start that colour at the caret.
+    /// Two digits always, so a digit typed next is not read as part of the code.
+    pub fn composer_color(&mut self, id: &BufId, start: usize, end: usize, n: u8) {
+        self.with_composer(id, |c, _| {
+            let (start, end) = (start.min(end).min(c.text.len()), start.max(end).min(c.text.len()));
+            if !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) {
+                return;
+            }
+            let code = format!("\x03{n:02}");
+            let (t, caret) = if start == end {
+                (format!("{}{code}{}", &c.text[..start], &c.text[end..]), start + code.len())
+            } else {
+                (format!("{}{code}{}\x03{}", &c.text[..start], &c.text[start..end], &c.text[end..]), end + code.len() + 1)
+            };
+            c.set_text(t, caret);
+            c.completion = None;
+        });
+    }
+
     /// Put the nickname-change command in the box.
     pub fn composer_prompt_nick(&mut self, id: &BufId) {
         let Some(nick) = self.conns.get(&id.conn).map(|c| c.nick.clone()) else { return };
@@ -250,7 +298,7 @@ impl App {
         let Some(b) = self.buffer_mut(id) else { return KeyOutcome::Ignored };
         let pre = key_pre(&mut b.composer, key, shift, &history, &aliases);
         b.composer.refresh_selection(&aliases);
-        b.touch();
+        b.touch_draft();
         match pre {
             KeyPre::Done(o) => o,
             KeyPre::Tab => self.composer_tab(id, shift),
@@ -328,7 +376,7 @@ impl App {
         comp.end = comp.start + insert.len();
         c.set_text(text, comp.end);
         c.completion = Some(comp);
-        self.env.touch();
+        self.env.touch_draft();
         KeyOutcome::Handled
     }
 
@@ -354,6 +402,8 @@ impl App {
             b.composer.completion = None;
             b.touch();
         }
+        // The saved draft goes too.
+        self.env.schedule(1000, crate::env::Timer::SaveDrafts);
         self.send_typing(id, TypingState::Done);
         true
     }
@@ -377,6 +427,27 @@ impl App {
                 b.touch();
             }
         }
+    }
+
+    /// Put a message into the composer as a quote (`> <nick> text`), ahead of what was already typed.
+    pub fn composer_quote(&mut self, id: &BufId, line: &Line) {
+        let text: String = crate::format::strip_formatting(&line.text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote = match line.kind {
+            LineType::Action => format!("> * {} {text}", line.nick),
+            _ => format!("> <{}> {text}", line.nick),
+        };
+        self.with_composer(id, |c, _| {
+            let rest = c.text.trim();
+            let t = if rest.is_empty() { format!("{quote} ") } else { format!("{quote} {rest}") };
+            let caret = t.len();
+            c.set_text(t, caret);
+        });
+    }
+
+    /// Copy any text (a link from a message) to the clipboard.
+    pub fn copy_text(&mut self, text: &str) {
+        self.env.emit(Effect::CopyText { text: text.to_string() });
+        self.toast("Copied", ToastKind::Info);
     }
 
     /// Copy a message's text (without formatting codes) to the clipboard.

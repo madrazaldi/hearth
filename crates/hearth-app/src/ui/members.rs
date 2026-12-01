@@ -96,6 +96,10 @@ impl RenderOnce for MemberList {
                                     .child(
                                         h_flex()
                                             .id(SharedString::from(format!("member-{}", m.nick)))
+                                            .debug_selector({
+                                                let n = m.nick.clone();
+                                                move || format!("member-{n}")
+                                            })
                                             .size_full()
                                             .px(px(7.))
                                             .gap(px(8.75))
@@ -103,7 +107,11 @@ impl RenderOnce for MemberList {
                                             .rounded(px(6.75))
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(hover))
-                                            .on_click(move |_, w, cx| d(UiAction::OpenNick(nick.clone()), w, cx))
+                                            .on_click({
+                                                let (d, nick) = (d.clone(), nick.clone());
+                                                move |_, w, cx| d(UiAction::OpenNick(nick.clone()), w, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |_, w, cx| d(UiAction::OpenNick(nick.clone()), w, cx))
                                             .child(
                                                 div()
                                                     .relative()

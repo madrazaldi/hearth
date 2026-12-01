@@ -74,7 +74,8 @@ pub fn chathistory_request(buf: &Buffer, mode: HistMode, max: usize) -> (usize, 
     let (first, last) = (buf.lines().first(), buf.last_line());
     if let (HistMode::After, Some(last)) = (mode, last) {
         let limit = max.min(1000);
-        return (limit, format!("CHATHISTORY AFTER {} timestamp={} {limit}", buf.name, iso_time(last.time)));
+        let from = last.time.max(buf.catchup_after.unwrap_or(i64::MIN));
+        return (limit, format!("CHATHISTORY AFTER {} timestamp={} {limit}", buf.name, iso_time(from)));
     }
     let limit = max.min(100);
     if let (HistMode::Before, Some(first)) = (mode, first) {
@@ -125,19 +126,59 @@ pub(crate) fn fetch_history(app: &mut App, conn: &mut Conn, key: &str, mode: His
     app.pending.insert(req, Pending::History { buf: id, mode, limit });
 }
 
+/// The most pages one catch-up asks for after the first.
+const MAX_CATCHUP_PAGES: u32 = 50;
+
 pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode, limit: usize, result: Result<Reply, String>) {
     app.with_conn(&id.conn, |app, conn| {
         let Some(b) = conn.buf_mut(&id.key) else { return };
         if b.pending == Some(req) {
             b.pending = None;
         }
+        let mut more = false;
+        // Where this page was asked from (see `chathistory_request`).
+        let asked_from = b.last_line().map(|l| l.time).max(b.catchup_after);
+        // A page that did not go on from an earlier one starts a new catch-up.
+        if b.catchup_after.take().is_none() {
+            b.catchup_pages = 0;
+        }
         match result {
             Ok(Reply::Messages(msgs)) => {
                 apply_history(app, conn, &id.key, &msgs);
+                let now = app.now();
                 let b = conn.buf_mut(&id.key).unwrap();
                 b.history = if mode != HistMode::After && msgs.len() < limit { HistoryState::Done } else { HistoryState::Idle };
+                // A full page of what was missed while away may not be all of it: mark what lies between
+                // it and the lines that came in live, or with none yet, ask for the next page.
+                // A reaction sent as context for the page may be newer than its last message; going on
+                // from it would skip the messages in between.
+                // Context lines do not count toward the page's limit either.
+                let mut regular = msgs.iter().filter(|m| !m.tags.contains_key("draft/chathistory-context"));
+                let full = regular.clone().count() >= limit;
+                if let Some(end) = regular.next_back().filter(|_| mode == HistMode::After && full).map(|m| msg_time(&m.tags, now)) {
+                    match b.lines().iter().find(|l| l.time > end).map(|l| l.time) {
+                        Some(next) => {
+                            if !b.gaps.iter().any(|g| g.after <= end && end < g.before) {
+                                b.gaps.push(Gap { after: end, before: next });
+                                b.gaps.sort_by_key(|g| g.after);
+                            }
+                        }
+                        // Go on from the page's own end: a page of ignored senders or reactions adds no
+                        // line to start from. A page that ends where it began would only come back again.
+                        // Bounded too: lines without a time tag are stamped on arrival and always look new.
+                        None if Some(end) > asked_from && b.catchup_pages < MAX_CATCHUP_PAGES => {
+                            b.catchup_after = Some(end);
+                            b.catchup_pages += 1;
+                            more = true;
+                        }
+                        None => {}
+                    }
+                }
             }
             _ => b.history = HistoryState::Idle,
+        }
+        if more {
+            fetch_history(app, conn, &id.key, HistMode::After);
         }
         let b = conn.buf_mut(&id.key).unwrap();
         b.touch();

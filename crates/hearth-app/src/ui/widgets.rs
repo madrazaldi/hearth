@@ -8,6 +8,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use hearth_model::state::ToastKind;
 
 /// A ghost icon button: `(size, icon_size)` px, the button square, rounded, tinted on hover.
+/// Screen readers hear it as a button named by its tooltip.
 pub fn icon_button(
     id: impl Into<ElementId>,
     name: &str,
@@ -29,7 +30,8 @@ pub fn icon_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .child(icon(name, icon_size, color))
-        .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)))
+        .role(Role::Button)
+        .when_some(tip, |d, tip| d.aria_label(tip).tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)))
         .on_click(move |_, window, cx| on_click(window, cx))
 }
 

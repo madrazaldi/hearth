@@ -12,12 +12,13 @@ pub struct BufferFacts {
     pub kind: BufferKind,
     pub joined: bool,
     pub level: Option<NotifyLevel>,
+    pub pinned: bool,
 }
 
 pub fn buffer_menu(
     menu: PopupMenu,
     id: &BufferId,
-    BufferFacts { kind, joined, level }: BufferFacts,
+    BufferFacts { kind, joined, level, pinned }: BufferFacts,
     dispatch: &Dispatch,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
@@ -28,7 +29,20 @@ pub fn buffer_menu(
         PopupMenuItem::new(label).icon(icon(icon_name, 15., fg)).on_click(move |_, window, cx| d(action.clone(), window, cx))
     };
     let leave = if kind == BufferKind::Channel && joined { "Leave channel" } else { "Close" };
-    let mut menu = menu.item(item("Mark as read", "check-check", UiAction::MarkRead(id.clone())));
+    let mut menu = menu
+        .item(item("Mark as read", "check-check", UiAction::MarkRead(id.clone())))
+        .item(item("Mark as unread", "mail", UiAction::MarkUnread(id.clone())))
+        .item(item("Mark network as read", "check-check", UiAction::MarkNetworkRead(id.conn.clone())))
+        .item(item("Mark all as read", "check-check", UiAction::MarkAllRead))
+        .separator()
+        .item(if pinned {
+            item("Unpin", "pin-off", UiAction::SetPinned(id.clone(), false))
+        } else {
+            item("Pin to top", "pin", UiAction::SetPinned(id.clone(), true))
+        });
+    if kind == BufferKind::Channel {
+        menu = menu.item(item("Channel info", "info", UiAction::ToggleChannelInfo));
+    }
     if kind == BufferKind::Channel && !joined {
         menu = menu.item(item("Rejoin", "refresh-cw", UiAction::Rejoin(id.clone())));
     }

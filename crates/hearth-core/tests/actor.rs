@@ -62,6 +62,25 @@ async fn sts_upgrades_plaintext_to_tls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_server_password_is_never_sent_in_plaintext_to_a_server_with_an_sts_policy() {
+    let h = Harness::new().await;
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let mut server = h.server();
+    server.password = "serverpw".into();
+    h.mgr.connect(&server);
+
+    let mut p = Peer::accept(&h.listener).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    p.send(&format!(":srv CAP * LS :sts=port={tls_port},duration=300")).await;
+    tokio::time::timeout(Duration::from_secs(10), tls_listener.accept()).await.unwrap().unwrap();
+    // Everything the plaintext link carried before the client hung up.
+    let rest = p.closed().await;
+    assert!(rest.iter().all(|l| !l.contains("serverpw")), "{rest:?}");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn labeled_history_and_app_labels() {
     let h = Harness::new().await;
     h.mgr.connect(&h.server());
@@ -105,6 +124,26 @@ async fn labeled_history_and_app_labels() {
     p.send(":srv BATCH -r").await;
     let whois = h.event(|m| m.command == "311").await;
     assert_eq!(whois.tag("label"), Some("f7"));
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_starting_with_a_multibyte_character_does_not_end_the_connection() {
+    let h = Harness::new().await;
+    h.mgr.connect(&h.server());
+    let mut p = Peer::accept(&h.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :").await;
+    p.expect("CAP END").await;
+    p.send(":srv 001 me :Welcome").await;
+    p.send(":srv 005 me CHANTYPES=# STATUSMSG=@+ :are supported").await;
+
+    p.send(":x!u@h PRIVMSG \u{e9}mile :bonjour").await;
+    p.send(":x!u@h PRIVMSG @#ops :to the ops").await;
+    p.send(":x!u@h PRIVMSG @\u{2603} :not a channel").await;
+    p.assert_quiet().await;
+    h.db.flush();
+    assert_eq!(h.db.history("t", "#ops", None, 10).unwrap().len(), 1, "the status prefix is dropped");
     h.mgr.disconnect_all();
 }
 

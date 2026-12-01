@@ -81,3 +81,22 @@ fn applies_to_replayed_history_too() {
     assert!(line(&app, ":ann!a@h PRIVMSG #a :deploy now"));
     assert!(!line(&app, ":GitBot!g@h PRIVMSG #a :deploy now"));
 }
+
+#[test]
+fn a_notification_names_the_buffer_and_message_it_is_about() {
+    use crate::effect::{Effect, NotifyTarget};
+    let mut app = setup();
+    feed(&mut app, &["@msgid=m1;time=2026-01-01T00:00:01.000Z :ann!a@h PRIVMSG #a :me: look", ":bob!b@h PRIVMSG me :hi there"]);
+    let targets: Vec<_> = effects(&mut app)
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Notify { target, .. } => target,
+            _ => None,
+        })
+        .collect();
+    let chan = id_of(&app, "#a");
+    let query = id_of(&app, "bob");
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0], NotifyTarget { buf: chan, time: crate::irc::parse_time("2026-01-01T00:00:01.000Z").unwrap(), msgid: Some("m1".into()) });
+    assert_eq!((&targets[1].buf, targets[1].msgid.as_deref()), (&query, None));
+}

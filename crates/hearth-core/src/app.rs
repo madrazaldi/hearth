@@ -8,10 +8,12 @@
 
 use crate::certs::{self, CertInfo};
 use crate::config::{Config, SaslMechanism, ServerConfig, Store};
+use crate::export::{self, ExportFormat};
 use crate::irc::client::HistoryKind;
 use crate::irc::events::{Emitter, Event};
 use crate::irc::manager::Manager;
 use crate::irc::message::Message;
+use crate::irc::time::now_ms;
 use crate::paths;
 use crate::preview::{Preview, Previewer};
 use crate::runtime::{self, blocking};
@@ -53,6 +55,31 @@ where
     pending(runtime::spawn(fut))
 }
 
+/// The proxy, pin and encoding of a server about to be saved, tidied; or
+/// what is wrong with them. A pin or encoding that only failed later, at
+/// connect time, would leave the user guessing.
+fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static str> {
+    if server.proxy.is_none() {
+        server.proxy = Default::default();
+    } else {
+        server.proxy.host = server.proxy.host.trim().to_string();
+        if server.proxy.host.is_empty() || server.proxy.port == 0 {
+            return Err("the proxy needs a host and a port");
+        }
+    }
+    let pin = server.pinned_cert_sha256.trim();
+    if !pin.is_empty() {
+        server.pinned_cert_sha256 = crate::config::normalize_fingerprint(pin).ok_or("the pinned certificate is not a SHA-256 fingerprint (64 hex digits)")?;
+    } else {
+        server.pinned_cert_sha256.clear();
+    }
+    server.fallback_encoding = server.fallback_encoding.trim().to_string();
+    if crate::irc::transport::Fallback::for_label(&server.fallback_encoding).is_none() {
+        return Err("unknown fallback encoding");
+    }
+    Ok(())
+}
+
 fn failed<T: Send + 'static>(e: impl Into<String>) -> Pending<CmdResult<T>> {
     let e = e.into();
     Box::pin(async move { Err(e) })
@@ -73,9 +100,13 @@ struct Inner {
     irc: Arc<Manager>,
     previews: Previewer,
     config_dir: PathBuf,
+    /// Where `/export` writes when no path is given.
+    export_dir: PathBuf,
     keychain: Arc<dyn Keychain>,
     close_to_tray: AtomicBool,
     load_avatars: AtomicBool,
+    /// Days of log to keep; 0 keeps everything.
+    retention_days: AtomicU64,
     /// The newest queued operation per key, for [`Inner::serially`].
     ops: Mutex<HashMap<String, (u64, oneshot::Receiver<()>)>>,
     next_op: AtomicU64,
@@ -93,7 +124,7 @@ impl Core {
     /// existing config and log carry over.
     pub fn open_default(sink: impl Fn(&[Event]) + Send + 'static) -> anyhow::Result<Core> {
         let dirs = paths::app_dirs();
-        Self::open(&dirs.config, &dirs.data, sink)
+        Self::open_in(&dirs.config, &dirs.data, paths::export_dir(&dirs.data), secrets::system(), sink)
     }
 
     /// [`Core::open`] with the secrets kept somewhere other than the system
@@ -104,24 +135,47 @@ impl Core {
         keychain: Arc<dyn Keychain>,
         sink: impl Fn(&[Event]) + Send + 'static,
     ) -> anyhow::Result<Core> {
+        // Exports stay inside the given directories, which tests and throwaway runs own.
+        Self::open_in(config_dir, data_dir, data_dir.join("exports"), keychain, sink)
+    }
+
+    fn open_in(
+        config_dir: &Path,
+        data_dir: &Path,
+        export_dir: PathBuf,
+        keychain: Arc<dyn Keychain>,
+        sink: impl Fn(&[Event]) + Send + 'static,
+    ) -> anyhow::Result<Core> {
         let store = Store::new(config_dir, keychain.clone());
-        let config = store.load();
+        let config = store.load()?;
         let db = Arc::new(Db::open(&data_dir.join("hearth.db"))?);
         let inner = Inner {
             store,
             config: Mutex::new(config.clone()),
             persist: Mutex::new(()),
             irc: Manager::new(Emitter::spawn(sink), db),
-            previews: Previewer::new(),
+            previews: Previewer::with_disk_cache(data_dir.join("cache")),
             config_dir: config_dir.to_path_buf(),
+            export_dir,
             keychain,
             close_to_tray: AtomicBool::new(false),
             load_avatars: AtomicBool::new(false),
+            retention_days: AtomicU64::new(0),
             ops: Mutex::new(HashMap::new()),
             next_op: AtomicU64::new(1),
         };
         inner.apply_settings(&config.settings);
-        Ok(Core { inner: Arc::new(inner) })
+        let inner = Arc::new(inner);
+        // At startup and then hourly, so a changed setting takes effect within the hour rather than at once.
+        let weak = Arc::downgrade(&inner);
+        runtime::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let _ = blocking(move || inner.prune_logs()).await;
+                tokio::time::sleep(PRUNE_EVERY).await;
+            }
+        });
+        Ok(Core { inner })
     }
 
     pub fn close_to_tray(&self) -> bool {
@@ -180,6 +234,9 @@ impl Core {
         if server.sasl != SaslMechanism::Plain {
             server.sasl_password.clear();
         }
+        if let Err(e) = check_connection_options(&mut server) {
+            return failed(e);
+        }
         self.inner.serially(server.id.clone(), move |inner| {
             let mut server = server;
             secrets::store(inner.keychain.as_ref(), &mut server);
@@ -234,6 +291,12 @@ impl Core {
         self.inner.irc.reconnect(server);
     }
 
+    /// Restarts every connection, waiting out no backoff. For when the
+    /// machine wakes or the network changes.
+    pub fn reconnect_all(&self) {
+        self.inner.irc.reconnect_all();
+    }
+
     /// Called when the UI (re)loads: drop every live connection so the
     /// app rebuilds its state from a clean registration burst.
     pub fn reset(&self) {
@@ -284,8 +347,44 @@ impl Core {
         self.inner.serially(buffers_key(&conn), move |inner| inner.irc.db().save_buffers(&conn, &buffers, |s| s.to_lowercase()).map_err(err))
     }
 
+    /// Deletes the message log, and with it the pictures and previews cached for those messages.
     pub fn clear_logs(&self) -> Pending<CmdResult<()>> {
-        self.inner.offload(|inner| inner.irc.db().clear_logs().map_err(err))
+        self.inner.offload(|inner| {
+            inner.previews.clear();
+            inner.irc.db().clear_logs().map_err(err)
+        })
+    }
+
+    /// Writes the local log of a buffer (`target` is its case-folded name) to
+    /// a file and resolves to the file's path. `path` is where the user wants
+    /// it (see [`export::destination`]); without one it goes to the Downloads
+    /// folder under `name` and today's date. Nothing is overwritten.
+    pub fn export_log(
+        &self,
+        conn: &str,
+        target: &str,
+        name: &str,
+        title: &str,
+        format: Option<ExportFormat>,
+        path: Option<String>,
+    ) -> Pending<CmdResult<String>> {
+        let (conn, target, name, title) = (conn.to_string(), target.to_string(), name.to_string(), title.to_string());
+        self.inner.offload(move |inner| {
+            let home = std::env::home_dir();
+            let (file, format) = export::destination(&inner.export_dir, home.as_deref(), &name, format, path.as_deref());
+            export::export(inner.irc.db(), &conn, &target, &title, &file, format).map_err(err)?;
+            Ok(file.to_string_lossy().into_owned())
+        })
+    }
+
+    /// Writes bytes the app already holds (a picture from the image viewer) to a
+    /// path the user chose in a save dialog, which has asked about replacing it.
+    pub fn save_file(&self, path: &str, data: Vec<u8>) -> Pending<CmdResult<String>> {
+        let path = path.to_string();
+        self.inner.offload(move |_| {
+            std::fs::write(&path, &data).map_err(err)?;
+            Ok(path)
+        })
     }
 
     pub fn link_preview(&self, url: &str) -> Pending<CmdResult<Preview>> {
@@ -320,8 +419,8 @@ impl Core {
         };
         let (url, path) = (url.to_string(), path.to_string());
         run(async move {
-            let body = tokio::fs::read(&path).await.map_err(err)?;
             let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "file".into());
+            let body = upload::Payload::open(Path::new(&path)).await.map_err(err)?;
             upload::upload(&cfg, &url, &name, upload::guess_type(&name), body).await.map_err(err)
         })
     }
@@ -338,6 +437,9 @@ impl Core {
         run(async move { upload::upload(&cfg, &url, &name, &content_type, data).await.map_err(err) })
     }
 }
+
+const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 fn buffers_key(conn: &str) -> String {
     // Cannot collide with a server id.
@@ -362,6 +464,21 @@ impl Inner {
         self.irc.db().set_logging(flag("storeLogs", true));
         self.close_to_tray.store(flag("closeToTray", false), Ordering::Relaxed);
         self.load_avatars.store(flag("loadAvatars", false), Ordering::Relaxed);
+        self.retention_days.store(settings.get("logRetentionDays").and_then(Value::as_u64).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Delete logged messages older than the retention setting allows.
+    fn prune_logs(&self) {
+        let days = self.retention_days.load(Ordering::Relaxed).min(100_000) as i64;
+        if days == 0 {
+            return;
+        }
+        match self.irc.db().prune(now_ms() - days * DAY_MS) {
+            Ok(0) => {}
+            Ok(n) => log::info!("pruned {n} logged messages older than {days} days"),
+            // A closed log is not news.
+            Err(e) => log::debug!("pruning the log failed: {e:#}"),
+        }
     }
 
     /// Runs blocking work (disk, SQLite) off the async workers.
@@ -514,6 +631,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_options_are_tidied_or_refused_when_a_server_is_saved() {
+        use crate::config::{ProxyConfig, ProxyKind};
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        let proxy = ProxyConfig { kind: ProxyKind::Socks5, host: " 127.0.0.1 ".into(), port: 9050, username: "u".into(), password: "proxypw".into() };
+        let input = ServerConfig {
+            proxy: proxy.clone(),
+            pinned_cert_sha256: format!(" {} ", "AB:".repeat(32).trim_end_matches(':')),
+            ..server("irc.example", "me", "")
+        };
+        let saved = core.save_server(input).await.unwrap();
+        assert_eq!(saved.pinned_cert_sha256, "ab".repeat(32));
+        assert_eq!(saved.proxy.host, "127.0.0.1");
+        assert_eq!(fx.secret(&format!("{}:proxy", saved.id)).as_deref(), Some("proxypw"));
+        let on_disk = std::fs::read_to_string(fx.dir.path().join("config.json")).unwrap();
+        assert!(!on_disk.contains("proxypw"), "{on_disk}");
+
+        // Turning the proxy off forgets its login.
+        let off = core.save_server(ServerConfig { proxy: ProxyConfig { kind: ProxyKind::None, ..proxy.clone() }, ..saved.clone() }).await.unwrap();
+        assert_eq!(off.proxy, ProxyConfig::default());
+        assert_eq!(fx.secret(&format!("{}:proxy", saved.id)), None);
+
+        let bad = |change: fn(&mut ServerConfig)| {
+            let mut s = saved.clone();
+            change(&mut s);
+            core.save_server(s)
+        };
+        assert_eq!(bad(|s| s.proxy.host.clear()).await.unwrap_err(), "the proxy needs a host and a port");
+        assert_eq!(bad(|s| s.proxy.port = 0).await.unwrap_err(), "the proxy needs a host and a port");
+        assert!(bad(|s| s.pinned_cert_sha256 = "abcd".into()).await.unwrap_err().contains("not a SHA-256 fingerprint"));
+        assert_eq!(bad(|s| s.fallback_encoding = "klingon".into()).await.unwrap_err(), "unknown fallback encoding");
+        assert_eq!(bad(|s| s.fallback_encoding = " KOI8-R ".into()).await.unwrap().fallback_encoding, "KOI8-R");
+    }
+
+    #[tokio::test]
     async fn a_server_needs_a_host() {
         let mut fx = Fixture::new();
         let core = fx.open();
@@ -561,6 +713,76 @@ mod tests {
         assert!(core.close_to_tray());
         // Avatars stay off unless the user opted in.
         assert_eq!(core.avatar("https://example.com/a.png").await.unwrap_err(), "avatars are turned off");
+    }
+
+    #[tokio::test]
+    async fn old_messages_are_pruned_at_startup_when_a_retention_is_set() {
+        use crate::irc::time::format_ms;
+        use crate::store::LogEntry;
+        let mut fx = Fixture::new();
+        let line = |age_days: i64, text: &str| {
+            let raw = format!("@time={} :ann!u@h PRIVMSG #a :{text}", format_ms(now_ms() - age_days * DAY_MS));
+            LogEntry { network: "c".into(), target: "#a".into(), msg: Message::parse(&raw).unwrap() }
+        };
+        let texts = |core: &Core| {
+            let history = core.local_history("c", "#a", None, None, 10);
+            async move { history.await.unwrap().iter().map(|m| m.param(1).to_string()).collect::<Vec<_>>() }
+        };
+        let a = fx.open();
+        a.inner.irc.db().log(line(40, "old"));
+        a.inner.irc.db().log(line(2, "recent"));
+        // Keeping everything is the default: nothing goes.
+        a.inner.prune_logs();
+        assert_eq!(texts(&a).await, ["old", "recent"]);
+        a.save_settings(json!({"logRetentionDays": 30})).unwrap();
+        assert_eq!(texts(&a).await, ["old", "recent"], "not the moment the setting changes");
+        a.close();
+
+        let b = fx.open();
+        for _ in 0..200 {
+            if texts(&b).await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(texts(&b).await, ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_saved_where_the_user_chose() {
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        let file = fx.dir.path().join("cat.png");
+        let path = core.save_file(&file.to_string_lossy(), vec![0x89, b'P', b'N', b'G']).await.unwrap();
+        assert_eq!(PathBuf::from(&path), file);
+        assert_eq!(std::fs::read(&file).unwrap(), [0x89, b'P', b'N', b'G']);
+        assert!(core.save_file(&fx.dir.path().join("missing/x.png").to_string_lossy(), vec![1]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_buffer_is_exported_to_the_default_folder_or_where_asked() {
+        use crate::store::LogEntry;
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        for i in 0..3 {
+            let raw = format!("@time=2026-01-01T10:00:0{i}.000Z :ann!u@h PRIVMSG #a :line {i}");
+            core.inner.irc.db().log(LogEntry { network: "c".into(), target: "#a".into(), msg: Message::parse(&raw).unwrap() });
+        }
+        let path = core.export_log("c", "#a", "Libera-#a", "#a on Libera", None, None).await.unwrap();
+        let file = PathBuf::from(&path);
+        assert_eq!(file.parent().unwrap(), fx.dir.path().join("exports"));
+        assert!(file.file_name().unwrap().to_string_lossy().starts_with("Libera-#a-") && path.ends_with(".txt"), "{path}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 4);
+
+        let chosen = fx.dir.path().join("mine.json");
+        let path = core.export_log("c", "#a", "Libera-#a", "", None, Some(chosen.to_string_lossy().into_owned())).await.unwrap();
+        assert_eq!(PathBuf::from(&path), chosen);
+        assert_eq!(serde_json::from_str::<Vec<Message>>(&std::fs::read_to_string(&chosen).unwrap()).unwrap().len(), 3);
+        // The same file again is refused, as is a buffer with no log.
+        let again = core.export_log("c", "#a", "Libera-#a", "", None, Some(path));
+        assert!(again.await.unwrap_err().ends_with("already exists"));
+        let err = core.export_log("c", "#empty", "x", "", Some(ExportFormat::Json), None).await.unwrap_err();
+        assert!(err.contains("no messages are saved"), "{err}");
     }
 
     #[tokio::test]

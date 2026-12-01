@@ -3,8 +3,10 @@
 //! `hearth_core::Core` (or the OS), and feeds the answers of requests back
 //! with [`App::resolve`](crate::App::resolve).
 
+use crate::buffer::BufId;
 use crate::types::{ServerConfig, Settings};
 use hearth_core::certs::CertInfo;
+use hearth_core::export::ExportFormat;
 use hearth_core::irc::message::Message as IrcMessage;
 use hearth_core::preview::Preview;
 use hearth_core::store::{SavedBuffer, SearchHit, SearchQuery};
@@ -42,7 +44,17 @@ impl HistoryKind {
     }
 }
 
+/// The message a notification is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyTarget {
+    pub buf: BufId,
+    pub time: i64,
+    pub msgid: Option<String>,
+}
+
 #[derive(Debug, Clone)]
+// A server's config is the one big payload, and a rare one: boxing it would cost more at every use than its size does.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     // ── Commands: nothing to report back ──────────────────────
     /// `Core::send(conn, lines)`. If it fails, call `App::send_failed`.
@@ -53,6 +65,8 @@ pub enum Effect {
     Disconnect { server: String, reason: Option<String> },
     /// `Core::reconnect(server)`.
     Reconnect { server: String },
+    /// `Core::reconnect_all()`.
+    ReconnectAll,
     /// `Core::reset()`: forget every connection (sent once at startup).
     Reset,
     /// `Core::delete_server(id)`.
@@ -63,8 +77,8 @@ pub enum Effect {
     SaveBuffers { conn: String, buffers: Vec<SavedBuffer> },
 
     // ── Host (OS) integration ────────────────────────────────
-    /// Show a system notification.
-    Notify { title: String, body: String },
+    /// Show a system notification. Clicking it should call `App::jump_to` on `target`.
+    Notify { title: String, body: String, target: Option<NotifyTarget> },
     /// Set the dock/taskbar badge to the number of mentions waiting.
     SetBadge { count: u32 },
     /// Open a link in the user's browser.
@@ -87,6 +101,8 @@ pub enum Effect {
     Search { req: ReqId, query: SearchQuery },
     /// `Core::clear_logs()`. Answer: `Reply::Unit`.
     ClearLogs { req: ReqId },
+    /// `Core::export_log(conn, target, name, title, format, path)`; `target` is the folded buffer name. Answer: `Reply::Text` (the file written).
+    ExportLog { req: ReqId, conn: String, target: String, name: String, title: String, format: Option<ExportFormat>, path: Option<String> },
     /// `Core::link_preview(url)`. Answer: `Reply::Preview`.
     LinkPreview { req: ReqId, url: String },
     /// `Core::avatar(url)`. Answer: `Reply::Text` (a data: URL).
@@ -99,6 +115,8 @@ pub enum Effect {
     UploadBytes { req: ReqId, server: String, url: String, name: String, content_type: String, data: Secret<Vec<u8>> },
     /// `Core::upload_file(server, url, path)`. Answer: `Reply::Text`.
     UploadFile { req: ReqId, server: String, url: String, path: String },
+    /// `Core::save_file(path, data)`: a picture from the image viewer, to where the user chose. Answer: `Reply::Text` (the file written).
+    SaveFile { req: ReqId, path: String, data: Secret<Vec<u8>> },
 }
 
 impl Effect {
@@ -111,12 +129,14 @@ impl Effect {
             | Effect::LocalHistory { req, .. }
             | Effect::Search { req, .. }
             | Effect::ClearLogs { req }
+            | Effect::ExportLog { req, .. }
             | Effect::LinkPreview { req, .. }
             | Effect::Avatar { req, .. }
             | Effect::GenerateCert { req, .. }
             | Effect::CertInfo { req, .. }
             | Effect::UploadBytes { req, .. }
-            | Effect::UploadFile { req, .. } => Some(*req),
+            | Effect::UploadFile { req, .. }
+            | Effect::SaveFile { req, .. } => Some(*req),
             _ => None,
         }
     }
@@ -124,6 +144,7 @@ impl Effect {
 
 /// The successful answer to a request.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
     Unit,
     Messages(Vec<IrcMessage>),

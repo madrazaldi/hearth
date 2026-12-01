@@ -21,6 +21,19 @@ pub struct ChannelList {
     pub items: Vec<ChannelInfo>,
     /// When the list was started or finished (ms).
     pub at: i64,
+    /// Differs for every list made, so a view built from one knows when it is stale.
+    stamp: u64,
+}
+
+impl ChannelList {
+    pub fn new(loading: bool, items: Vec<ChannelInfo>, at: i64) -> ChannelList {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        ChannelList { loading, items, at, stamp: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
 }
 
 /// What someone has published about themselves with draft/metadata-2.
@@ -49,6 +62,8 @@ pub struct Conn {
     pub error: Option<String>,
     /// When the next reconnect attempt starts (ms), or 0.
     pub retry_at: i64,
+    /// How long the server took to answer the engine's latest PING, while connected.
+    pub lag_ms: Option<u64>,
     pub nick: String,
     pub caps: BTreeSet<String>,
     /// Values of enabled caps that have one, e.g. draft/multiline limits.
@@ -68,6 +83,8 @@ pub struct Conn {
     pub(crate) whois: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) motd: Vec<String>,
     pub(crate) list_acc: Option<Vec<ChannelInfo>>,
+    /// Channels (folded) whose WHO we sent ourselves after joining: their replies fill in members quietly.
+    pub(crate) who_pending: BTreeSet<String>,
     /// We sent AWAY because the window sat in the background.
     pub auto_away: bool,
     /// Saved buffers have been restored, so saving won't clobber them.
@@ -85,6 +102,7 @@ pub struct Conn {
     name: String,
     prefix: PrefixMap,
     fold: Fold,
+    roster_rev: u64,
 }
 
 impl Conn {
@@ -100,6 +118,7 @@ impl Conn {
             status: ConnStatus::Connecting,
             error: None,
             retry_at: 0,
+            lag_ms: None,
             nick: String::new(),
             caps: BTreeSet::new(),
             cap_values: BTreeMap::new(),
@@ -115,6 +134,7 @@ impl Conn {
             whois: BTreeMap::new(),
             motd: Vec::new(),
             list_acc: None,
+            who_pending: BTreeSet::new(),
             auto_away: false,
             buffers_loaded: false,
             pending_keys: BTreeMap::new(),
@@ -127,6 +147,7 @@ impl Conn {
             name: id.into(),
             prefix: PrefixMap::default(),
             fold,
+            roster_rev: 0,
         }
     }
 
@@ -160,6 +181,17 @@ impl Conn {
         for b in self.buffers.values_mut() {
             b.set_fold(fold);
         }
+        self.touch_roster();
+    }
+
+    /// Bumps when what a member list shows besides the members changes: the
+    /// server's prefixes, or anyone's display name.
+    pub fn roster_rev(&self) -> u64 {
+        self.roster_rev
+    }
+
+    pub(crate) fn touch_roster(&mut self) {
+        self.roster_rev += 1;
         self.env.touch();
     }
 
@@ -395,7 +427,7 @@ impl Conn {
         } else {
             self.metadata.insert(k, next);
         }
-        self.env.touch();
+        self.touch_roster();
     }
 
     /// Whether a buffer key is still bound (used to validate remembered labels).

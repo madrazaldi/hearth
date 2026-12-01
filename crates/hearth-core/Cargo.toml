@@ -22,7 +22,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64 = "0.23"
 anyhow = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "http2", "stream"] }
 uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
@@ -32,6 +32,9 @@ pbkdf2 = "0.13"
 rcgen = "0.14.7"
 getrandom = "0.4.3"
 url = "2.5.8"
+socket2 = "0.6"
+encoding_rs = "0.8"
+rustls-native-certs = "0.8"
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(unix)'.dependencies]

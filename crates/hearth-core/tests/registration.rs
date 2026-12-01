@@ -5,9 +5,9 @@ mod common;
 
 use common::*;
 use hearth_core::config::{SaslMechanism, ServerConfig};
-use hearth_core::irc::events::Event;
+use hearth_core::irc::events::{Event, Status};
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeSet;
 
 async fn start(configure: impl FnOnce(&mut ServerConfig)) -> (Harness, Peer) {
@@ -57,9 +57,33 @@ async fn opening_lines_carry_pass_and_user() {
     })
     .await;
     assert_eq!(p.line().await, "CAP LS 302");
+    // In plaintext the password waits to hear whether the server wants TLS (STS).
+    assert!(p.try_line(ms(200)).await.is_none(), "the password went out before the capability list came");
+    p.send(":srv CAP * LS :server-time").await;
     assert_eq!(p.line().await, "PASS serverpw");
     assert_eq!(p.line().await, "NICK me");
     assert_eq!(p.line().await, "USER ident 0 * :Real Name");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_password_registration_does_not_wait_for_the_capability_list() {
+    let (h, mut p) = start(|_| {}).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    assert_eq!(p.line().await, "NICK me");
+    assert!(p.line().await.starts_with("USER "));
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_cap_still_gets_the_password() {
+    let (h, mut p) = start(|s| s.password = "serverpw".into()).await;
+    assert_eq!(p.line().await, "CAP LS 302");
+    p.send(":srv NOTICE * :*** Looking up your hostname").await;
+    assert!(p.try_line(ms(200)).await.is_none(), "a notice says nothing about capabilities");
+    p.send(":srv 421 * CAP :Unknown command").await;
+    assert_eq!(p.line().await, "PASS serverpw");
+    assert_eq!(p.line().await, "NICK me");
     h.mgr.disconnect_all();
 }
 
@@ -71,7 +95,7 @@ async fn multiline_cap_ls_requests_only_wanted_caps() {
     p.send(":srv CAP * LS * :echo-message extended-join invite-notify labeled-response message-tags").await;
     // Nothing is requested until the last line of the listing.
     p.assert_quiet().await;
-    p.send(":srv CAP * LS :multi-prefix server-time setname sasl=PLAIN znc.in/self-message draft/unknown=1").await;
+    p.send(":srv CAP * LS :multi-prefix server-time setname sasl=PLAIN znc.in/server-time-iso draft/unknown=1").await;
     let req = p.expect("CAP REQ").await;
     assert!(req.len() < 512);
     let want = "account-notify away-notify batch cap-notify chghost draft/chathistory echo-message extended-join \
@@ -99,10 +123,10 @@ async fn every_wanted_cap_is_requested_in_lines_under_the_limit() {
     p.expect("CAP LS").await;
     let all = "account-notify account-tag away-notify batch cap-notify chghost draft/account-registration \
                draft/channel-rename draft/chathistory draft/event-playback draft/extended-monitor \
-               draft/message-redaction draft/metadata-2 draft/multiline draft/read-marker echo-message \
+               draft/message-redaction draft/metadata-2 draft/multiline draft/pre-away draft/read-marker echo-message \
                extended-join extended-monitor invite-notify labeled-response message-tags multi-prefix sasl \
                server-time setname soju.im/bouncer-networks soju.im/bouncer-networks-notify soju.im/search \
-               standard-replies userhost-in-names";
+               standard-replies userhost-in-names znc.in/batch znc.in/playback znc.in/self-message";
     p.send(&format!(":srv CAP * LS :{all}")).await;
     let want: BTreeSet<String> = all.split_whitespace().map(str::to_string).collect();
     let mut got = BTreeSet::new();
@@ -243,6 +267,53 @@ async fn autojoin_is_sent_in_groups_of_ten() {
     h.mgr.disconnect_all();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_away_is_marked_away_again_during_registration() {
+    let (h, mut p) = start(|_| {}).await;
+    // Not away: nothing but the usual lines.
+    p.register("draft/pre-away").await;
+    h.event(|m| m.command == "422").await;
+    h.mgr.send("t", vec!["@label=x AWAY :out to lunch".into()]).unwrap();
+    assert_eq!(p.line().await, "@label=x AWAY :out to lunch");
+
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :draft/pre-away").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :draft/pre-away").await;
+    assert_eq!(p.line().await, "AWAY :out to lunch");
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+    wait_count(&h.events, 2, |e| matches!(e, Event::Message { msg, .. } if msg.command == "422")).await;
+
+    // Coming back while the link is down is remembered too.
+    drop(p);
+    wait_event(&h.events, "the link to drop", |e| is_status(e, "t", Status::Disconnected) && matches!(e, Event::Status { error: Some(_), .. })).await;
+    h.mgr.send("t", vec!["AWAY".into()]).unwrap();
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :draft/pre-away").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :draft/pre-away").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_away_before_registration_is_not_sent_to_a_server_without_pre_away() {
+    let (h, mut p) = start(|_| {}).await;
+    p.expect("USER").await;
+    h.mgr.send("t", vec!["AWAY :early".into(), "PRIVMSG #a :still sent".into()]).unwrap();
+    assert_eq!(p.line().await, "PRIVMSG #a :still sent");
+    p.send(":srv CAP * LS :server-time").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :server-time").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
 async fn sasl_start(p: &mut Peer, ls: &str) {
     p.expect("CAP LS").await;
     p.send(&format!(":srv CAP * LS :{ls}")).await;
@@ -287,6 +358,94 @@ async fn sasl_failures_end_negotiation_and_register_anyway() {
         h.event(|m| m.command == numeric).await;
         h.mgr.disconnect_all();
     }
+}
+
+/// The session ended for good: an error, no retry, and the server saw a QUIT.
+async fn refused(h: &Harness, p: &mut Peer, why: &str) {
+    let lines = p.closed().await;
+    assert_eq!(lines.last().map(String::as_str), Some("QUIT :SASL authentication required"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "CAP END" || l.starts_with("JOIN")), "{lines:?}");
+    let ev = wait_event(&h.events, "the session to end", |e| is_status(e, "t", Status::Disconnected)).await;
+    let Event::Status { error, retry_in, .. } = ev else { unreachable!() };
+    assert!(error.as_deref().is_some_and(|e| e.contains(why)), "{error:?}");
+    assert_eq!(retry_in, None, "must not be retried");
+    assert!(Peer::try_accept(&h.listener, ms(300)).await.is_none(), "reconnected");
+    assert!(h.mgr.has("t"), "the connection stays, showing its error");
+}
+
+fn required(user: &str, password: &str) -> impl FnOnce(&mut ServerConfig) {
+    let configure = plain(user, password);
+    move |s| {
+        configure(s);
+        s.sasl_required = true;
+        s.autojoin = vec!["#a".into()];
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_that_fails_quits_instead_of_registering() {
+    for numeric in ["902", "904", "905", "906"] {
+        let (h, mut p) = start(required("acct", "pw")).await;
+        sasl_start(&mut p, "sasl=PLAIN").await;
+        assert_eq!(p.line().await, "AUTHENTICATE PLAIN");
+        p.send("AUTHENTICATE +").await;
+        p.expect("AUTHENTICATE ").await;
+        p.send(&format!(":srv {numeric} me :SASL says no")).await;
+        refused(&h, &mut p, "SASL says no").await;
+        h.mgr.disconnect_all();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_refuses_a_server_that_does_not_offer_it() {
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :server-time").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * ACK :server-time").await;
+    refused(&h, &mut p, "does not offer SASL").await;
+    h.mgr.disconnect_all();
+
+    // Nor one that refuses the request for it.
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("CAP LS").await;
+    p.send(":srv CAP * LS :sasl").await;
+    p.expect("CAP REQ").await;
+    p.send(":srv CAP * NAK :sasl").await;
+    refused(&h, &mut p, "did not complete").await;
+    h.mgr.disconnect_all();
+
+    // Nor one without CAP at all, which welcomes us straight away.
+    let (h, mut p) = start(required("acct", "pw")).await;
+    p.expect("USER").await;
+    p.welcome().await;
+    refused(&h, &mut p, "does not offer SASL").await;
+    assert_eq!(count(&h.events, |e| is_status(e, "t", Status::Connected)), 0);
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn required_sasl_that_succeeds_registers_and_a_refused_one_can_be_reconnected() {
+    let (h, mut p) = start(required("acct", "pw")).await;
+    sasl_start(&mut p, "sasl=PLAIN").await;
+    p.expect("AUTHENTICATE PLAIN").await;
+    p.send("AUTHENTICATE +").await;
+    p.expect("AUTHENTICATE ").await;
+    p.send(":srv 904 me :wrong password").await;
+    refused(&h, &mut p, "wrong password").await;
+
+    // Asking again is the only way back.
+    h.mgr.reconnect("t");
+    let mut p = Peer::accept(&h.listener).await;
+    sasl_start(&mut p, "sasl=PLAIN").await;
+    p.expect("AUTHENTICATE PLAIN").await;
+    p.send("AUTHENTICATE +").await;
+    p.expect("AUTHENTICATE ").await;
+    p.send(":srv 903 me :SASL authentication successful").await;
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+    assert_eq!(p.expect("JOIN").await, "JOIN #a");
+    h.mgr.disconnect_all();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -357,46 +516,123 @@ async fn external_sends_an_empty_response() {
     h.mgr.disconnect_all();
 }
 
-type HmacSha256 = Hmac<Sha256>;
-
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).unwrap();
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+/// HMAC, the digest and PBKDF2 for the hash a SCRAM mechanism names.
+fn hmac(mech: &str, key: &[u8], data: &[u8]) -> Vec<u8> {
+    fn run<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut mac = <M as KeyInit>::new_from_slice(key).unwrap();
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    }
+    match mech {
+        "SCRAM-SHA-512" => run::<Hmac<Sha512>>(key, data),
+        _ => run::<Hmac<Sha256>>(key, data),
+    }
 }
 
-/// Server side of a SCRAM-SHA-256 exchange. Returns the client-final
-/// message's proof check and the server-final message.
-fn scram_server(password: &str, client_first: &str, server_first: &str, client_final: &str) -> (bool, String) {
+fn salted(mech: &str, password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
+    match mech {
+        "SCRAM-SHA-512" => {
+            let mut out = [0u8; 64];
+            pbkdf2::pbkdf2::<Hmac<Sha512>>(password.as_bytes(), salt, iterations, &mut out).unwrap();
+            out.to_vec()
+        }
+        _ => {
+            let mut out = [0u8; 32];
+            pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt, iterations, &mut out).unwrap();
+            out.to_vec()
+        }
+    }
+}
+
+/// Server side of a SCRAM exchange. Returns the client-final message's
+/// proof check and the server-final message.
+fn scram_server(mech: &str, password: &str, client_first: &str, server_first: &str, client_final: &str) -> (bool, String) {
     let bare = client_first.strip_prefix("n,,").unwrap();
     let attr = |msg: &str, k: &str| msg.split(',').find_map(|kv| kv.strip_prefix(&format!("{k}="))).unwrap().to_string();
     let salt = base64_decode(&attr(server_first, "s"));
     let iterations: u32 = attr(server_first, "i").parse().unwrap();
-    let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2::<HmacSha256>(password.as_bytes(), &salt, iterations, &mut salted).unwrap();
-    let client_key = hmac(&salted, b"Client Key");
-    let stored_key = Sha256::digest(&client_key);
+    let salted = salted(mech, password, &salt, iterations);
+    let client_key = hmac(mech, &salted, b"Client Key");
+    let stored_key = if mech == "SCRAM-SHA-512" { Sha512::digest(&client_key).to_vec() } else { Sha256::digest(&client_key).to_vec() };
     let (without_proof, proof) = client_final.rsplit_once(",p=").unwrap();
     let auth = format!("{bare},{server_first},{without_proof}");
-    let signature = hmac(&stored_key, auth.as_bytes());
+    let signature = hmac(mech, &stored_key, auth.as_bytes());
     let expected: Vec<u8> = client_key.iter().zip(&signature).map(|(a, b)| a ^ b).collect();
-    let server_sig = hmac(&hmac(&salted, b"Server Key"), auth.as_bytes());
+    let server_sig = hmac(mech, &hmac(mech, &salted, b"Server Key"), auth.as_bytes());
     (base64_decode(proof) == expected, format!("v={}", base64_encode(&server_sig)))
 }
 
 /// Run SCRAM up to the server-final message, which `tamper` may alter.
 async fn scram_exchange(p: &mut Peer, tamper: impl Fn(String) -> String) {
     sasl_start(p, "sasl=SCRAM-SHA-256,PLAIN").await;
-    assert_eq!(p.line().await, "AUTHENTICATE SCRAM-SHA-256");
+    scram_steps(p, "SCRAM-SHA-256", tamper).await;
+}
+
+/// The exchange for `mech`, from the client naming it to the server-final message.
+async fn scram_steps(p: &mut Peer, mech: &str, tamper: impl Fn(String) -> String) {
+    assert_eq!(p.line().await, format!("AUTHENTICATE {mech}"));
     p.send("AUTHENTICATE +").await;
     let first = String::from_utf8(base64_decode(p.line().await.trim_start_matches("AUTHENTICATE "))).unwrap();
     let cnonce = first.split(",r=").nth(1).unwrap();
     let server_first = format!("r={cnonce}srvnonce,s={},i=4096", base64_encode(b"salty"));
     p.send(&format!("AUTHENTICATE {}", base64_encode(server_first.as_bytes()))).await;
     let fin = String::from_utf8(base64_decode(p.line().await.trim_start_matches("AUTHENTICATE "))).unwrap();
-    let (ok, server_final) = scram_server("correct horse", &first, &server_first, &fin);
+    let (ok, server_final) = scram_server(mech, "correct horse", &first, &server_first, &fin);
     assert!(ok, "client proof must verify");
     p.send(&format!("AUTHENTICATE {}", base64_encode(tamper(server_final).as_bytes()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scram_sha_512_is_preferred_and_completes() {
+    let (h, mut p) = start(plain("acct", "correct horse")).await;
+    sasl_start(&mut p, "sasl=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512").await;
+    scram_steps(&mut p, "SCRAM-SHA-512", |f| f).await;
+    assert_eq!(p.line().await, "AUTHENTICATE +");
+    p.send(":srv 903 me :SASL authentication successful").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sha_512_login_tries_sha_256_when_plain_is_not_offered() {
+    let (h, mut p) = start(plain("acct", "correct horse")).await;
+    sasl_start(&mut p, "sasl=SCRAM-SHA-256,SCRAM-SHA-512").await;
+    assert_eq!(p.line().await, "AUTHENTICATE SCRAM-SHA-512");
+    p.send("AUTHENTICATE +").await;
+    p.expect("AUTHENTICATE ").await;
+    // The account has no SHA-512 credentials.
+    p.send(":srv 904 me :SASL authentication failed").await;
+    scram_steps(&mut p, "SCRAM-SHA-256", |f| f).await;
+    assert_eq!(p.line().await, "AUTHENTICATE +");
+    // And only once: a second failure ends it.
+    p.send(":srv 904 me :SASL authentication failed").await;
+    assert_eq!(p.line().await, "CAP END");
+    h.mgr.disconnect_all();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_while_the_key_is_derived_does_not_answer_the_dead_exchange() {
+    let (h, mut p) = start(plain("acct", "pw")).await;
+    sasl_start(&mut p, "sasl=SCRAM-SHA-256").await;
+    assert_eq!(p.line().await, "AUTHENTICATE SCRAM-SHA-256");
+    p.send("AUTHENTICATE +").await;
+    let first = String::from_utf8(base64_decode(p.line().await.trim_start_matches("AUTHENTICATE "))).unwrap();
+    let cnonce = first.split(",r=").nth(1).unwrap();
+    // Enough iterations (a few hundred milliseconds) that the failure arrives
+    // while the key is still being derived.
+    let server_first = format!("r={cnonce}srv,s={},i=50000", base64_encode(b"salty"));
+    p.send(&format!("AUTHENTICATE {}", base64_encode(server_first.as_bytes()))).await;
+    // The connection keeps answering meanwhile: the PONG comes first, which
+    // it would not if the actor were the one deriving the key.
+    p.assert_quiet().await;
+    p.send(":srv 904 me :SASL authentication failed").await;
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+    registered_nick(&h).await;
+    // The late answer is dropped rather than sent after registration.
+    real_sleep(ms(1500)).await;
+    p.assert_quiet().await;
+    h.mgr.disconnect_all();
 }
 
 #[tokio::test(flavor = "multi_thread")]

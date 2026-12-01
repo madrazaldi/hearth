@@ -20,6 +20,7 @@ const ROW_H: f32 = 51.5;
 /// The state lives in the model (`browser`, `browser_conn`); this holds the filter field.
 pub struct ChannelBrowser {
     filter: Entity<InputState>,
+    scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -41,7 +42,40 @@ impl ChannelBrowser {
             }),
             cx.observe(&model, |_, _, cx| cx.notify()),
         ];
-        ChannelBrowser { filter, _subs: subs }
+        // Up, Down and Enter in the filter move through the rows and join; the field would take them first.
+        let weak = cx.weak_entity();
+        let on_key = cx.intercept_keystrokes(move |ev, window, cx| {
+            let Some(this) = weak.upgrade() else { return };
+            let k = &ev.keystroke;
+            let m = &k.modifiers;
+            if m.control || m.alt || m.platform || m.shift || m.function {
+                return;
+            }
+            let delta = match k.key.as_str() {
+                "up" => -1,
+                "down" => 1,
+                "enter" => 0,
+                _ => return,
+            };
+            if !this.read(cx).filter.read(cx).focus_handle(cx).is_focused(window) {
+                return;
+            }
+            cx.stop_propagation();
+            let selected = hearth(cx).update(cx, |h, cx| {
+                h.act(cx, |app| {
+                    if delta == 0 {
+                        app.browser_join_selected();
+                    } else {
+                        app.browser_move(delta);
+                    }
+                    app.browser.selected
+                })
+            });
+            this.read(cx).scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
+        });
+        let mut subs = subs;
+        subs.push(on_key);
+        ChannelBrowser { filter, scroll: UniformListScrollHandle::new(), _subs: subs }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -57,7 +91,8 @@ impl Render for ChannelBrowser {
         let conn = h.app.browser_conn.clone().unwrap_or_default();
         let (network, connected) =
             h.app.conn(&conn).map(|c| (c.name().to_string(), c.status == hearth_model::types::ConnStatus::Connected)).unwrap_or_default();
-        let (sort, descending) = (h.app.browser.sort, h.app.browser.descending);
+        let sort = h.app.browser.sort;
+        let sorts = [ChannelSort::Users, ChannelSort::Name].map(|s| (s, h.app.browser.sort_label(s)));
         let query = self.filter.read(cx).value().to_string();
         let height = (window.viewport_size().height.as_f32() * 0.88).min(640.);
 
@@ -76,8 +111,10 @@ impl Render for ChannelBrowser {
                 .into_any_element()
         };
 
-        let rows = std::rc::Rc::new(view.items.clone());
-        let list = if rows.is_empty() {
+        // The model keeps the view until the list, the filter or the sort changes; the rows are shared, not copied.
+        let rows = view.clone();
+        let selected = h.app.browser.selected;
+        let list = if rows.items.is_empty() {
             if view.loading {
                 div().into_any_element()
             } else {
@@ -96,7 +133,7 @@ impl Render for ChannelBrowser {
                     .into_any_element()
             }
         } else {
-            let n = rows.len();
+            let n = rows.items.len();
             let capped = view.total > BROWSER_SHOWN;
             let total = view.total;
             let conn = conn.clone();
@@ -108,10 +145,11 @@ impl Render for ChannelBrowser {
                         let p = cx.hearth().clone();
                         range
                             .map(|i| {
-                                let c = &rows[i];
+                                let c = &rows.items[i];
                                 let name = c.name.clone();
                                 let joined = host(cx).app.conn(&conn).is_some_and(|k| k.buffer(&c.name).is_some());
                                 let hover = p.accent;
+                                let picked = i == selected;
                                 // The list sizes rows to their content, so the margin lives on a full-width wrapper.
                                 div()
                                     .w_full()
@@ -124,6 +162,7 @@ impl Render for ChannelBrowser {
                                             .gap(px(12.25))
                                             .items_center()
                                             .rounded(px(8.75))
+                                            .when(picked, |d| d.bg(hover))
                                             .hover(move |s| s.bg(hover))
                                             .child(
                                                 v_flex()
@@ -167,6 +206,7 @@ impl Render for ChannelBrowser {
                             })
                             .collect()
                     })
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .p(px(0.)),
@@ -192,18 +232,8 @@ impl Render for ChannelBrowser {
             })
         };
 
-        let sort_bar = segmented(
-            "sort",
-            &[(ChannelSort::Users, "Most users"), (ChannelSort::Name, "Name")],
-            sort,
-            move |s, _, cx| {
-                if s != sort {
-                    hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.browser_set_sort(s)))
-                }
-            },
-            cx,
-        );
-        let _ = descending;
+        // Choosing the column already sorted by reverses it; the label says which way it goes now.
+        let sort_bar = segmented("sort", &sorts, sort, move |s, _, cx| hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.browser_set_sort(s))), cx);
 
         v_flex()
             .relative()

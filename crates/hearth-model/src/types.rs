@@ -84,8 +84,11 @@ pub struct Settings {
     pub send_typing: bool,
     pub show_typing: bool,
     pub sidebar_width: u32,
+    pub show_sidebar: bool,
     /// Keep a local copy of messages (offline scrollback and search).
     pub store_logs: bool,
+    /// Delete saved messages older than this many days; 0 keeps everything.
+    pub log_retention_days: u32,
     /// Fetch link and image previews (through the backend).
     pub link_previews: bool,
     /// Fetch avatars people set with draft/metadata-2.
@@ -95,6 +98,8 @@ pub struct Settings {
     /// Play animated images without hovering.
     pub autoplay_animations: bool,
     pub close_to_tray: bool,
+    /// Start Hearth when the user logs in.
+    pub launch_at_login: bool,
     /// Check the release feed on launch and every few hours.
     pub check_updates: bool,
     /// Mark away after this many minutes with the window in the background; 0 disables.
@@ -111,6 +116,12 @@ pub struct Settings {
     pub aliases: BTreeMap<String, String>,
     /// Not acted on yet (the composer has no spellchecker); kept so a saved choice survives.
     pub spellcheck: bool,
+    /// Buffers listed first in their network, by `Buffer::pref_key`.
+    pub pinned: Vec<String>,
+    /// Networks folded in the sidebar, by `Conn::pref_key`.
+    pub collapsed: Vec<String>,
+    /// Unsent composer text, by `Buffer::pref_key`.
+    pub drafts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -130,12 +141,15 @@ impl Default for Settings {
             send_typing: true,
             show_typing: true,
             sidebar_width: 248,
+            show_sidebar: true,
             store_logs: true,
+            log_retention_days: 0,
             link_previews: false,
             load_avatars: false,
             inline_images: true,
             autoplay_animations: false,
             close_to_tray: false,
+            launch_at_login: false,
             check_updates: true,
             auto_away_minutes: 0,
             ignores: Vec::new(),
@@ -144,6 +158,9 @@ impl Default for Settings {
             network_highlights: BTreeMap::new(),
             aliases: BTreeMap::new(),
             spellcheck: true,
+            pinned: Vec::new(),
+            collapsed: Vec::new(),
+            drafts: BTreeMap::new(),
         }
     }
 }
@@ -248,6 +265,8 @@ mod tests {
         assert_eq!(s.layout, Layout::Columns);
         assert_eq!(s.font_size, 16);
         assert!(s.store_logs);
+        assert_eq!(s.log_retention_days, 0, "everything is kept unless the user says otherwise");
+        assert_eq!(Settings { log_retention_days: 90, ..Settings::default() }.to_value()["logRetentionDays"], 90);
         assert_eq!(Settings::from_value(&s.to_value()), s);
         assert_eq!(Settings::from_value(&serde_json::json!({ "layout": 3 })), Settings::default());
     }

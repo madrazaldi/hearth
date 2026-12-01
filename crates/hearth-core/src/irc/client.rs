@@ -5,8 +5,8 @@
 use super::events::{Emitter, Event, Status};
 use super::manager::Manager;
 use super::message::{casefold, Message, Source};
-use super::scram::Scram;
-use super::time::{format_ms, now_ms};
+use super::scram::{Hash, Scram};
+use super::time::{format_ms, now_ms, parse_ms};
 use super::transport::{self, Endpoint, LineWriter};
 use crate::config::{SaslMechanism, ServerConfig};
 use crate::store::{Db, LogEntry};
@@ -35,6 +35,7 @@ const WANTED_CAPS: &[&str] = &[
     "draft/message-redaction",
     "draft/metadata-2",
     "draft/multiline",
+    "draft/pre-away",
     "draft/read-marker",
     "echo-message",
     "extended-join",
@@ -49,10 +50,22 @@ const WANTED_CAPS: &[&str] = &[
     "soju.im/search",
     "standard-replies",
     "userhost-in-names",
+    "znc.in/batch",
+    "znc.in/playback",
+    "znc.in/self-message",
 ];
 
 /// Metadata keys the UI shows (draft/metadata-2).
 const METADATA_KEYS: &str = "avatar display-name";
+
+/// A registered link is pinged this often, which also measures its lag.
+const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// A link that stays silent this long after a PING is dead.
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What our own PINGs carry, to tell their PONGs from any other.
+const PING_TOKEN: &str = "hearth";
 
 /// Lines accepted in one incoming multiline batch before the rest is dropped.
 const MAX_MULTILINE_LINES: usize = 1000;
@@ -112,17 +125,42 @@ pub struct Spec {
     pub db: Arc<Db>,
     /// Lines queued for the socket but not yet written.
     pub backlog: Arc<AtomicUsize>,
+    /// Stretch each retry wait by a random amount (see [`backoff`]). Off in
+    /// tests that count the seconds.
+    pub jitter: bool,
 }
 
 enum End {
     Quit,
     Reconnect,
     Error(anyhow::Error, bool),
+    /// Retrying cannot help, so the actor waits to be told to reconnect.
+    Fatal(String),
     /// The server's STS policy asks us to reconnect over TLS on this port.
     Upgrade(u16),
 }
 
+/// What an actor remembers from one session to the next.
+#[derive(Default)]
+struct Carry {
+    /// The away message the user last set, restored with draft/pre-away.
+    away: Option<String>,
+    /// When (ms) the newest message this actor has seen was sent, so ZNC is
+    /// asked to play back only what came after it.
+    last_seen: i64,
+}
+
+impl Carry {
+    /// Follow the user's AWAY commands, sent or not.
+    fn note(&mut self, line: &str) {
+        if let Some(m) = Message::parse(line).filter(|m| m.command == "AWAY") {
+            self.away = Some(m.param(0).to_string()).filter(|reason| !reason.is_empty());
+        }
+    }
+}
+
 pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emitter, manager: Weak<Manager>) {
+    let mut carry = Carry::default();
     let mut attempt: u32 = 0;
     let mut upgrade: Option<u16> = None;
     // Commands that arrive while the link is still being made; the session
@@ -130,7 +168,8 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
     let mut early: Vec<Cmd> = Vec::new();
     loop {
         emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Connecting, error: None, retry_in: None });
-        let error = match session(&spec, upgrade, &mut rx, &mut early, &emitter, &manager).await {
+        let mut retry = true;
+        let error = match session(&spec, upgrade, &mut rx, &mut early, &mut carry, &emitter, &manager).await {
             End::Quit => break,
             End::Reconnect => {
                 attempt = 0;
@@ -148,11 +187,22 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                 }
                 Some(format!("{e:#}"))
             }
+            End::Fatal(reason) => {
+                attempt = 0;
+                retry = false;
+                Some(reason)
+            }
         };
 
         attempt = attempt.saturating_add(1);
-        let delay = if error.is_none() { 0 } else { backoff_secs(attempt) };
-        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in: error.as_ref().map(|_| delay) });
+        // None waits for a command instead of the clock.
+        let delay = match &error {
+            None => Some(Duration::ZERO),
+            Some(_) if retry => Some(backoff(attempt, if spec.jitter { random_unit() } else { 0.0 })),
+            Some(_) => None,
+        };
+        let retry_in = delay.filter(|_| error.is_some()).map(|d| d.as_millis().div_ceil(1000) as u64);
+        emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Disconnected, error: error.clone(), retry_in });
 
         // What arrived while the session was ending cuts the wait short.
         let mut reconnect = false;
@@ -164,7 +214,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                 Cmd::History { reply, .. } => {
                     let _ = reply.send(Err("not connected".into()));
                 }
-                Cmd::Send(_) => {}
+                Cmd::Send(lines) => lines.iter().for_each(|l| carry.note(l)),
             }
         }
         if quit {
@@ -174,7 +224,12 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
             continue;
         }
 
-        let sleep = tokio::time::sleep(Duration::from_secs(delay));
+        let sleep = async {
+            match delay {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::pin!(sleep);
         let quit = loop {
             tokio::select! {
@@ -183,7 +238,7 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
                     None | Some(Cmd::Quit(_)) => break true,
                     Some(Cmd::Reconnect) => break false,
                     Some(Cmd::History { reply, .. }) => { let _ = reply.send(Err("not connected".into())); }
-                    Some(Cmd::Send(_)) => {}
+                    Some(Cmd::Send(lines)) => lines.iter().for_each(|l| carry.note(l)),
                 },
             }
         };
@@ -199,6 +254,23 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
 /// Backoff after `attempt` consecutive failures: 2s, 4s, ... capped at two minutes.
 pub fn backoff_secs(attempt: u32) -> u64 {
     2u64.pow(attempt.min(7)).min(120)
+}
+
+/// The wait before retry number `attempt`: the backoff, stretched by up to a
+/// quarter (`spread` runs from 0 to 1). Connections that dropped together,
+/// such as a bouncer's networks, then don't all come back in the same instant.
+pub fn backoff(attempt: u32, spread: f64) -> Duration {
+    let base = backoff_secs(attempt) * 1000;
+    Duration::from_millis(base + (base as f64 * 0.25 * spread.clamp(0.0, 1.0)) as u64)
+}
+
+/// A random number from 0 to 1.
+fn random_unit() -> f64 {
+    let mut bytes = [0u8; 2];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => f64::from(u16::from_le_bytes(bytes)) / f64::from(u16::MAX),
+        Err(_) => 0.5,
+    }
 }
 
 struct Pending {
@@ -266,10 +338,16 @@ enum Sasl {
     Plain,
     External,
     Scram(Box<Scram>),
+    /// SCRAM, while its key is derived on another thread.
+    Deriving(Hash),
 }
+
+/// A SCRAM exchange coming back from key derivation with its answer.
+type Derived = (Box<Scram>, Result<String, String>);
 
 struct State<'a> {
     spec: &'a Spec,
+    carry: &'a mut Carry,
     emitter: &'a Emitter,
     manager: &'a Weak<Manager>,
     out: mpsc::UnboundedSender<String>,
@@ -295,9 +373,21 @@ struct State<'a> {
     sasl_step: u8,
     sasl_in: String,
     sasl_fell_back: bool,
+    sasl_ok: bool,
+    /// Why SASL failed, in the server's words.
+    sasl_error: Option<String>,
+    /// Set when the session must end and not be retried.
+    fatal: Option<String>,
     sts_upgrade: Option<u16>,
     /// The user sent QUIT themselves: the link closing is expected.
     user_quit: bool,
+    urgent: mpsc::UnboundedSender<String>,
+    derived: mpsc::UnboundedSender<Derived>,
+    /// When the last keepalive PING went out, and whether its PONG is due.
+    ping_at: Instant,
+    ping_open: bool,
+    /// Registration lines waiting for the server's capability list.
+    held: Vec<String>,
 }
 
 impl State<'_> {
@@ -305,6 +395,22 @@ impl State<'_> {
         self.spec.backlog.fetch_add(1, Ordering::Relaxed);
         if self.out.send(line.into()).is_err() {
             self.spec.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Like [`State::send`], ahead of everything queued and unpaced: a PONG
+    /// stuck behind a long paste is a ping timeout.
+    fn send_now(&self, line: impl Into<String>) {
+        self.spec.backlog.fetch_add(1, Ordering::Relaxed);
+        if self.urgent.send(line.into()).is_err() {
+            self.spec.backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Send the PASS, NICK and USER that were held back (see `session`).
+    fn release_registration(&mut self) {
+        for line in std::mem::take(&mut self.held) {
+            self.send(line);
         }
     }
 
@@ -392,19 +498,34 @@ impl State<'_> {
     fn start_sasl(&mut self) {
         let s = &self.spec.server;
         let offered = self.sasl_offered();
-        let mech = match s.sasl {
-            SaslMechanism::External => Sasl::External,
-            _ if offered.iter().any(|m| m == "SCRAM-SHA-256") => Sasl::Scram(Box::new(Scram::new(self.sasl_user(), &s.sasl_password))),
+        let scram = [Hash::Sha512, Hash::Sha256].into_iter().find(|h| offered.iter().any(|m| m == h.mechanism()));
+        let mech = match (&s.sasl, scram) {
+            (SaslMechanism::External, _) => Sasl::External,
+            (_, Some(hash)) => self.scram(hash),
             _ => Sasl::Plain,
         };
         self.begin_mechanism(mech);
     }
 
+    fn scram(&self, hash: Hash) -> Sasl {
+        Sasl::Scram(Box::new(Scram::new(hash, self.sasl_user(), &self.spec.server.sasl_password)))
+    }
+
+    /// The hash of the SCRAM exchange under way, if one is.
+    fn scram_hash(&self) -> Option<Hash> {
+        match &self.sasl {
+            Some(Sasl::Scram(s)) => Some(s.hash()),
+            Some(Sasl::Deriving(hash)) => Some(*hash),
+            _ => None,
+        }
+    }
+
     fn begin_mechanism(&mut self, mech: Sasl) {
-        let name = match mech {
+        let name = match &mech {
             Sasl::Plain => "PLAIN",
             Sasl::External => "EXTERNAL",
-            Sasl::Scram(_) => "SCRAM-SHA-256",
+            Sasl::Scram(s) => s.hash().mechanism(),
+            Sasl::Deriving(hash) => hash.mechanism(),
         };
         self.sasl = Some(mech);
         self.sasl_step = 0;
@@ -451,16 +572,45 @@ impl State<'_> {
         let password = self.spec.server.sasl_password.clone();
         let step = self.sasl_step;
         self.sasl_step += 1;
-        let answer: Result<Option<Vec<u8>>, String> = match self.sasl.as_mut() {
-            Some(Sasl::Plain) => Ok(Some(format!("{user}\0{user}\0{password}").into_bytes())),
-            Some(Sasl::External) => Ok(Some(Vec::new())),
-            Some(Sasl::Scram(scram)) => match step {
-                0 => Ok(Some(scram.client_first().into_bytes())),
-                1 => scram.client_final(&challenge).map(|s| Some(s.into_bytes())),
-                _ => scram.verify(&challenge).map(|_| Some(Vec::new())),
-            },
+        let answer: Result<Option<Vec<u8>>, String> = match self.sasl.take() {
+            Some(Sasl::Scram(mut scram)) if step == 1 => {
+                // PBKDF2 at a server's iteration count would stall every
+                // connection sharing this worker thread.
+                self.sasl = Some(Sasl::Deriving(scram.hash()));
+                let done = self.derived.clone();
+                tokio::task::spawn_blocking(move || {
+                    let answer = scram.client_final(&challenge);
+                    let _ = done.send((scram, answer));
+                });
+                return;
+            }
+            Some(mech) => {
+                let answer = match &mech {
+                    Sasl::Plain => Ok(Some(format!("{user}\0{user}\0{password}").into_bytes())),
+                    Sasl::External => Ok(Some(Vec::new())),
+                    Sasl::Scram(scram) if step == 0 => Ok(Some(scram.client_first().into_bytes())),
+                    Sasl::Scram(scram) => scram.verify(&challenge).map(|_| Some(Vec::new())),
+                    // The server spoke out of turn; the answer in the making stands.
+                    Sasl::Deriving(_) => Ok(None),
+                };
+                self.sasl = Some(mech);
+                answer
+            }
             None => Ok(None),
         };
+        self.sasl_answer(answer);
+    }
+
+    /// The key derivation started in `handle_authenticate` has finished.
+    fn scram_derived(&mut self, (scram, answer): Derived) {
+        // Unless the server gave up on the exchange meanwhile.
+        if matches!(self.sasl, Some(Sasl::Deriving(_))) {
+            self.sasl = Some(Sasl::Scram(scram));
+            self.sasl_answer(answer.map(|s| Some(s.into_bytes())));
+        }
+    }
+
+    fn sasl_answer(&mut self, answer: Result<Option<Vec<u8>>, String>) {
         match answer {
             Ok(Some(payload)) => self.send_sasl(&payload),
             Ok(None) => {}
@@ -472,13 +622,41 @@ impl State<'_> {
         }
     }
 
+    /// "Require SASL" is on and we are not logged in.
+    fn sasl_missing(&self) -> bool {
+        let s = &self.spec.server;
+        s.sasl_required && s.sasl != SaslMechanism::None && !self.sasl_ok
+    }
+
+    /// Leave rather than register (and join channels) without the account,
+    /// which would show the user's address uncloaked.
+    fn refuse_without_sasl(&mut self) {
+        let why = match self.sasl_error.take() {
+            Some(e) => format!("SASL authentication failed ({e})"),
+            None if !self.sasl_wanted() => "no SASL credentials are set".to_string(),
+            None if !self.available.contains_key("sasl") => "the server does not offer SASL".to_string(),
+            None => "SASL authentication did not complete".to_string(),
+        };
+        self.send_now("QUIT :SASL authentication required");
+        self.fatal = Some(format!("{why}; this server is set to require it, so the connection was closed"));
+    }
+
     fn finish_cap(&mut self) {
-        if self.cap_ended {
+        if self.cap_ended || self.fatal.is_some() {
             return;
+        }
+        if self.sasl_missing() {
+            return self.refuse_without_sasl();
         }
         self.cap_ended = true;
         if let Some(netid) = &self.spec.bind {
             self.send(format!("BOUNCER BIND {netid}"));
+        }
+        // Someone away stays away across a reconnect, with no moment present.
+        if self.enabled.contains("draft/pre-away") && !self.is_control() {
+            if let Some(reason) = &self.carry.away {
+                self.send(format!("AWAY :{reason}"));
+            }
         }
         self.send("CAP END");
     }
@@ -506,7 +684,7 @@ impl State<'_> {
                 self.sts_upgrade = Some(port);
                 return true;
             }
-        } else if !s.accept_invalid_certs {
+        } else if !s.accept_invalid_certs || !s.pinned_cert_sha256.trim().is_empty() {
             // Only persist a policy learned over a verified TLS connection.
             if let Some(duration) = attrs.get("duration").and_then(|d| parse_duration(d)) {
                 self.spec.db.set_sts_policy(s.host.trim(), self.port, duration);
@@ -520,6 +698,13 @@ impl State<'_> {
         match cmd {
             Cmd::Send(lines) => {
                 for l in lines {
+                    self.carry.note(&l);
+                    // Before registration only draft/pre-away takes an AWAY,
+                    // and then `finish_cap` sends what was noted.
+                    let pre_away = self.cap_ended && self.enabled.contains("draft/pre-away");
+                    if !self.registered && !pre_away && Message::parse(&l).is_some_and(|m| m.command == "AWAY") {
+                        continue;
+                    }
                     self.log_outgoing(&l);
                     if is_quit(&l) {
                         self.user_quit = true;
@@ -546,11 +731,11 @@ impl State<'_> {
                 None
             }
             Cmd::Quit(reason) => {
-                self.send(format!("QUIT :{}", reason.unwrap_or_else(|| "Hearth".into())));
+                self.send_now(format!("QUIT :{}", reason.unwrap_or_else(|| "Hearth".into())));
                 Some(End::Quit)
             }
             Cmd::Reconnect => {
-                self.send("QUIT :Reconnecting");
+                self.send_now("QUIT :Reconnecting");
                 Some(End::Reconnect)
             }
         }
@@ -558,17 +743,21 @@ impl State<'_> {
 
     /// Returns Err to tear the session down.
     fn handle(&mut self, mut msg: Message) -> Result<()> {
+        // Fold multiline batches into one message before any other routing.
+        // The opening line is not stamped: without a time of its own, the
+        // message takes its first line's.
+        if msg.command == "BATCH" && msg.param(1) == "draft/multiline" {
+            if let Some(r) = msg.param(0).strip_prefix('+') {
+                self.multiline.insert(r.to_string(), Multiline { open: msg, parts: Vec::new() });
+                return Ok(());
+            }
+        }
         // Stamp arrival time once so the UI and the local log agree on it.
         if !msg.tags.contains_key("time") {
             msg.tags.insert("time".into(), format_ms(now_ms()));
         }
-        // Fold multiline batches into one message before any other routing.
         if msg.command == "BATCH" {
             let reference = msg.param(0);
-            if let Some(r) = reference.strip_prefix('+').filter(|_| msg.param(1) == "draft/multiline") {
-                self.multiline.insert(r.to_string(), Multiline { open: msg, parts: Vec::new() });
-                return Ok(());
-            }
             if let Some(ml) = reference.strip_prefix('-').and_then(|r| self.multiline.remove(r)) {
                 return match ml.combine() {
                     Some(combined) => self.handle(combined),
@@ -601,8 +790,12 @@ impl State<'_> {
             }
         }
 
+        // A server without CAP answers the LS with an error instead of a list.
+        if !self.held.is_empty() && !matches!(msg.command.as_str(), "CAP" | "NOTICE" | "PING") {
+            self.release_registration();
+        }
         match msg.command.as_str() {
-            "PING" => self.send(Message::new("PONG", &msg.params.iter().map(String::as_str).collect::<Vec<_>>()).serialize()),
+            "PING" => self.send_now(Message::new("PONG", &msg.params.iter().map(String::as_str).collect::<Vec<_>>()).serialize()),
             "CAP" => {
                 if self.handle_cap(&msg) {
                     return Err(anyhow!("upgrading to TLS as required by the server's STS policy"));
@@ -611,26 +804,45 @@ impl State<'_> {
             "AUTHENTICATE" => self.handle_authenticate(msg.param(0)),
             "903" | "907" => {
                 self.sasl = None;
+                self.sasl_ok = true;
                 self.finish_cap();
             }
-            "904" if matches!(self.sasl, Some(Sasl::Scram(_))) && !self.sasl_fell_back => {
+            "904" if self.scram_hash().is_some() && !self.sasl_fell_back => {
                 // Accounts without SCRAM credentials (common on Atheme) still
-                // accept PLAIN; try it once before giving up.
+                // accept PLAIN; try it once before giving up. Without PLAIN,
+                // the account may have credentials for the other hash.
                 let offered = self.sasl_offered();
-                if offered.is_empty() || offered.iter().any(|m| m == "PLAIN") {
+                let has = |m: &str| offered.iter().any(|o| o == m);
+                let next = if offered.is_empty() || has("PLAIN") {
+                    Some(Sasl::Plain)
+                } else if self.scram_hash() == Some(Hash::Sha512) && has(Hash::Sha256.mechanism()) {
+                    Some(self.scram(Hash::Sha256))
+                } else {
+                    None
+                };
+                if let Some(mech) = next {
                     self.sasl_fell_back = true;
-                    self.begin_mechanism(Sasl::Plain);
+                    self.begin_mechanism(mech);
                     return Ok(());
                 }
                 self.sasl = None;
+                self.sasl_error = Some(msg.params.last().cloned().unwrap_or_default());
                 self.finish_cap();
             }
             "902" | "904" | "905" | "906" => {
                 self.sasl = None;
+                self.sasl_error = Some(msg.params.last().cloned().unwrap_or_default());
                 self.finish_cap();
+            }
+            // A server that ignores CAP welcomes us without it.
+            "001" if self.sasl_missing() => self.refuse_without_sasl(),
+            "PONG" if self.ping_open && msg.params.last().is_some_and(|t| t == PING_TOKEN) => {
+                self.ping_open = false;
+                self.emitter.emit(Event::Lag { conn: self.conn(), ms: self.ping_at.elapsed().as_millis() as u64 });
             }
             "001" => {
                 self.registered = true;
+                self.ping_at = Instant::now();
                 self.nick = msg.param(0).to_string();
                 self.emitter.emit(Event::Registered {
                     conn: self.conn(),
@@ -703,6 +915,11 @@ impl State<'_> {
             }
             _ => {}
         }
+        if let Some(reason) = &self.fatal {
+            let reason = reason.clone();
+            self.forward(msg);
+            return Err(anyhow!(reason));
+        }
         self.log_live(&msg);
         self.forward(msg);
         Ok(())
@@ -741,6 +958,7 @@ impl State<'_> {
                 if self.check_sts() {
                     return true;
                 }
+                self.release_registration();
                 let offered: Vec<String> = self.available.keys().cloned().collect();
                 self.request_caps(offered.into_iter());
                 self.maybe_end_cap();
@@ -888,8 +1106,9 @@ impl State<'_> {
                 }
                 let statusmsg = self.isupport.get("STATUSMSG").map(String::as_str).unwrap_or("");
                 let mut t = target;
-                while t.len() > 1 && statusmsg.contains(&t[..1]) && self.is_channel(&t[1..]) {
-                    t = &t[1..];
+                // By character: a target can start with a multibyte one.
+                while let Some(rest) = t.chars().next().filter(|c| statusmsg.contains(*c)).map(|c| &t[c.len_utf8()..]).filter(|rest| self.is_channel(rest)) {
+                    t = rest;
                 }
                 if t.is_empty() || t == "*" {
                     return None;
@@ -903,7 +1122,7 @@ impl State<'_> {
         }
     }
 
-    fn log_live(&self, msg: &Message) {
+    fn log_live(&mut self, msg: &Message) {
         if self.is_control() {
             return;
         }
@@ -916,12 +1135,29 @@ impl State<'_> {
             self.spec.db.rename_target(&self.spec.id, &self.fold(msg.param(0)), &self.fold(msg.param(1)));
             return;
         }
-        if !self.spec.db.logging() || !loggable(msg) {
+        if !loggable(msg) {
             return;
         }
-        if let Some(target) = self.log_target(msg) {
+        let Some(target) = self.log_target(msg) else { return };
+        if let Some(t) = msg.tag("time").and_then(parse_ms).filter(|t| *t <= latest_plausible()) {
+            self.carry.last_seen = self.carry.last_seen.max(t);
+        }
+        if self.spec.db.logging() {
             self.spec.db.log(LogEntry { network: self.conn(), target, msg: msg.clone() });
         }
+    }
+
+    /// With znc.in/playback ZNC replays nothing by itself; ask for what was
+    /// missed, rather than the whole buffer again on every reconnect.
+    fn request_playback(&self) {
+        let logged = self.spec.db.last_time(&self.spec.id, latest_plausible()).unwrap_or(0);
+        // ZNC keeps microseconds and plays what is later than the time given,
+        // so the millisecond we saw last is stepped over.
+        let since = match self.carry.last_seen.max(logged) {
+            0 => 0,
+            t => t + 1,
+        };
+        self.send(format!("PRIVMSG *playback :PLAY * {}.{:03}", since / 1000, since % 1000));
     }
 
     /// Without echo-message the server never reflects our own messages, so
@@ -960,6 +1196,9 @@ impl State<'_> {
         if self.is_control() {
             return;
         }
+        if self.enabled.contains("znc.in/playback") {
+            self.request_playback();
+        }
         // Bouncers restore channels themselves; only join when talking to a network directly.
         let s = &self.spec.server;
         if self.spec.bind.is_none() {
@@ -974,6 +1213,13 @@ impl State<'_> {
             }
         }
     }
+}
+
+/// The latest time (ms) a message can claim and still count as seen: a
+/// server's clock may run ahead of ours, but a time far in the future would
+/// hide everything sent until then from ZNC's playback.
+fn latest_plausible() -> i64 {
+    now_ms() + 24 * 60 * 60 * 1000
 }
 
 /// An STS `port`: digits only, and a real port.
@@ -1046,6 +1292,7 @@ async fn session(
     upgrade: Option<u16>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     early: &mut Vec<Cmd>,
+    carry: &mut Carry,
     emitter: &Emitter,
     manager: &Weak<Manager>,
 ) -> End {
@@ -1058,15 +1305,7 @@ async fn session(
         (None, Some(p)) => (true, p.port),
         _ => (s.tls, s.port),
     };
-    let client_cert = s.client_cert.trim();
-    let ep = Endpoint {
-        host,
-        port,
-        tls,
-        accept_invalid_certs: s.accept_invalid_certs,
-        websocket_path: s.websocket.then(|| s.websocket_path.clone()),
-        client_cert: (tls && !client_cert.is_empty()).then(|| client_cert.to_string()),
-    };
+    let ep = Endpoint::for_server(s, tls, port);
     // A QUIT while the link is being made gives up on it rather than waiting
     // out a connect timeout; anything else is handled once the link is up.
     let connecting = transport::connect(&ep);
@@ -1089,14 +1328,17 @@ async fn session(
     emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Registering, error: None, retry_in: None });
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let (urgent_tx, urgent_rx) = mpsc::unbounded_channel::<String>();
+    let (derived_tx, mut derived_rx) = mpsc::unbounded_channel::<Derived>();
     let throttle = spec.bind.is_none() && !s.websocket;
     spec.backlog.store(0, Ordering::Relaxed);
     let stop = Arc::new(Notify::new());
-    let mut writer_task = tokio::spawn(write_loop(writer, out_rx, throttle, spec.backlog.clone(), stop.clone()));
+    let mut writer_task = tokio::spawn(write_loop(writer, out_rx, urgent_rx, throttle, spec.backlog.clone(), stop.clone()));
 
     let nick = if s.nick.trim().is_empty() { "hearth".to_string() } else { s.nick.trim().to_string() };
     let mut st = State {
         spec,
+        carry,
         emitter,
         manager,
         out: out_tx,
@@ -1120,23 +1362,40 @@ async fn session(
         sasl_step: 0,
         sasl_in: String::new(),
         sasl_fell_back: false,
+        sasl_ok: false,
+        sasl_error: None,
+        fatal: None,
         sts_upgrade: None,
         user_quit: false,
+        urgent: urgent_tx,
+        derived: derived_tx,
+        ping_at: Instant::now(),
+        ping_open: false,
+        held: Vec::new(),
     };
 
     st.send("CAP LS 302");
-    if !s.password.is_empty() {
-        st.send(format!("PASS {}", s.password));
-    }
     let username = if s.username.trim().is_empty() { nick.clone() } else { s.username.trim().to_string() };
     let realname = if s.realname.trim().is_empty() { nick.clone() } else { s.realname.trim().to_string() };
-    st.send(format!("NICK {nick}"));
-    st.send(Message::new("USER", &[&username, "0", "*", &realname]).serialize());
+    if !s.password.is_empty() {
+        st.held.push(format!("PASS {}", s.password));
+    }
+    st.held.push(format!("NICK {nick}"));
+    st.held.push(Message::new("USER", &[&username, "0", "*", &realname]).serialize());
+    // In plaintext the password waits for the capability list: a server with
+    // an STS policy is reconnected to over TLS before the password is sent.
+    let hold = !tls && !s.websocket && !s.password.is_empty();
+    if !hold {
+        st.release_registration();
+    }
+    // A server that ignores CAP gets the registration anyway.
+    let held_too_long = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(held_too_long);
 
     let started = Instant::now();
-    let mut last_rx = Instant::now();
-    let mut pinged = false;
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    // Anything read since the last PING shows the link is alive.
+    let mut heard = true;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut writer_finished = false;
 
     let mut ended = None;
@@ -1154,12 +1413,14 @@ async fn session(
         tokio::select! {
             line = reader.next_line() => match line {
                 Ok(Some(line)) => {
-                    last_rx = Instant::now();
-                    pinged = false;
+                    heard = true;
                     let Some(msg) = Message::parse(&line) else { continue };
                     if let Err(e) = st.handle(msg) {
                         if let Some(port) = st.sts_upgrade {
                             break End::Upgrade(port);
+                        }
+                        if let Some(reason) = st.fatal.take() {
+                            break End::Fatal(reason);
                         }
                         break st.ended(e);
                     }
@@ -1171,17 +1432,20 @@ async fn session(
                 None => break End::Quit,
                 Some(cmd) => ended = st.command(cmd),
             },
+            Some(derived) = derived_rx.recv() => st.scram_derived(derived),
+            _ = &mut held_too_long, if !st.held.is_empty() => st.release_registration(),
             _ = tick.tick() => {
-                let idle = last_rx.elapsed();
-                if !st.registered && started.elapsed() > Duration::from_secs(60) {
-                    break End::Error(anyhow!("registration timed out"), false);
-                }
-                if pinged && idle > Duration::from_secs(150) {
-                    break End::Error(anyhow!("ping timeout"), st.registered);
-                }
-                if !pinged && idle > Duration::from_secs(90) {
-                    pinged = true;
-                    st.send("PING :hearth");
+                if !st.registered {
+                    if started.elapsed() > Duration::from_secs(60) {
+                        break End::Error(anyhow!("registration timed out"), false);
+                    }
+                } else if !heard && st.ping_at.elapsed() >= PING_TIMEOUT {
+                    break End::Error(anyhow!("ping timeout"), true);
+                } else if st.ping_at.elapsed() >= PING_EVERY {
+                    heard = false;
+                    st.ping_at = Instant::now();
+                    st.ping_open = true;
+                    st.send_now(format!("PING :{PING_TOKEN}"));
                 }
             },
             res = &mut writer_task => {
@@ -1220,6 +1484,7 @@ async fn session(
 async fn write_loop(
     mut writer: LineWriter,
     mut rx: mpsc::UnboundedReceiver<String>,
+    mut urgent: mpsc::UnboundedReceiver<String>,
     throttle: bool,
     backlog: Arc<AtomicUsize>,
     stop: Arc<Notify>,
@@ -1228,24 +1493,40 @@ async fn write_loop(
     let mut tokens: f64 = 8.0;
     let mut last = Instant::now();
     let result = loop {
-        let line = tokio::select! {
+        let (line, paced) = tokio::select! {
             biased;
             _ = stop.notified() => break Ok(()),
+            Some(line) = urgent.recv() => (line, false),
             line = rx.recv() => match line {
-                Some(line) => line,
+                Some(line) => (line, throttle),
                 None => break Ok(()),
             },
         };
-        if throttle {
+        if paced {
             let now = Instant::now();
             tokens = (tokens + now.duration_since(last).as_secs_f64() / 0.4).min(8.0);
             last = now;
             if tokens < 1.0 {
                 let wait = (1.0 - tokens) * 0.4;
-                tokio::select! {
-                    biased;
-                    _ = stop.notified() => break Ok(()),
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                let wait = tokio::time::sleep(Duration::from_secs_f64(wait));
+                tokio::pin!(wait);
+                // Urgent lines go out while a paced one waits its turn.
+                let stopped = loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.notified() => break Some(Ok(())),
+                        Some(first) = urgent.recv() => {
+                            let sent = writer.send_line(&first).await;
+                            backlog.fetch_sub(1, Ordering::Relaxed);
+                            if sent.is_err() || is_quit(&first) {
+                                break Some(sent);
+                            }
+                        }
+                        _ = &mut wait => break None,
+                    }
+                };
+                if let Some(result) = stopped {
+                    break result;
                 }
                 tokens = 1.0;
                 last = Instant::now();

@@ -301,21 +301,39 @@ fn put(kc: &dyn Keychain, server: &str, kind: &str, value: &str) -> bool {
 
 /// Move a server's secrets into the keychain. Sets `in_keychain` on success.
 pub fn store(kc: &dyn Keychain, server: &mut ServerConfig) {
-    server.in_keychain = put(kc, &server.id, "password", &server.password) && put(kc, &server.id, "sasl", &server.sasl_password);
+    server.in_keychain = put(kc, &server.id, "password", &server.password)
+        && put(kc, &server.id, "sasl", &server.sasl_password)
+        && put(kc, &server.id, "proxy", &server.proxy.password);
 }
 
 /// Fill in secrets for a server loaded from disk. Returns true when secrets
 /// were found in the file and migrated, so the caller should re-save.
 pub fn load(kc: &dyn Keychain, server: &mut ServerConfig) -> bool {
-    if !server.password.is_empty() || !server.sasl_password.is_empty() {
-        store(kc, server);
-        return server.in_keychain;
+    let id = server.id.clone();
+    // Nothing is stored for a server without a proxy, so there is nothing to look up.
+    let no_proxy = server.proxy.is_none();
+    let (mut moved, mut moved_ok, mut found) = (false, true, false);
+    // Each secret on its own: one typed into the file must not wipe the others' keychain entries.
+    for (kind, field) in [("password", &mut server.password), ("sasl", &mut server.sasl_password), ("proxy", &mut server.proxy.password)] {
+        if !field.is_empty() {
+            moved = true;
+            moved_ok &= put(kc, &id, kind, field);
+        }
     }
-    let password = get(kc, &server.id, "password");
-    let sasl = get(kc, &server.id, "sasl");
-    if password.is_some() || sasl.is_some() {
-        server.password = password.unwrap_or_default();
-        server.sasl_password = sasl.unwrap_or_default();
+    // When a move failed the secrets stay in the file, so none may be fetched into it from the keychain.
+    for (kind, field) in [("password", &mut server.password), ("sasl", &mut server.sasl_password), ("proxy", &mut server.proxy.password)] {
+        if moved_ok && field.is_empty() && !(kind == "proxy" && no_proxy) {
+            if let Some(v) = get(kc, &id, kind) {
+                *field = v;
+                found = true;
+            }
+        }
+    }
+    if moved {
+        server.in_keychain = moved_ok;
+        return moved_ok;
+    }
+    if found {
         server.in_keychain = true;
     }
     false
@@ -324,6 +342,7 @@ pub fn load(kc: &dyn Keychain, server: &mut ServerConfig) -> bool {
 pub fn forget(kc: &dyn Keychain, server: &str) {
     put(kc, server, "password", "");
     put(kc, server, "sasl", "");
+    put(kc, server, "proxy", "");
 }
 
 #[cfg(test)]
@@ -396,6 +415,42 @@ mod tests {
         let mut s = server("", "");
         store(&kc, &mut s);
         assert_eq!(kc.legacy_len(), 0);
+    }
+
+    #[test]
+    fn a_secret_typed_into_the_file_leaves_the_others_in_the_keychain() {
+        let kc = MemoryKeychain::default();
+        store(&kc, &mut server("pw", "sasl-pw"));
+        let mut s = server("", "");
+        s.proxy.kind = crate::config::ProxyKind::Socks5;
+        s.proxy.password = "proxy-pw".into();
+        assert!(load(&kc, &mut s));
+        assert_eq!((s.password.as_str(), s.sasl_password.as_str()), ("pw", "sasl-pw"));
+        assert_eq!(kc.get(SERVICE, "x:sasl").unwrap().as_deref(), Some("sasl-pw"));
+        assert_eq!(kc.get(SERVICE, "x:proxy").unwrap().as_deref(), Some("proxy-pw"));
+    }
+
+    #[test]
+    fn when_a_move_fails_no_keychain_secret_is_read_into_the_file() {
+        /// Reads work, writes are refused.
+        struct ReadOnly(MemoryKeychain);
+        impl Keychain for ReadOnly {
+            fn get(&self, s: &str, n: &str) -> Result<Option<String>, String> {
+                self.0.get(s, n)
+            }
+            fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Err("locked".into())
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("locked".into())
+            }
+        }
+        let inner = MemoryKeychain::default();
+        store(&inner, &mut server("", "sasl-pw"));
+        let mut s = server("pw", "");
+        assert!(!load(&ReadOnly(inner), &mut s));
+        assert!(!s.in_keychain);
+        assert_eq!(s.sasl_password, "", "saved with the file, it would land in it");
     }
 
     #[test]

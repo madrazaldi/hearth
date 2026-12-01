@@ -7,19 +7,27 @@
 //! Only public addresses are fetched: a link in a channel must not be able to
 //! make Hearth probe the user's LAN or localhost.
 
+use crate::disk_cache::DiskCache;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{OnceCell, Semaphore};
 
 const MAX_HTML: usize = 512 * 1024;
 const MAX_IMAGE: usize = 4 * 1024 * 1024;
 const CACHE: usize = 300;
 const MAX_AVATAR: usize = 1024 * 1024;
 const AVATAR_CACHE: usize = 1000;
+/// Total data-URL bytes of cached avatars: a thousand of the largest allowed would be over a gigabyte.
+const AVATAR_CACHE_BYTES: usize = 24 * 1024 * 1024;
+/// Fetches running at once; a channel full of new faces queues behind them.
+const MAX_FETCHES: usize = 8;
 const MAX_REDIRECTS: usize = 4;
 /// Direct image links can be bigger than page thumbnails.
 const MAX_INLINE_IMAGE: usize = 8 * 1024 * 1024;
@@ -29,7 +37,7 @@ const MAX_PIXELS: usize = 50_000_000;
 /// Total data-URL bytes the cache may hold, on top of its entry cap.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub url: String,
@@ -62,38 +70,57 @@ pub struct Inline {
     pub animated: bool,
 }
 
-/// A bounded map that forgets its oldest entries. Failures are cached too,
-/// so a dead URL isn't fetched again every time it's shown.
+/// A map bounded by entries and by bytes that forgets what was used least
+/// recently. Failures are cached too, so a dead URL isn't fetched again every
+/// time it's shown.
 struct Cache<T> {
-    map: HashMap<String, Option<T>>,
-    order: VecDeque<String>,
-    cap: usize,
+    map: HashMap<String, Slot<T>>,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    total: usize,
+}
+
+struct Slot<T> {
+    value: Option<T>,
+    bytes: usize,
+    used: u64,
 }
 
 impl<T: Clone> Cache<T> {
-    fn new(cap: usize) -> Self {
-        Cache { map: HashMap::new(), order: VecDeque::new(), cap }
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Cache { map: HashMap::new(), clock: 0, max_entries, max_bytes, total: 0 }
     }
 
-    fn get(&self, key: &str) -> Option<Option<T>> {
-        self.map.get(key).cloned()
+    /// A read counts as a use.
+    fn get(&mut self, key: &str) -> Option<Option<T>> {
+        self.clock += 1;
+        let slot = self.map.get_mut(key)?;
+        slot.used = self.clock;
+        Some(slot.value.clone())
     }
 
-    fn insert(&mut self, key: &str, value: Option<T>) {
-        if self.map.insert(key.to_string(), value).is_none() {
-            self.order.push_back(key.to_string());
+    /// `bytes` is what `value` holds; the key is counted on top of it.
+    fn insert(&mut self, key: &str, value: Option<T>, bytes: usize) {
+        self.clock += 1;
+        let bytes = bytes + key.len();
+        if let Some(old) = self.map.insert(key.to_string(), Slot { value, bytes, used: self.clock }) {
+            self.total -= old.bytes;
         }
-        while self.order.len() > self.cap {
-            self.evict_oldest();
-        }
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some(old) = self.order.pop_front() {
-            self.map.remove(&old);
+        self.total += bytes;
+        while self.map.len() > 1 && (self.map.len() > self.max_entries || self.total > self.max_bytes) {
+            // The entry just inserted is the newest, so it is never the one to go.
+            let Some(oldest) = self.map.iter().min_by_key(|(_, s)| s.used).map(|(k, _)| k.clone()) else { break };
+            if let Some(slot) = self.map.remove(&oldest) {
+                self.total -= slot.bytes;
+            }
         }
     }
 }
+
+/// Fetches under way, by URL, so that everyone asking for the same one waits
+/// for a single request. Errors are shared as their text.
+type Flights<T> = Mutex<HashMap<String, Arc<OnceCell<Result<T, String>>>>>;
 
 pub struct Previewer {
     client: reqwest::Client,
@@ -101,6 +128,11 @@ pub struct Previewer {
     direct: reqwest::Client,
     cache: Mutex<Cache<Arc<Preview>>>,
     avatars: Mutex<Cache<Arc<String>>>,
+    preview_flights: Flights<Preview>,
+    avatar_flights: Flights<String>,
+    slots: Semaphore,
+    /// Survives restarts; `None` keeps everything in memory.
+    disk: Option<Arc<DiskCache>>,
     /// Treat loopback as public. Tests serve from it; nothing sets it otherwise.
     loopback: bool,
 }
@@ -108,6 +140,20 @@ pub struct Previewer {
 impl Previewer {
     pub fn new() -> Self {
         Self::build(false)
+    }
+
+    /// A previewer that also keeps what it fetched in `dir`, for the next run.
+    pub fn with_disk_cache(dir: PathBuf) -> Self {
+        Previewer { disk: Some(Arc::new(DiskCache::new(dir))), ..Self::build(false) }
+    }
+
+    /// Forget everything fetched so far, in memory and on disk.
+    pub fn clear(&self) {
+        *self.cache.lock().unwrap() = Cache::new(CACHE, CACHE_BYTES);
+        *self.avatars.lock().unwrap() = Cache::new(AVATAR_CACHE, AVATAR_CACHE_BYTES);
+        if let Some(disk) = &self.disk {
+            disk.clear();
+        }
     }
 
     /// A previewer that can reach 127.0.0.1, for tests that serve from there.
@@ -144,8 +190,12 @@ impl Previewer {
         Previewer {
             client: build(policy),
             direct: build(reqwest::redirect::Policy::none()),
-            cache: Mutex::new(Cache::new(CACHE)),
-            avatars: Mutex::new(Cache::new(AVATAR_CACHE)),
+            cache: Mutex::new(Cache::new(CACHE, CACHE_BYTES)),
+            avatars: Mutex::new(Cache::new(AVATAR_CACHE, AVATAR_CACHE_BYTES)),
+            preview_flights: Mutex::default(),
+            avatar_flights: Mutex::default(),
+            slots: Semaphore::new(MAX_FETCHES),
+            disk: None,
             loopback,
         }
     }
@@ -163,14 +213,11 @@ impl Previewer {
         if let Some(hit) = self.cache.lock().unwrap().get(url) {
             return hit.map(|p| (*p).clone()).ok_or_else(|| anyhow!("no preview"));
         }
-        let result = self.fetch(url).await;
-        let entry = result.as_ref().ok().map(|p| Arc::new(p.clone()));
-        let mut cache = self.cache.lock().unwrap();
-        cache.insert(url, entry);
-        while cache.order.len() > 1 && cached_bytes(&cache.map) > CACHE_BYTES {
-            cache.evict_oldest();
-        }
-        result
+        let weigh =
+            |p: &Preview| p.image.as_ref().map_or(0, String::len) + p.title.as_ref().map_or(0, String::len) + p.description.as_ref().map_or(0, String::len);
+        // An image from disk goes to the UI as it is, so it must still look like one of ours.
+        let sound = |p: &Preview| p.url == url && p.image.as_ref().is_none_or(|i| is_raster_data_url(i));
+        self.cached("preview", &self.preview_flights, &self.cache, url, weigh, sound, self.fetch(url)).await
     }
 
     /// A user's avatar image as a data: URL.
@@ -178,10 +225,65 @@ impl Previewer {
         if let Some(hit) = self.avatars.lock().unwrap().get(url) {
             return hit.map(|a| (*a).clone()).ok_or_else(|| anyhow!("no avatar"));
         }
-        let result = self.fetch_avatar(url).await;
-        let entry = result.as_ref().ok().map(|a| Arc::new(a.clone()));
-        self.avatars.lock().unwrap().insert(url, entry);
-        result
+        self.cached("avatar", &self.avatar_flights, &self.avatars, url, String::len, |a| is_raster_data_url(a), self.fetch_avatar(url)).await
+    }
+
+    /// The memory cache missed: join the fetch of `url` already under way, or
+    /// start one (from the disk cache if it has it), and remember the outcome.
+    #[allow(clippy::too_many_arguments)]
+    async fn cached<T>(
+        &self,
+        kind: &str,
+        flights: &Flights<T>,
+        cache: &Mutex<Cache<Arc<T>>>,
+        url: &str,
+        weigh: impl Fn(&T) -> usize,
+        sound: impl Fn(&T) -> bool,
+        fetch: impl Future<Output = Result<T>>,
+    ) -> Result<T>
+    where
+        T: Clone + Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        let flight = flights.lock().unwrap().entry(url.to_string()).or_default().clone();
+        let result = flight
+            .get_or_init(|| async {
+                let _slot = self.slots.acquire().await;
+                // It may have landed between the caller's look and this flight starting.
+                if let Some(hit) = cache.lock().unwrap().get(url) {
+                    return hit.map(|v| (*v).clone()).ok_or_else(|| format!("no {kind}"));
+                }
+                let key = format!("{kind} {url}");
+                let stored = match &self.disk {
+                    Some(disk) => {
+                        let (disk, key) = (disk.clone(), key.clone());
+                        tokio::task::spawn_blocking(move || disk.get::<T>(&key)).await.ok().flatten().filter(|v| sound(v))
+                    }
+                    None => None,
+                };
+                let result = match stored {
+                    Some(value) => Ok(value),
+                    None => {
+                        let fetched = fetch.await.map_err(|e| format!("{e:#}"));
+                        if let (Ok(value), Some(disk)) = (&fetched, &self.disk) {
+                            let (disk, value) = (disk.clone(), value.clone());
+                            let _ = tokio::task::spawn_blocking(move || disk.put(&key, &value)).await;
+                        }
+                        fetched
+                    }
+                };
+                let entry = result.as_ref().ok().map(|v| Arc::new(v.clone()));
+                let bytes = entry.as_deref().map_or(0, &weigh);
+                cache.lock().unwrap().insert(url, entry, bytes);
+                result
+            })
+            .await
+            .clone();
+        // The outcome is in the cache now; later callers find it there.
+        let mut flights = flights.lock().unwrap();
+        if flights.get(url).is_some_and(|f| Arc::ptr_eq(f, &flight)) {
+            flights.remove(url);
+        }
+        result.map_err(|e| anyhow!(e))
     }
 
     async fn fetch_avatar(&self, url: &str) -> Result<String> {
@@ -294,8 +396,9 @@ impl Preview {
     }
 }
 
-fn cached_bytes(map: &HashMap<String, Option<Arc<Preview>>>) -> usize {
-    map.values().flatten().map(|p| p.image.as_ref().map_or(0, String::len)).sum()
+/// Whether `s` is a data URL of one of the image types the UI is given.
+fn is_raster_data_url(s: &str) -> bool {
+    ["png", "jpeg", "gif", "webp"].iter().any(|t| s.strip_prefix("data:image/").and_then(|r| r.strip_prefix(t)).is_some_and(|r| r.starts_with(";base64,")))
 }
 
 /// Servers (soju's FILEHOST among them) often label uploads this way; the
@@ -427,8 +530,8 @@ fn permitted(ip: &IpAddr, loopback: bool) -> bool {
 /// redirect to a name like `127.0.0.1.nip.io` (or a rebinding DNS answer)
 /// reach the LAN. The addresses it returns are the ones connected to, so a
 /// second lookup cannot give a different answer.
-struct PublicResolver {
-    loopback: bool,
+pub(crate) struct PublicResolver {
+    pub(crate) loopback: bool,
 }
 
 impl reqwest::dns::Resolve for PublicResolver {
@@ -485,7 +588,7 @@ async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u
 
 /// Refuse unless the URL is http(s) to a public address. What can be judged
 /// from the URL alone is, before anything is resolved.
-async fn check_public(url: &reqwest::Url, loopback: bool) -> Result<()> {
+pub(crate) async fn check_public(url: &reqwest::Url, loopback: bool) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(anyhow!("only http and https links are previewed"));
     }
@@ -691,7 +794,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // By byte: the twelfth one can be inside a multibyte character.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -729,6 +833,13 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entities_next_to_multibyte_text_decode_without_splitting_a_character() {
+        // The twelfth byte after the `&` falls inside the snowman.
+        assert_eq!(decode_entities("&123456789\u{2603}\u{2603};"), "&123456789\u{2603}\u{2603};");
+        assert_eq!(decode_entities("caf\u{e9} &amp; \u{2603}&#233;&nope; &"), "caf\u{e9} & \u{2603}\u{e9}&nope; &");
+    }
 
     #[test]
     fn extracts_open_graph() {
@@ -837,16 +948,43 @@ mod tests {
     }
 
     #[test]
-    fn cache_forgets_the_oldest_entries() {
-        let mut c: Cache<u32> = Cache::new(2);
-        c.insert("a", Some(1));
-        c.insert("b", None);
-        c.insert("a", Some(2));
-        assert_eq!(c.get("a"), Some(Some(2)));
+    fn the_cache_forgets_what_was_used_least_recently() {
+        let mut c: Cache<u32> = Cache::new(2, 1000);
+        c.insert("a", Some(1), 0);
+        c.insert("b", None, 0);
+        c.insert("a", Some(2), 0);
         assert_eq!(c.get("b"), Some(None), "failures are remembered");
-        c.insert("c", Some(3));
-        assert_eq!(c.get("a"), None);
+        assert_eq!(c.get("a"), Some(Some(2)));
+        // `b` was read before `a`, so it is the one to go.
+        c.insert("c", Some(3), 0);
+        assert_eq!(c.get("b"), None);
+        assert_eq!(c.get("a"), Some(Some(2)));
         assert_eq!(c.get("c"), Some(Some(3)));
+    }
+
+    #[test]
+    fn the_cache_is_bounded_by_bytes_as_well_as_entries() {
+        let mut c: Cache<u32> = Cache::new(1000, 100);
+        c.insert("a", Some(1), 40);
+        c.insert("b", Some(2), 40);
+        assert_eq!(c.get("a"), Some(Some(1)));
+        c.insert("c", Some(3), 40);
+        assert_eq!((c.get("a"), c.get("b"), c.get("c")), (Some(Some(1)), None, Some(Some(3))));
+        assert!(c.total <= 100, "{}", c.total);
+        // Replacing an entry replaces its weight.
+        c.insert("a", Some(4), 10);
+        c.insert("d", Some(5), 30);
+        assert_eq!(c.map.len(), 3);
+        // One entry over the budget stays, alone, rather than nothing being cached.
+        c.insert("huge", Some(6), 500);
+        assert_eq!(c.map.len(), 1);
+        // The avatar budget is what a thousand full-size avatars would blow through.
+        let mut avatars: Cache<Arc<String>> = Cache::new(AVATAR_CACHE, AVATAR_CACHE_BYTES);
+        let one = MAX_AVATAR * 4 / 3;
+        for i in 0..200 {
+            avatars.insert(&format!("https://a.example/{i}.png"), Some(Arc::new(String::new())), one);
+        }
+        assert!(avatars.total <= AVATAR_CACHE_BYTES && avatars.map.len() < 20, "{} bytes in {} entries", avatars.total, avatars.map.len());
     }
 
     #[tokio::test]
@@ -1145,6 +1283,154 @@ mod tests {
         assert!(p.avatar(&f.url("/ok")).await.unwrap().starts_with("data:image/png;base64,"));
         assert!(p.avatar(&f.url("/bad")).await.is_err());
         assert!(p.avatar(&f.url("/bad")).await.unwrap_err().to_string().contains("no avatar"));
+    }
+
+    /// A loopback server that takes its time, and counts the requests it
+    /// got and how many it was answering at once.
+    async fn slow_images() -> (String, Arc<Mutex<(usize, usize, usize)>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // (requests, in progress, most in progress at once)
+        let seen = Arc::new(Mutex::new((0, 0, 0)));
+        let counts = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                let counts = counts.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    {
+                        let mut c = counts.lock().unwrap();
+                        c.0 += 1;
+                        c.1 += 1;
+                        c.2 = c.2.max(c.1);
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = png(40, 40, &[]);
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    counts.lock().unwrap().1 -= 1;
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn everyone_asking_for_one_avatar_shares_a_single_fetch() {
+        let (base, seen) = slow_images().await;
+        let p = Arc::new(Previewer::allowing_loopback());
+        let url = format!("{base}/a.png");
+        let asks: Vec<_> = (0..25)
+            .map(|_| {
+                let (p, url) = (p.clone(), url.clone());
+                tokio::spawn(async move { p.avatar(&url).await.unwrap() })
+            })
+            .collect();
+        for ask in asks {
+            assert!(ask.await.unwrap().starts_with("data:image/png;base64,"));
+        }
+        assert_eq!(seen.lock().unwrap().0, 1);
+        assert!(p.avatar_flights.lock().unwrap().is_empty(), "a finished fetch is not kept");
+        // Previews share the same way.
+        let page = format!("{base}/b.png");
+        let (one, two) = tokio::join!(p.preview(&page), p.preview(&page));
+        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!(seen.lock().unwrap().0, 2);
+    }
+
+    #[tokio::test]
+    async fn only_so_many_fetches_run_at_once() {
+        let (base, seen) = slow_images().await;
+        let p = Arc::new(Previewer::allowing_loopback());
+        let asks: Vec<_> = (0..MAX_FETCHES * 3)
+            .map(|i| {
+                let (p, url) = (p.clone(), format!("{base}/{i}.png"));
+                tokio::spawn(async move { p.avatar(&url).await.unwrap() })
+            })
+            .collect();
+        for ask in asks {
+            ask.await.unwrap();
+        }
+        let (requests, _, most) = *seen.lock().unwrap();
+        assert_eq!(requests, MAX_FETCHES * 3);
+        assert!(most <= MAX_FETCHES, "{most} at once");
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_shared_and_remembered_too() {
+        let f = fixture(|_| ok("image/png", b"<svg/>")).await;
+        let p = Previewer::allowing_loopback();
+        let url = f.url("/bad");
+        let (one, two) = tokio::join!(p.avatar(&url), p.avatar(&url));
+        assert!(one.is_err() && two.is_err());
+        assert!(p.avatar(&url).await.unwrap_err().to_string().contains("no avatar"));
+        assert_eq!(f.connections(), 1);
+    }
+
+    fn on_disk(dir: &std::path::Path) -> Previewer {
+        Previewer { disk: Some(Arc::new(DiskCache::new(dir.to_path_buf()))), ..Previewer::allowing_loopback() }
+    }
+
+    #[tokio::test]
+    async fn a_restart_finds_avatars_and_previews_on_disk_instead_of_fetching_them() {
+        let dir = crate::test_util::TempDir::new();
+        let f = fixture(|req| {
+            if req.starts_with("GET /page") {
+                ok("text/html", b"<html><head><title>Cached page</title></head></html>")
+            } else if req.starts_with("GET /zip") {
+                ok("application/zip", b"PK")
+            } else {
+                ok("image/png", &png(40, 40, &[]))
+            }
+        })
+        .await;
+        let first = on_disk(dir.path());
+        let avatar = first.avatar(&f.url("/a.png")).await.unwrap();
+        let page = first.preview(&f.url("/page")).await.unwrap();
+        assert!(first.preview(&f.url("/zip")).await.is_err());
+        assert_eq!(f.connections(), 3);
+
+        let second = on_disk(dir.path());
+        assert_eq!(second.avatar(&f.url("/a.png")).await.unwrap(), avatar);
+        assert_eq!(second.preview(&f.url("/page")).await.unwrap(), page);
+        assert_eq!(f.connections(), 3, "neither was fetched again");
+        // Failures are remembered for the run only.
+        assert!(second.preview(&f.url("/zip")).await.is_err());
+        assert_eq!(f.connections(), 4);
+        // An avatar is not a preview, even of the same URL.
+        assert_eq!(second.preview(&f.url("/a.png")).await.unwrap().kind, "image");
+        assert_eq!(f.connections(), 5);
+
+        // Clearing forgets it everywhere.
+        second.clear();
+        assert_eq!(second.avatar(&f.url("/a.png")).await.unwrap(), avatar);
+        assert_eq!(f.connections(), 6);
+        // Without a directory nothing is written.
+        assert!(Previewer::allowing_loopback().disk.is_none() && Previewer::new().disk.is_none());
+    }
+
+    #[tokio::test]
+    async fn what_the_disk_cache_holds_is_checked_before_it_is_shown() {
+        let dir = crate::test_util::TempDir::new();
+        let f = fixture(|_| ok("image/png", &png(40, 40, &[]))).await;
+        let url = f.url("/a.png");
+        let disk = DiskCache::new(dir.path().to_path_buf());
+        // Not an image we would have stored: a tampered or damaged entry.
+        disk.put(&format!("avatar {url}"), &"data:image/svg+xml;base64,PHN2Zy8+".to_string());
+        let mut forged = Preview::empty("https://elsewhere.example/");
+        forged.kind = "page".into();
+        forged.title = Some("Forged".into());
+        disk.put(&format!("preview {url}"), &forged);
+        let p = on_disk(dir.path());
+        assert!(p.avatar(&url).await.unwrap().starts_with("data:image/png;base64,"));
+        assert_eq!(p.preview(&url).await.unwrap().kind, "image");
+        assert_eq!(f.connections(), 2, "both were fetched instead");
+        assert!(is_raster_data_url("data:image/webp;base64,AAAA") && !is_raster_data_url("data:image/png,AAAA") && !is_raster_data_url("https://x/a.png"));
     }
 
     #[tokio::test]

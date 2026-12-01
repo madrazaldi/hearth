@@ -73,7 +73,7 @@ impl Manager {
             parent: bind.as_ref().map(|_| server.id.clone()),
             netid: bind.clone(),
         });
-        let spec = Spec { id, server: server.clone(), bind, generation, db: self.db.clone(), backlog };
+        let spec = Spec { id, server: server.clone(), bind, generation, db: self.db.clone(), backlog, jitter: true };
         let task = client::spawn(spec, rx, self.emitter.clone(), me);
         let mut running = self.running.lock().unwrap();
         running.retain(|t| !t.is_finished());
@@ -117,6 +117,14 @@ impl Manager {
 
     pub fn reconnect(&self, server: &str) {
         for e in self.conns.lock().unwrap().values().filter(|e| e.server == server) {
+            let _ = e.tx.send(Cmd::Reconnect);
+        }
+    }
+
+    /// Restart every connection now: after the machine wakes or the network
+    /// changes, their sockets are likely dead without knowing it yet.
+    pub fn reconnect_all(&self) {
+        for e in self.conns.lock().unwrap().values() {
             let _ = e.tx.send(Cmd::Reconnect);
         }
     }

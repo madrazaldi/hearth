@@ -6,6 +6,7 @@
 //! `shortcuts_open`).
 
 use super::bind;
+use super::channel_info::ChannelInfo;
 use super::channels::ChannelBrowser;
 use super::composer::Composer;
 use super::data::*;
@@ -13,9 +14,11 @@ use super::header::BufferHeader;
 use super::keys::ShellHandle;
 use super::lightbox::Lightbox;
 use super::members::MemberList;
+use super::mentions::MentionsPanel;
 use super::messages::{MessageList, MessageSettings};
-use super::nick_menu::nick_menu;
+use super::nick_menu::{message_menu, nick_menu};
 use super::overlay::{self, Spec};
+use super::pickers::{EmojiPicker, OnPick};
 use super::prelude::*;
 use super::search::SearchPanel;
 use super::settings::SettingsView;
@@ -46,9 +49,12 @@ enum Overlay {
     Settings,
     Shortcuts,
     Image,
+    Mentions,
+    Reaction,
 }
 
-const OVERLAYS: [Overlay; 6] = [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image];
+const OVERLAYS: [Overlay; 8] =
+    [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image, Overlay::Mentions, Overlay::Reaction];
 
 struct Shown {
     kind: Overlay,
@@ -58,10 +64,30 @@ struct Shown {
 
 struct MemberCache {
     buffer: BufId,
-    rev: u64,
+    /// The buffer's `members_rev` and its connection's `roster_rev`.
+    rev: (u64, u64),
     query: String,
     rows: Rc<Vec<MemberRow>>,
     everyone: usize,
+}
+
+/// What surrounds the conversation, as of the model's `chrome_revision` and the decoded images
+/// (a query's avatar in the sidebar and header arrives without the model changing).
+struct Chrome {
+    rev: (u64, u64),
+    sidebar: SidebarView,
+    header: Option<HeaderView>,
+    notice: Option<(String, bool)>,
+}
+
+/// How often each part of the window was built from the model (tests).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Rebuilds {
+    /// The sidebar, the header and the connection strip.
+    pub chrome: u32,
+    pub messages: u32,
+    pub members: u32,
+    pub composer: u32,
 }
 
 pub struct ChatWindow {
@@ -73,19 +99,27 @@ pub struct ChatWindow {
     shown: Option<Shown>,
     serial: u64,
     /// The overlay flags as of the last sync, to notice which one was raised.
-    flags: [bool; 6],
+    flags: [bool; 8],
     image: Option<(String, ImageView)>,
+    lightbox: Option<Entity<Lightbox>>,
+    /// The message the reaction picker is open for.
+    react_for: Option<u64>,
     welcome: Option<Entity<Welcome>>,
     member_filter: Entity<InputState>,
     /// The message filter in the header: open until closed or the buffer changes.
     filter: Entity<InputState>,
     filter_open: bool,
     members: Option<MemberCache>,
+    chrome: Option<Chrome>,
+    /// The `chrome_revision` and filter the message list was last given.
+    messages_at: Option<(u64, u64, String)>,
+    rebuilds: Rebuilds,
     topic_open: bool,
     last_active: Option<BufId>,
     theme: Theme,
-    nick_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
-    /// Where the pointer last was: the nick menu opens there.
+    /// The menu on a nick or a message, where it opened.
+    popup: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    /// Where the pointer last was: the nick and message menus open there.
     pointer: Point<Pixels>,
     _subs: Vec<Subscription>,
 }
@@ -112,7 +146,12 @@ impl ChatWindow {
         let escape_to = cx.weak_entity();
         let subs = vec![
             cx.observe_in(&model, window, |this, _, window, cx| this.sync(window, cx)),
-            cx.observe(&member_filter, |_, _, cx| cx.notify()),
+            // Not `observe`: the field also notifies for every blink of its cursor.
+            cx.subscribe(&member_filter, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&filter, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.sync(window, cx);
@@ -142,6 +181,8 @@ impl ChatWindow {
             // Auto-away and read markers follow whether the window is in front.
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 let active = window.is_window_active();
+                // macOS and Windows announce no change to reduced motion; read it again on coming back.
+                gpui_kit::base::apply_system_reduce_motion(cx);
                 this.act(cx, move |app| app.set_focused(active));
             }),
         ];
@@ -155,25 +196,34 @@ impl ChatWindow {
             dispatch,
             shown: None,
             serial: 0,
-            flags: [false; 6],
+            flags: [false; 8],
             image: None,
+            lightbox: None,
+            react_for: None,
             welcome: None,
             member_filter,
             filter,
             filter_open: false,
             members: None,
+            chrome: None,
+            messages_at: None,
+            rebuilds: Rebuilds::default(),
             topic_open: false,
             last_active: None,
             theme,
-            nick_menu: None,
+            popup: None,
             pointer: point(px(0.), px(0.)),
             _subs: subs,
         };
         let active = window.is_window_active();
         this.act(cx, move |app| app.set_focused(active));
         this.sync(window, cx);
-        // The dialog layer exists once the window is up.
-        cx.defer_in(window, |this, window, cx| this.open_from_env(window, cx));
+        // The dialog layer exists once the window is up: an overlay the model already has open
+        // (the window was re-created from the tray) is shown then.
+        cx.defer_in(window, |this, window, cx| {
+            this.sync(window, cx);
+            this.open_from_env(window, cx);
+        });
         this
     }
 
@@ -197,6 +247,21 @@ impl ChatWindow {
         self.filter_open = true;
         self.filter.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
         self.sync(window, cx);
+    }
+
+    /// The "Find member" field of the member list.
+    pub fn member_filter(&self) -> Entity<InputState> {
+        self.member_filter.clone()
+    }
+
+    /// How often each part was rebuilt so far.
+    pub fn rebuilds(&self) -> Rebuilds {
+        self.rebuilds
+    }
+
+    /// The message list (tests).
+    pub fn message_list(&self) -> Entity<MessageList> {
+        self.messages.clone()
     }
 
     /// How many rows the message list shows (after the filter).
@@ -230,19 +295,38 @@ impl ChatWindow {
             }
         }
         let filter = self.filter_text(cx);
-        let (theme, view, composer, st, welcoming) = {
+        // Typing moves only the model's `revision`: everything but the composer goes by
+        // `chrome_revision`, so a keystroke rebuilds the composer's view and nothing else.
+        let rev = self.hearth.read(cx).app.chrome_revision();
+        // A finished image decode changes a row's height without touching the model.
+        let messages_at = Some((rev, self.hearth.read(cx).images.ready(), filter.clone()));
+        let messages_stale = self.messages_at != messages_at;
+        let (theme, view, composer, welcoming) = {
             let h = self.hearth.read(cx);
-            (h.app.settings.theme, bind::messages(h, &filter), bind::composer(h), MessageSettings::from(&h.app.settings), h.app.welcoming())
+            let view = if messages_stale { bind::messages(h, &filter).map(|v| (v, MessageSettings::from(&h.app.settings))) } else { None };
+            (h.app.settings.theme, view, bind::composer(h), h.app.welcoming())
         };
         if theme != self.theme {
             self.theme = theme;
             theme::apply(ThemePref::from(theme), Some(window), cx);
         }
-        if let Some(v) = view {
+        if messages_stale {
+            self.messages_at = messages_at;
+            self.rebuilds.messages += 1;
+        }
+        if let Some((v, st)) = view {
             self.messages.update(cx, |m, cx| m.set_view(v, st, cx));
         }
         if let Some(c) = composer {
+            self.rebuilds.composer += 1;
             self.composer.update(cx, |comp, cx| comp.set_view(c, window, cx));
+        }
+        let chrome_at = (rev, self.hearth.read(cx).images.ready());
+        if !self.chrome.as_ref().is_some_and(|c| c.rev == chrome_at) {
+            let h = self.hearth.read(cx);
+            let chrome = Chrome { rev: chrome_at, sidebar: bind::sidebar(h), header: bind::header(h), notice: bind::connection_notice(h) };
+            self.chrome = Some(chrome);
+            self.rebuilds.chrome += 1;
         }
         // A jump (search result, reply link) left a request to scroll to a line.
         if let Some(id) = active.clone()
@@ -259,7 +343,7 @@ impl ChatWindow {
                     app.at_bottom = true;
                 }
                 if app.focused && app.at_bottom {
-                    app.mark_read(&id);
+                    app.mark_seen(&id);
                 }
             });
         }
@@ -277,7 +361,7 @@ impl ChatWindow {
         }
         self.reconcile(window, cx);
         // Opening a buffer from the sidebar or the switcher leaves typing where it belongs.
-        if switched && self.shown.is_none() && self.welcome.is_none() && self.nick_menu.is_none() && window.is_window_active() {
+        if switched && self.shown.is_none() && self.welcome.is_none() && self.popup.is_none() && window.is_window_active() {
             self.composer.update(cx, |c, cx| c.focus(window, cx));
         }
         cx.notify();
@@ -285,9 +369,18 @@ impl ChatWindow {
 
     // ── Overlays ────────────────────────────────────────────
 
-    fn flags_now(&self, cx: &App) -> [bool; 6] {
+    fn flags_now(&self, cx: &App) -> [bool; 8] {
         let a = &self.hearth.read(cx).app;
-        [a.switcher.is_some(), a.search_panel.open, a.browser_conn.is_some(), a.settings_open.is_some(), a.shortcuts_open, self.image.is_some()]
+        [
+            a.switcher.is_some(),
+            a.search_panel.open,
+            a.browser_conn.is_some(),
+            a.settings_open.is_some(),
+            a.shortcuts_open,
+            self.image.is_some(),
+            a.mentions_open,
+            self.react_for.is_some(),
+        ]
     }
 
     /// Drop the model's state for every overlay but `keep`.
@@ -308,17 +401,27 @@ impl ChatWindow {
             if keep != Overlay::Shortcuts && app.shortcuts_open {
                 app.toggle_shortcuts();
             }
+            if keep != Overlay::Mentions && app.mentions_open {
+                app.toggle_mentions();
+            }
         });
         if keep != Overlay::Image {
             self.image = None;
+            self.lightbox = None;
+        }
+        if keep != Overlay::Reaction {
+            self.react_for = None;
         }
     }
 
     /// Show the dialog the model (or an image click) asks for, and only that one.
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.root::<gpui_kit::base::Root>().flatten().is_none() {
+            return;
+        }
         let welcoming = self.welcome.is_some();
         let mut flags = self.flags_now(cx);
-        let fresh = (0..6).find(|&i| flags[i] && !self.flags[i]);
+        let fresh = (0..OVERLAYS.len()).find(|&i| flags[i] && !self.flags[i]);
         if let (Some(i), false) = (fresh, welcoming) {
             // Something new was asked for while another dialog was up: the new one wins.
             if flags.iter().filter(|f| **f).count() > 1 {
@@ -333,7 +436,7 @@ impl ChatWindow {
             fresh
                 .map(|i| OVERLAYS[i])
                 .or(self.shown.as_ref().map(|s| s.kind).filter(|k| flags[OVERLAYS.iter().position(|o| o == k).unwrap_or(0)]))
-                .or_else(|| (0..6).find(|&i| flags[i]).map(|i| OVERLAYS[i]))
+                .or_else(|| (0..OVERLAYS.len()).find(|&i| flags[i]).map(|i| OVERLAYS[i]))
         };
         let current = self.shown.as_ref().map(|s| s.kind);
         if want == current {
@@ -406,11 +509,31 @@ impl ChatWindow {
                 let e = cx.new(|_| ShortcutsHelp);
                 overlay::open(window, cx, e.into(), Spec { width: 448., top: None, close_button: true }, |_, _| {}, closed);
             }
+            Overlay::Reaction => {
+                let Some(id) = self.react_for else { return };
+                let on_pick: OnPick = Rc::new(move |ch, w, cx| d(UiAction::React(id, ch.to_string()), w, cx));
+                let e = cx.new(|cx| EmojiPicker::new(on_pick, window, cx));
+                let f = e.clone();
+                overlay::open(
+                    window,
+                    cx,
+                    e.into(),
+                    Spec { width: 340., top: None, close_button: false },
+                    move |w, cx| f.update(cx, |p, cx| p.focus(w, cx)),
+                    closed,
+                );
+            }
+            Overlay::Mentions => {
+                let e = cx.new(|cx| MentionsPanel::new(d, window, cx));
+                overlay::open(window, cx, e.into(), Spec { width: 560., top: Some(96.), close_button: true }, |_, _| {}, closed);
+            }
             Overlay::Image => {
                 let Some((url, image)) = self.image.clone() else { return };
                 let width = Lightbox::width(&image, window.viewport_size());
-                let e = cx.new(|_| Lightbox::new(url, image, d));
-                overlay::open(window, cx, e.into(), Spec { width, top: None, close_button: true }, |_, _| {}, closed);
+                let e = cx.new(|cx| Lightbox::new(url, image, d, cx));
+                self.lightbox = Some(e.clone());
+                let f = e.clone();
+                overlay::open(window, cx, e.into(), Spec { width, top: None, close_button: true }, move |w, cx| f.update(cx, |l, cx| l.focus(w, cx)), closed);
             }
         }
     }
@@ -426,10 +549,20 @@ impl ChatWindow {
             Overlay::Channels => app.close_channel_browser(),
             Overlay::Settings => app.close_settings(),
             Overlay::Shortcuts => app.toggle_shortcuts(),
-            Overlay::Image => {}
+            Overlay::Mentions => {
+                if app.mentions_open {
+                    app.toggle_mentions()
+                }
+            }
+            Overlay::Image | Overlay::Reaction => {}
         });
+        if kind == Overlay::Reaction {
+            self.react_for = None;
+            self.flags[7] = false;
+        }
         if kind == Overlay::Image {
             self.image = None;
+            self.lightbox = None;
             self.flags[5] = false;
         }
     }
@@ -438,14 +571,35 @@ impl ChatWindow {
         let Some(view) = bind::nick_menu(self.hearth.read(cx), nick) else { return };
         let d = self.dispatch.clone();
         let menu = PopupMenu::build(window, cx, move |m, _, cx| nick_menu(m, &view, &d, cx));
+        self.show_popup(menu, window, cx);
+    }
+
+    fn open_message_menu(&mut self, line_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = bind::message_menu(self.hearth.read(cx), line_id) else { return };
+        let d = self.dispatch.clone();
+        let menu = PopupMenu::build(window, cx, move |m, window, cx| message_menu(m, &view, &d, window, cx));
+        self.show_popup(menu, window, cx);
+    }
+
+    fn show_popup(&mut self, menu: Entity<PopupMenu>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe(&menu, |this: &mut Self, _, _: &DismissEvent, cx| {
-            this.nick_menu = None;
+            this.popup = None;
             cx.notify();
         });
         window.focus(&menu.focus_handle(cx), cx);
-        self.nick_menu = Some((menu, self.pointer, sub));
+        self.popup = Some((menu, self.pointer, sub));
         cx.notify();
         request_flush(cx);
+    }
+
+    /// Whether a nick or message menu is open (tests).
+    pub fn popup_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
+    /// Act as if a view had reported `action` (tests).
+    pub fn perform(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle(action, window, cx);
     }
 
     /// `HEARTH_VIEW=nickmenu` opens the menu on a nick at launch; the other views are the model's own
@@ -528,7 +682,7 @@ impl ChatWindow {
     /// `typed` was pressed while nothing had the keyboard: the composer takes the focus and the
     /// character (the key is consumed, as the field was not there to receive it). True when it did.
     fn type_to_compose(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if typed.is_empty() || self.locked() || overlay::is_open(window, cx) || self.nick_menu.is_some() || window.focused(cx).is_some() {
+        if typed.is_empty() || self.locked() || overlay::is_open(window, cx) || self.popup.is_some() || window.focused(cx).is_some() {
             return false;
         }
         let Some(id) = self.active(cx) else { return false };
@@ -569,6 +723,12 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn toggle_mentions(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.locked() {
+            self.act(cx, |app| app.toggle_mentions());
+        }
+    }
+
     pub(super) fn toggle_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.locked() {
             return;
@@ -580,6 +740,10 @@ impl ChatWindow {
         self.act(cx, |app| app.toggle_members());
     }
 
+    pub(super) fn toggle_sidebar(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.act(cx, |app| app.toggle_sidebar());
+    }
+
     fn browsing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         !self.locked() && !overlay::is_open(window, cx)
     }
@@ -587,6 +751,13 @@ impl ChatWindow {
     pub(super) fn step_buffer(&mut self, delta: i32, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.browsing(window, cx) {
             self.act(cx, |app| app.step(delta, unread));
+        }
+    }
+
+    /// Move between buffers by history (back, forward, recent), outside dialogs.
+    pub(super) fn navigate(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut hearth_model::App)) {
+        if self.browsing(window, cx) {
+            self.act(cx, f);
         }
     }
 
@@ -625,6 +796,10 @@ impl ChatWindow {
     fn handle(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             UiAction::DialogClosed(serial) => self.dialog_closed(serial, cx),
+            // irc:// links open here, never in the OS.
+            UiAction::OpenUrl(url) if hearth_model::irc_url::is_irc_url(&url) => {
+                self.act(cx, |app| app.open_irc_url(&url));
+            }
             UiAction::OpenUrl(url) => {
                 if let Err(e) = crate::platform::open_url(cx, &url) {
                     self.act(cx, |app| app.toast_error(e));
@@ -639,6 +814,10 @@ impl ChatWindow {
                 }
             }),
             UiAction::MarkRead(id) => self.act(cx, |app| app.mark_read(&id)),
+            UiAction::MarkUnread(id) => self.act(cx, |app| app.mark_unread(&id)),
+            UiAction::MarkNetworkRead(conn) => self.act(cx, |app| app.mark_network_read(&conn)),
+            UiAction::MarkAllRead => self.act(cx, |app| app.mark_all_read()),
+            UiAction::SetPinned(id, pinned) => self.act(cx, |app| app.set_pinned(&id, pinned)),
             UiAction::SetNotify(id, level) => self.act(cx, |app| app.set_notify(&id, level)),
             UiAction::OpenNick(nick) => self.open_nick(&nick, window, cx),
             UiAction::JoinChannel(name) => {
@@ -661,12 +840,38 @@ impl ChatWindow {
                 if let Some((buf, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.react(&buf, &line, &emoji));
                 }
+                // A pick in the reaction picker closes it.
+                if self.react_for.take().is_some() {
+                    self.sync(window, cx);
+                }
+            }
+            UiAction::ReactMore(id) => {
+                self.react_for = Some(id);
+                self.sync(window, cx);
+            }
+            UiAction::ScrollMessages(to) => self.messages.update(cx, |m, cx| m.scroll_by_key(to, cx)),
+            UiAction::JumpToReply(id) => {
+                if let Some((buf, line)) = self.line(id, cx)
+                    && let Some(msgid) = line.reply_to
+                {
+                    // An unloaded parent is older than the reply: history loads back from there.
+                    let time = self.hearth.read(cx).app.buffer(&buf).and_then(|b| b.find_msgid(&msgid)).map_or(line.time, |p| p.time);
+                    self.act(cx, |app| app.jump_to(&buf, time, Some(&msgid)));
+                }
             }
             UiAction::CopyLine(id) => {
                 if let Some((_, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.copy_line(&line));
                 }
             }
+            UiAction::MessageMenu(id) => self.open_message_menu(id, window, cx),
+            UiAction::Quote(id) => {
+                if let Some((buf, line)) = self.line(id, cx) {
+                    self.act(cx, |app| app.composer_quote(&buf, &line));
+                    self.composer.update(cx, |c, cx| c.focus(window, cx));
+                }
+            }
+            UiAction::CopyText(text) => self.act(cx, |app| app.copy_text(&text)),
             UiAction::DeleteLine(id) => {
                 if let Some((buf, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.redact(&buf, &line));
@@ -691,6 +896,18 @@ impl ChatWindow {
             UiAction::OpenImage { url, image } => {
                 self.image = Some((url, image));
                 self.sync(window, cx);
+            }
+            UiAction::SaveImage => self.save_image(window, cx),
+            UiAction::ToggleMentions => self.toggle_mentions(window, cx),
+            UiAction::ToggleChannelInfo => self.act(cx, |app| app.toggle_channel_info()),
+            UiAction::BanList => self.run("/banlist", cx),
+            UiAction::Unban(mask) => self.run(&format!("/unban {mask}"), cx),
+            UiAction::OpenMention(row) => self.act(cx, |app| app.open_mention(&row)),
+            UiAction::CopyImage => {
+                if let Some((_, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u, i.src.clone())) {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    self.act(cx, |app| app.toast("Copied image", hearth_model::state::ToastKind::Info));
+                }
             }
 
             // Nick menu
@@ -732,7 +949,34 @@ impl ChatWindow {
                 self.run(&format!("/{cmd} {nick}"), cx);
             }
             UiAction::Kick(nick) => self.run(&format!("/kick {nick}"), cx),
+            UiAction::Ban(mask) => self.run(&format!("/ban {mask}"), cx),
         }
+    }
+
+    /// The message the reaction picker is open for (tests).
+    pub fn reacting_to(&self) -> Option<u64> {
+        self.react_for
+    }
+
+    /// The image viewer (tests).
+    pub fn lightbox(&self) -> Option<Entity<Lightbox>> {
+        self.lightbox.clone()
+    }
+
+    /// Ask where to save the viewer's picture (in Downloads, under its own name), then have the host write it.
+    fn save_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((url, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u.clone(), i.src.clone())) else { return };
+        let name = save_name(&url, image.format);
+        let dir = std::env::home_dir().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(std::env::home_dir).unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let data = image.bytes.clone();
+                this.act(cx, |app| app.save_file(&path.to_string_lossy(), data));
+            });
+        })
+        .detach();
     }
 
     /// Run a slash command in the open buffer.
@@ -758,21 +1002,27 @@ impl Render for ChatWindow {
                 .children(toast_layer(&self.hearth, &p, cx))
                 .into_any_element();
         }
-        let (show_members, sidebar_w) = {
+        let (show_members, show_sidebar, sidebar_w) = {
             let s = &host(cx).app.settings;
-            (s.show_members, s.sidebar_width as f32)
+            (s.show_members, s.show_sidebar, s.sidebar_width as f32)
         };
 
-        let sidebar = Sidebar::new(bind::sidebar(host(cx)), d.clone());
-        let header = bind::header(host(cx));
-        let notice = bind::connection_notice(host(cx));
+        // Built in `sync`, when the model last changed something they show.
+        let Some((sidebar, header, notice)) = self.chrome.as_ref().map(|c| (c.sidebar.clone(), c.header.clone(), c.notice.clone())) else {
+            return div().size_full().bg(p.sidebar).into_any_element();
+        };
+        let sidebar = Sidebar::new(sidebar, d.clone());
         if host(cx).images.pending() {
             request_flush(cx);
         }
         let main = match header {
             Some(header) => {
                 let is_channel = header.kind == BufferKind::Channel;
-                let members = (show_members && is_channel).then(|| self.member_list(&d, cx));
+                let info = is_channel.then(|| host(cx).app.channel_info_open.then(|| self.channel_info(&d, cx)).flatten()).flatten();
+                let members = match info {
+                    Some(info) => Some(info.into_any_element()),
+                    None => (show_members && is_channel).then(|| self.member_list(&d, cx).into_any_element()),
+                };
                 v_flex()
                     .size_full()
                     .child(BufferHeader::new(header, d.clone()).topic_open(self.topic_open).filter(self.filter_open.then(|| self.filter.clone())))
@@ -809,8 +1059,31 @@ impl Render for ChatWindow {
         let dispatch = d.clone();
         let drop_label = self.drop_label(cx);
         let menu =
-            self.nick_menu.as_ref().map(|(m, at, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(m.clone())).with_priority(1));
+            self.popup.as_ref().map(|(m, at, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(m.clone())).with_priority(1));
         let _ = window;
+        // The conversation is a panel inset into the window, which is the sidebar's colour.
+        let conversation = div().size_full().pt(px(8.)).pr(px(8.)).pb(px(8.)).child(
+            div().relative().size_full().overflow_hidden().rounded(px(14.)).bg(p.background).border_1().border_color(p.border).shadow_xs().child(main).child(
+                // Invisible until files are dragged over the window; the drag style fades it in.
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(14.))
+                    .opacity(0.)
+                    .bg(p.background.opacity(0.85))
+                    .border_2()
+                    .border_color(p.brand)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.brand)
+                    .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths, cx)))
+                    .child(drop_label),
+            ),
+        );
         div()
             .size_full()
             .bg(p.sidebar)
@@ -831,7 +1104,7 @@ impl Render for ChatWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(if show_sidebar {
                 h_resizable("shell")
                     .with_state(&self.resizable)
                     .on_resize(move |state, window, cx| {
@@ -840,44 +1113,11 @@ impl Render for ChatWindow {
                         }
                     })
                     .child(resizable_panel().size(px(sidebar_w)).size_range(px(190.)..px(420.)).fixed().child(sidebar))
-                    .child(
-                        resizable_panel().child(
-                            // The conversation is a panel inset into the window, which is the sidebar's colour.
-                            div().size_full().pt(px(8.)).pr(px(8.)).pb(px(8.)).child(
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .overflow_hidden()
-                                    .rounded(px(14.))
-                                    .bg(p.background)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .shadow_xs()
-                                    .child(main)
-                                    .child(
-                                        // Invisible until files are dragged over the window; the drag style fades it in.
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(14.))
-                                            .opacity(0.)
-                                            .bg(p.background.opacity(0.85))
-                                            .border_2()
-                                            .border_color(p.brand)
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.brand)
-                                            .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.))
-                                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths, cx)))
-                                            .child(drop_label),
-                                    ),
-                            ),
-                        ),
-                    ),
-            )
+                    .child(resizable_panel().child(conversation))
+                    .into_any_element()
+            } else {
+                div().size_full().pl(px(8.)).child(conversation).into_any_element()
+            })
             .children(menu)
             .children(toast_layer(&self.hearth, &p, cx))
             .into_any_element()
@@ -885,21 +1125,45 @@ impl Render for ChatWindow {
 }
 
 impl ChatWindow {
-    /// The member list for the open channel, rebuilt only when the buffer or the find text changed.
+    fn channel_info(&self, d: &Dispatch, cx: &App) -> Option<ChannelInfo> {
+        let app = &self.hearth.read(cx).app;
+        Some(ChannelInfo::new(app.channel_details(app.active()?)?, d.clone()))
+    }
+
+    /// The member list for the open channel, rebuilt only when its members or the find text changed.
     fn member_list(&mut self, d: &Dispatch, cx: &mut Context<Self>) -> MemberList {
         let query = self.member_filter.read(cx).value().trim().to_lowercase();
         let h = self.hearth.read(cx);
         let Some(b) = h.app.active_buffer() else { return MemberList::new(BufId::server(""), Rc::new(Vec::new()), 0, d.clone()) };
-        let (id, rev) = (b.id(), b.rev());
+        // Not the buffer's `rev`, which moves with every line and every keystroke in the draft.
+        let (id, rev) = (b.id(), (b.members_rev(), h.app.conn(&b.conn_id).map_or(0, |c| c.roster_rev())));
         let fresh = self.members.as_ref().is_some_and(|m| m.buffer == id && m.rev == rev && m.query == query);
         if !fresh {
             let rows = Rc::new(h.app.member_rows(&id, &query));
             let everyone = b.member_count();
             self.members = Some(MemberCache { buffer: id.clone(), rev, query, rows, everyone });
+            self.rebuilds.members += 1;
         }
         let m = self.members.as_ref().expect("filled above");
         MemberList::new(id, m.rows.clone(), m.everyone, d.clone()).find(self.member_filter.clone())
     }
+}
+
+/// The file name to suggest for a picture: the URL's own, with an extension that matches its data.
+fn save_name(url: &str, format: ImageFormat) -> String {
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Svg => "svg",
+        _ => "img",
+    };
+    let name = hearth_model::media::file_name(url);
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).trim();
+    let stem: String = stem.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    format!("{}.{ext}", if stem.is_empty() { "image" } else { &stem })
 }
 
 /// The warning under the header while the network is not connected.

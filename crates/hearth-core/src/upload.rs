@@ -2,22 +2,127 @@
 //! credentials as the IRC session.
 
 use crate::config::ServerConfig;
+use crate::preview::{check_public, PublicResolver};
 use anyhow::{anyhow, Context, Result};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_type: &str, body: Vec<u8>) -> Result<String> {
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the endpoint may go without answering; a large file takes as long as it takes to send.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Nothing larger is sent. File hosts refuse far less; this stops a mistaken drop of a disk image.
+pub const MAX_UPLOAD: u64 = 512 * 1024 * 1024;
+
+/// What to upload.
+pub enum Payload {
+    Bytes(Vec<u8>),
+    /// Read from disk as it is sent, so its size does not matter to memory.
+    File {
+        file: tokio::fs::File,
+        len: u64,
+    },
+}
+
+impl From<Vec<u8>> for Payload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Payload::Bytes(bytes)
+    }
+}
+
+impl Payload {
+    /// Open the file at `path` for upload, unless it is too large or not a file.
+    pub async fn open(path: &Path) -> Result<Payload> {
+        Self::open_within(path, MAX_UPLOAD).await
+    }
+
+    async fn open_within(path: &Path, limit: u64) -> Result<Payload> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let file = tokio::fs::File::open(path).await.with_context(|| format!("could not open {name}"))?;
+        let meta = file.metadata().await.with_context(|| format!("could not read {name}"))?;
+        if !meta.is_file() {
+            return Err(anyhow!("{name} is not a file"));
+        }
+        within(&name, meta.len(), limit)?;
+        Ok(Payload::File { file, len: meta.len() })
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Payload::Bytes(b) => b.len() as u64,
+            Payload::File { len, .. } => *len,
+        }
+    }
+}
+
+fn within(name: &str, len: u64, limit: u64) -> Result<()> {
+    let mb = |n: u64| n.div_ceil(1024 * 1024);
+    if len > limit {
+        return Err(anyhow!("{name} is too large to upload ({} MB; the limit is {} MB)", mb(len), mb(limit)));
+    }
+    Ok(())
+}
+
+/// Whether the upload endpoint is the very address the IRC server was configured by. Only an
+/// address: a name is looked up again for the upload, and that lookup (DNS changes, search
+/// suffixes) may not find the machine the IRC connection went to.
+fn is_irc_host(endpoint: &reqwest::Url, server: &ServerConfig) -> bool {
+    let tidy = |h: &str| h.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let irc = tidy(&server.host);
+    irc.parse::<std::net::IpAddr>().is_ok() && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
+}
+
+pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_type: &str, body: impl Into<Payload>) -> Result<String> {
+    let body = body.into();
+    within(filename, body.len(), MAX_UPLOAD)?;
     let (user, pass) = if !server.sasl_password.is_empty() {
         let user = if server.sasl_username.is_empty() { &server.nick } else { &server.sasl_username };
         (user.clone(), server.sasl_password.clone())
     } else {
         (server.username.clone(), server.password.clone())
     };
+    // The endpoint comes from the server (ISUPPORT), so it is checked before it gets the credentials.
+    let endpoint = reqwest::Url::parse(url).context("the server's upload address is not a URL")?;
+    match endpoint.scheme() {
+        "https" => {}
+        "http" if pass.is_empty() || !server.tls => {}
+        "http" => return Err(anyhow!("the server's upload address is not encrypted, so your password was not sent to it")),
+        other => return Err(anyhow!("the server's upload address uses {other}, which is not supported")),
+    }
+    // The upload would leave from this machine's own address, which is what the proxy hides.
+    if !server.proxy.is_none() {
+        return Err(anyhow!("uploads do not go through this server's proxy yet, so nothing was sent"));
+    }
+    let mut client = reqwest::Client::builder()
+        // A proxy from the environment would resolve the address itself, past the check below.
+        .no_proxy()
+        .danger_accept_invalid_certs(server.accept_invalid_certs)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(IDLE_TIMEOUT);
+    // A server must not be able to aim the file and the password at something on the user's
+    // network. Its own machine is the exception: a bouncer on a LAN serves its uploads there.
+    if !is_irc_host(&endpoint, server) {
+        check_public(&endpoint, false).await.map_err(|e| {
+            if e.to_string().starts_with("could not resolve") {
+                e.context("upload failed")
+            } else {
+                anyhow!("the server's upload address is on a private or local network and is not the server itself, so nothing was sent to it")
+            }
+        })?;
+        client = client.dns_resolver(Arc::new(PublicResolver { loopback: false }));
+    }
     let safe_name: String = filename.chars().filter(|c| !c.is_control() && *c != '"').collect();
-    let client = reqwest::Client::builder().danger_accept_invalid_certs(server.accept_invalid_certs).redirect(reqwest::redirect::Policy::none()).build()?;
     let mut req = client
-        .post(url)
+        .build()?
+        .post(endpoint.clone())
         .header("Content-Type", if content_type.is_empty() { "application/octet-stream" } else { content_type })
-        .header("Content-Disposition", format!("attachment; filename=\"{safe_name}\""))
-        .body(body);
+        .header("Content-Disposition", format!("attachment; filename=\"{safe_name}\""));
+    req = match body {
+        Payload::Bytes(bytes) => req.body(bytes),
+        // A stream has no length of its own; say it, or the body goes out chunked.
+        Payload::File { file, len } => req.header(reqwest::header::CONTENT_LENGTH, len).body(reqwest::Body::from(file)),
+    };
     if !pass.is_empty() {
         req = req.basic_auth(user, Some(pass));
     }
@@ -28,8 +133,7 @@ pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_ty
         return Err(anyhow!("upload rejected ({status}): {}", text.trim()));
     }
     let location = resp.headers().get("Location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("server did not return a file URL"))?;
-    let base = reqwest::Url::parse(url)?;
-    Ok(base.join(location)?.to_string())
+    Ok(endpoint.join(location)?.to_string())
 }
 
 pub fn guess_type(name: &str) -> &'static str {
@@ -132,8 +236,99 @@ mod tests {
 
     const CREATED: &str = "HTTP/1.1 201 Created\r\nLocation: /files/abc.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+    /// The test endpoints are on loopback, which is only allowed as the IRC server's own host.
     fn cfg() -> ServerConfig {
-        ServerConfig { id: "s".into(), nick: "ember".into(), ..Default::default() }
+        ServerConfig { id: "s".into(), host: "127.0.0.1".into(), nick: "ember".into(), tls: false, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_server_behind_a_proxy_does_not_upload_around_it() {
+        let (url, seen) = host(CREATED).await;
+        let mut s = cfg();
+        s.proxy.kind = crate::config::ProxyKind::Socks5;
+        let err = upload(&s, &url, "a.txt", "", b"hi".to_vec()).await.unwrap_err();
+        assert!(err.to_string().contains("proxy"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_on_a_private_address_is_refused_unless_it_is_the_irc_server_itself() {
+        let (url, seen) = host(CREATED).await;
+        let elsewhere = ServerConfig { host: "irc.example".into(), sasl_password: "pw".into(), ..cfg() };
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        for endpoint in
+            [url.clone(), format!("http://localhost:{port}/up"), "http://10.0.0.1/up".into(), "http://[::1]/up".into(), "http://192.168.1.10/up".into()]
+        {
+            let err = upload(&elsewhere, &endpoint, "a", "", vec![1]).await.unwrap_err();
+            assert!(err.to_string().contains("private or local network"), "{endpoint}: {err}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the endpoint");
+        // The same address as the IRC server, give or take spaces.
+        for irc in ["127.0.0.1", " 127.0.0.1 "] {
+            upload(&ServerConfig { host: irc.into(), ..cfg() }, &url, "a", "", vec![1]).await.unwrap();
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let named = |h: &str| ServerConfig { host: h.into(), ..cfg() };
+        let at = |u: &str| reqwest::Url::parse(u).unwrap();
+        assert!(!is_irc_host(&at("https://Bouncer.LAN:8080/up"), &named("bouncer.lan")), "a name is looked up again");
+        assert!(is_irc_host(&at("http://[fd00::1]/up"), &named("fd00::1")));
+        assert!(!is_irc_host(&at("http://files.lan/up"), &named("bouncer.lan")));
+        assert!(!is_irc_host(&at("http://10.0.0.1/up"), &named("")));
+        // A public name could be answered with a LAN address by whoever runs its DNS.
+        assert!(!is_irc_host(&at("http://irc.example.com:6379/up"), &named("irc.example.com")));
+        assert!(!is_irc_host(&at("http://bouncer/up"), &named("bouncer")), "a search suffix could make it anyone's");
+        assert!(!is_irc_host(&at("http://bouncer.local/up"), &named("bouncer.local")));
+        assert!(is_irc_host(&at("http://10.0.0.5/up"), &named("10.0.0.5")));
+    }
+
+    #[tokio::test]
+    async fn a_file_is_sent_from_disk_with_its_length() {
+        let (url, seen) = host(CREATED).await;
+        let dir = crate::test_util::TempDir::new();
+        let path = dir.path().join("big.bin");
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let body = Payload::open(&path).await.unwrap();
+        assert!(matches!(body, Payload::File { len, .. } if len == bytes.len() as u64), "not read into memory");
+        upload(&cfg(), &url, "big.bin", "", body).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].text("content-length"), Some(bytes.len().to_string()));
+        assert!(seen[0].header("transfer-encoding").is_none());
+        assert!(seen[0].body == bytes, "the file arrived whole");
+    }
+
+    #[tokio::test]
+    async fn files_over_the_limit_and_things_that_are_not_files_are_refused_before_anything_is_sent() {
+        let dir = crate::test_util::TempDir::new();
+        let path = dir.path().join("disk.iso");
+        std::fs::write(&path, vec![0u8; 3 * 1024 * 1024]).unwrap();
+        let err = Payload::open_within(&path, 2 * 1024 * 1024).await.err().unwrap();
+        assert_eq!(err.to_string(), "disk.iso is too large to upload (3 MB; the limit is 2 MB)");
+        assert!(Payload::open_within(&path, 3 * 1024 * 1024).await.is_ok(), "the limit itself is allowed");
+        assert!(within("x", MAX_UPLOAD + 1, MAX_UPLOAD).is_err() && within("x", MAX_UPLOAD, MAX_UPLOAD).is_ok());
+        let err = Payload::open(dir.path()).await.err().unwrap();
+        assert!(format!("{err:#}").contains("not a file") || format!("{err:#}").contains("could not open"), "{err:#}");
+        let err = Payload::open(&dir.path().join("missing.txt")).await.err().unwrap();
+        assert!(format!("{err:#}").starts_with("could not open missing.txt"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_password_is_not_sent_to_a_plaintext_endpoint_of_a_tls_server() {
+        let (url, seen) = host(CREATED).await;
+        let tls = ServerConfig { tls: true, sasl_password: "pw".into(), ..cfg() };
+        let err = upload(&tls, &url, "a", "", vec![]).await.unwrap_err();
+        assert!(err.to_string().contains("not encrypted"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+        // Without a password there is nothing to protect.
+        upload(&ServerConfig { tls: true, ..cfg() }, &url, "a", "", vec![]).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_http_endpoints_are_used() {
+        let err = upload(&cfg(), "file:///etc/passwd", "a", "", vec![]).await.unwrap_err();
+        assert!(err.to_string().contains("not supported"), "{err}");
+        assert!(upload(&cfg(), "not a url", "a", "", vec![]).await.is_err());
     }
 
     #[tokio::test]

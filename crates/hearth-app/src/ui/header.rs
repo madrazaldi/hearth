@@ -95,6 +95,8 @@ impl RenderOnce for BufferHeader {
 
         let (d_search, d_members) = (dispatch.clone(), dispatch.clone());
         let d_close = dispatch.clone();
+        let d_mentions = dispatch.clone();
+        let d_info = dispatch.clone();
         let bar = h_flex()
             .h(px(56.))
             .flex_none()
@@ -174,8 +176,26 @@ impl RenderOnce for BufferHeader {
                         })
                         .into_any_element(),
                     })
+                    .child(icon_button("mentions", "at-sign", (32., 16.), muted, p.muted, Some("Mentions"), move |w, cx| {
+                        d_mentions(UiAction::ToggleMentions, w, cx)
+                    }))
                     .when(v.kind == BufferKind::Channel, |d| {
-                        let on = v.show_members;
+                        d.child(
+                            icon_button(
+                                "channel-info",
+                                "info",
+                                (32., 16.),
+                                if v.info_open { p.foreground } else { muted },
+                                p.muted,
+                                Some("Channel info"),
+                                move |w, cx| d_info(UiAction::ToggleChannelInfo, w, cx),
+                            )
+                            .debug_selector(|| "header-info".into())
+                            .when(v.info_open, |d| d.bg(p.muted)),
+                        )
+                    })
+                    .when(v.kind == BufferKind::Channel, |d| {
+                        let on = v.show_members && !v.info_open;
                         d.child(
                             h_flex()
                                 .id("members-toggle")
@@ -199,13 +219,14 @@ impl RenderOnce for BufferHeader {
                         )
                     })
                     .when(v.kind != BufferKind::Server, |d| {
-                        let (id, kind, joined, level, dispatch) = (v.id.clone(), v.kind, v.joined, v.level, dispatch.clone());
+                        let (id, kind, joined, level, pinned, dispatch) = (v.id.clone(), v.kind, v.joined, v.level, v.pinned, dispatch.clone());
                         d.child(
                             Button::new("header-more")
                                 .ghost()
                                 .small()
                                 .icon(icon("ellipsis", 16., muted))
-                                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level }, &dispatch, w, cx)),
+                                .accessibility_label("More actions")
+                                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level, pinned }, &dispatch, w, cx)),
                         )
                     }),
             );

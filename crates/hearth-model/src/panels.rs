@@ -3,13 +3,15 @@
 
 use crate::buffer::{collate, BufId, BufferKind, Member};
 use crate::conn::{ChannelInfo, Conn};
-use crate::format::{matching_rule, rule_error, strip_formatting};
+use crate::format::{first_link, matching_rule, rule_error, strip_formatting};
 use crate::ignore::is_ignored;
 use crate::irc::{casefold, escape_attr};
 use crate::state::{App, ToastKind};
-use crate::types::{ConnStatus, NotifyLevel, SaslMechanism, ServerConfig, Source};
+use crate::types::{ConnStatus, LineType, NotifyLevel, SaslMechanism, ServerConfig, Source};
 use hearth_core::certs::CertInfo;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 // ── Quick switcher ────────────────────────────────────────────
 
@@ -166,12 +168,47 @@ pub struct BrowserState {
     pub sort: ChannelSort,
     /// Largest, last or Z to A first. Users start descending (the busiest channels first), the others ascending.
     pub descending: bool,
+    /// The row Up and Down move and Enter joins.
+    pub selected: usize,
 }
 
 impl Default for BrowserState {
     fn default() -> Self {
-        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true }
+        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true, selected: 0 }
     }
+}
+
+impl BrowserState {
+    /// What the button for `sort` says: the direction it sorts in now, or would when chosen.
+    pub fn sort_label(&self, sort: ChannelSort) -> &'static str {
+        let descending = if self.sort == sort { self.descending } else { sort == ChannelSort::Users };
+        match (sort, descending) {
+            (ChannelSort::Users, true) => "Most users",
+            (ChannelSort::Users, false) => "Fewest users",
+            (ChannelSort::Name, false) => "Name",
+            (ChannelSort::Name, true) => "Name, Z to A",
+            (ChannelSort::Topic, false) => "Topic",
+            (ChannelSort::Topic, true) => "Topic, Z to A",
+        }
+    }
+}
+
+/// The last [`BrowserView`] and what it was built from: the browser asks for it on every frame.
+#[derive(Default)]
+pub(crate) struct BrowserCache {
+    view: RefCell<Option<(BrowserKey, Arc<BrowserView>)>>,
+    built: Cell<u32>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BrowserKey {
+    conn: String,
+    /// The list's stamp; `None` before one was fetched.
+    list: Option<u64>,
+    fold: crate::irc::Fold,
+    needle: String,
+    sort: ChannelSort,
+    descending: bool,
 }
 
 /// How many channels the browser lists before "refine your search".
@@ -189,46 +226,70 @@ pub struct BrowserView {
 }
 
 impl App {
-    /// The channel list for the open browser, filtered and sorted.
-    pub fn browser_view(&self) -> Option<BrowserView> {
+    /// The channel list for the open browser, filtered and sorted. Kept until
+    /// the list, the filter or the sort changes.
+    pub fn browser_view(&self) -> Option<Arc<BrowserView>> {
         let conn = self.conns.get(self.browser_conn.as_ref()?)?;
         let list = conn.channel_list.as_ref();
-        let needle = self.browser.query.trim().to_lowercase();
-        let mut items: Vec<ChannelInfo> = list
+        let key = BrowserKey {
+            conn: conn.id.clone(),
+            list: list.map(|l| l.stamp()),
+            fold: conn.fold_kind(),
+            needle: self.browser.query.trim().to_lowercase(),
+            sort: self.browser.sort,
+            descending: self.browser.descending,
+        };
+        let mut cache = self.browser_cache.view.borrow_mut();
+        if let Some((k, v)) = cache.as_ref() {
+            if *k == key {
+                return Some(v.clone());
+            }
+        }
+        self.browser_cache.built.set(self.browser_cache.built.get() + 1);
+        let view = Arc::new(self.build_browser_view(conn, &key));
+        *cache = Some((key, view.clone()));
+        Some(view)
+    }
+
+    /// How often the browser's rows were filtered and sorted (tests).
+    pub fn browser_builds(&self) -> u32 {
+        self.browser_cache.built.get()
+    }
+
+    fn build_browser_view(&self, conn: &Conn, key: &BrowserKey) -> BrowserView {
+        let list = conn.channel_list.as_ref();
+        let needle = key.needle.as_str();
+        let by_topic = key.sort == ChannelSort::Topic;
+        // Each channel with its folded name (and its topic as it sorts), worked out once rather than per comparison.
+        let mut rows: Vec<(String, String, &ChannelInfo)> = list
             .map(|l| &l.items[..])
             .unwrap_or(&[])
             .iter()
-            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle) || strip_formatting(&c.topic).to_lowercase().contains(&needle))
-            .cloned()
+            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(needle) || strip_formatting(&c.topic).to_lowercase().contains(needle))
+            .map(|c| (conn.fold(&c.name), if by_topic { strip_formatting(&c.topic).trim().to_lowercase() } else { String::new() }, c))
             .collect();
-        let desc = self.browser.descending;
+        let desc = key.descending;
         let flip = |o: std::cmp::Ordering| if desc { o.reverse() } else { o };
         // Ties always read A to Z, so flipping the direction moves whole groups, not their insides.
-        let by_name = |a: &ChannelInfo, b: &ChannelInfo| collate(&conn.fold(&a.name), &conn.fold(&b.name));
-        match self.browser.sort {
-            ChannelSort::Users => items.sort_by(|a, b| flip(a.users.cmp(&b.users)).then_with(|| by_name(a, b))),
-            ChannelSort::Name => items.sort_by(|a, b| flip(by_name(a, b))),
-            ChannelSort::Topic => {
-                let topic = |c: &ChannelInfo| strip_formatting(&c.topic).trim().to_lowercase();
-                // Channels without a topic stay at the bottom either way.
-                items.sort_by(|a, b| {
-                    let (ta, tb) = (topic(a), topic(b));
-                    match (ta.is_empty(), tb.is_empty()) {
-                        (true, true) => by_name(a, b),
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (false, true) => std::cmp::Ordering::Less,
-                        (false, false) => flip(collate(&ta, &tb)).then_with(|| by_name(a, b)),
-                    }
-                })
-            }
+        match key.sort {
+            ChannelSort::Users => rows.sort_by(|a, b| flip(a.2.users.cmp(&b.2.users)).then_with(|| collate(&a.0, &b.0))),
+            ChannelSort::Name => rows.sort_by(|a, b| flip(collate(&a.0, &b.0))),
+            // Channels without a topic stay at the bottom either way.
+            ChannelSort::Topic => rows.sort_by(|a, b| match (a.1.is_empty(), b.1.is_empty()) {
+                (true, true) => collate(&a.0, &b.0),
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => flip(collate(&a.1, &b.1)).then_with(|| collate(&a.0, &b.0)),
+            }),
         }
-        let total = items.len();
-        items.truncate(BROWSER_SHOWN);
-        Some(BrowserView { loading: list.is_some_and(|l| l.loading), has_list: list.is_some(), items, total })
+        let total = rows.len();
+        let items = rows.into_iter().take(BROWSER_SHOWN).map(|r| r.2.clone()).collect();
+        BrowserView { loading: list.is_some_and(|l| l.loading), has_list: list.is_some(), items, total }
     }
 
     pub fn browser_set_query(&mut self, q: &str) {
         self.browser.query = q.to_string();
+        self.browser.selected = 0;
         self.env.touch();
     }
 
@@ -240,7 +301,25 @@ impl App {
             self.browser.sort = sort;
             self.browser.descending = sort == ChannelSort::Users;
         }
+        self.browser.selected = 0;
         self.env.touch();
+    }
+
+    /// Move the browser's highlighted row (Up and Down), stopping at the ends.
+    pub fn browser_move(&mut self, delta: i32) {
+        let n = self.browser_view().map_or(0, |v| v.items.len());
+        if n == 0 {
+            return;
+        }
+        self.browser.selected = (self.browser.selected as i64 + delta as i64).clamp(0, n as i64 - 1) as usize;
+        self.env.touch();
+    }
+
+    /// Enter: join (or open) the highlighted channel. False if there is none.
+    pub fn browser_join_selected(&mut self) -> bool {
+        let Some(name) = self.browser_view().and_then(|v| v.items.get(self.browser.selected).map(|c| c.name.clone())) else { return false };
+        self.browser_join(&name);
+        true
     }
 
     /// Join (or open) a channel from the browser and close it.
@@ -280,21 +359,33 @@ pub struct SidebarNode {
     pub active: bool,
     pub unread: usize,
     pub highlights: usize,
+    /// Mentions in the buffers a collapsed network hides (network rows).
+    pub hidden_highlights: usize,
     pub level: Option<NotifyLevel>,
     pub joined: bool,
     /// A query's MONITOR state, when known.
     pub online: Option<bool>,
     /// Someone is typing in this conversation.
     pub typing: bool,
+    /// Pinned to the top of its network.
+    pub pinned: bool,
+    /// Has unsent text in its composer (buffers other than the open one).
+    pub draft: bool,
     /// For screen readers.
     pub label: String,
     /// The first letter, for a network tile.
     pub initial: String,
 }
 
+/// Lag below this is not worth a label.
+const LAG_SHOWN_MS: u64 = 2000;
+
 pub fn status_label(c: &Conn, now: i64) -> String {
     match c.status {
-        ConnStatus::Connected => String::new(),
+        ConnStatus::Connected => match c.lag_ms {
+            Some(ms) if ms >= LAG_SHOWN_MS => format!("lag {}s", (ms as f64 / 1000.0).round() as u64),
+            _ => String::new(),
+        },
         ConnStatus::Disconnected if c.retry_at > 0 => format!("retrying in {}s", ((c.retry_at - now) as f64 / 1000.0).round().max(0.0) as i64),
         ConnStatus::Disconnected => "offline".into(),
         _ => "connecting".into(),
@@ -342,17 +433,20 @@ impl App {
                 active: self.active.as_ref() == Some(&net_id),
                 unread: sum.unread,
                 highlights: sum.highlights,
+                hidden_highlights: if c.collapsed && !c.is_control() { hl_total } else { 0 },
                 level: sum.level,
                 joined: true,
                 online: None,
                 typing: false,
+                pinned: false,
+                draft: false,
                 label: parts.join(", "),
                 initial: crate::rows::initial(c.name()),
             });
             if !c.is_control() && c.collapsed {
                 continue;
             }
-            for b in c.channel_buffers() {
+            for b in self.ordered_buffers(c) {
                 let id = b.id();
                 let sum = self.summary(&id);
                 let online = (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten();
@@ -370,10 +464,13 @@ impl App {
                     active: self.active.as_ref() == Some(&id),
                     unread: sum.unread,
                     highlights: sum.highlights,
+                    hidden_highlights: 0,
                     level: sum.level,
                     joined: b.joined,
                     online,
                     typing,
+                    pinned: self.is_pinned(b),
+                    draft: self.active.as_ref() != Some(&id) && self.has_draft(b),
                     label: crate::a11y::buffer_label(&crate::a11y::BufferLabel {
                         name: &b.name,
                         kind: b.kind,
@@ -393,16 +490,24 @@ impl App {
     }
 
     pub fn toggle_collapsed(&mut self, conn: &str) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = !c.collapsed;
-            self.env.touch();
+        if let Some(c) = self.conns.get(conn) {
+            self.set_collapsed(conn, !c.collapsed);
         }
     }
 
+    /// Fold or unfold a network in the sidebar; remembered across restarts.
     pub fn set_collapsed(&mut self, conn: &str, collapsed: bool) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = collapsed;
-            self.env.touch();
+        let Some(c) = self.conns.get_mut(conn) else { return };
+        c.collapsed = collapsed;
+        let pref = c.pref_key();
+        self.env.touch();
+        if self.settings.collapsed.contains(&pref) != collapsed {
+            self.update_settings(|s| {
+                s.collapsed.retain(|p| *p != pref);
+                if collapsed {
+                    s.collapsed.push(pref);
+                }
+            });
         }
     }
 
@@ -412,7 +517,15 @@ impl App {
     }
 
     pub fn toggle_members(&mut self) {
+        // The info drawer sits where the members are: the toggle brings the list back first.
+        if std::mem::take(&mut self.channel_info_open) && self.settings.show_members {
+            return self.env.touch();
+        }
         self.update_settings(|s| s.show_members = !s.show_members);
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.update_settings(|s| s.show_sidebar = !s.show_sidebar);
     }
 }
 
@@ -495,6 +608,8 @@ pub struct NickMenu {
     pub avatar: Option<String>,
     pub display_name: Option<String>,
     pub can_watch: bool,
+    /// What "Ban" sets: their host when we know it, so a nick change doesn't get them back in.
+    pub ban_mask: String,
 }
 
 impl App {
@@ -506,6 +621,7 @@ impl App {
         let op_rank = c.prefix().rank('@').unwrap_or(0);
         let src = Source { nick: nick.to_string(), user: member.as_ref().and_then(|m| m.user.clone()), host: member.as_ref().and_then(|m| m.host.clone()) };
         let profile = c.profile(nick);
+        let mask = ban_mask(nick, member.as_ref().and_then(|m| m.host.as_deref()));
         Some(NickMenu {
             nick: nick.to_string(),
             is_op: member.as_ref().is_some_and(|m| m.prefix.contains('@')),
@@ -519,9 +635,56 @@ impl App {
             avatar: profile.avatar.filter(|_| self.settings.load_avatars),
             display_name: profile.display_name,
             can_watch: c.can_monitor(),
+            ban_mask: mask,
         })
     }
 
+    /// What the menu on a message offers. Only conversation lines (messages, actions, notices) have one.
+    pub fn message_menu(&self, id: &BufId, line_id: u64) -> Option<MessageMenu> {
+        let c = self.conns.get(&id.conn)?;
+        let line = c.buf(&id.key)?.line_by_id(line_id)?;
+        if !matches!(line.kind, LineType::Privmsg | LineType::Action | LineType::Notice) {
+            return None;
+        }
+        let sender = (!line.is_self && !line.nick.is_empty() && !c.is_me(&line.nick)).then(|| line.nick.clone());
+        let src = Source { nick: line.nick.clone(), user: None, host: None };
+        Some(MessageMenu {
+            line_id,
+            can_reply: self.can_reply(id, line),
+            can_react: self.can_react(id, line) && !line.redacted,
+            can_delete: self.can_redact(id, line) && !line.redacted,
+            can_copy: !line.redacted,
+            link: (!line.redacted).then(|| first_link(&line.text)).flatten(),
+            sender_ignored: sender.is_some() && self.is_ignored(c, Some(&src)),
+            sender,
+        })
+    }
+}
+
+/// The ban mask for a nick: `*!*@host` when we know the host, else `nick!*@*`.
+pub fn ban_mask(nick: &str, host: Option<&str>) -> String {
+    match host.filter(|h| !h.is_empty()) {
+        Some(h) => format!("*!*@{h}"),
+        None => format!("{nick}!*@*"),
+    }
+}
+
+/// What the menu on a message offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMenu {
+    pub line_id: u64,
+    /// Who sent it, when that is someone else.
+    pub sender: Option<String>,
+    pub can_reply: bool,
+    pub can_react: bool,
+    pub can_delete: bool,
+    pub can_copy: bool,
+    /// The first link in the text.
+    pub link: Option<String>,
+    pub sender_ignored: bool,
+}
+
+impl App {
     pub fn watch(&mut self, conn: &str, nick: &str) {
         let n = nick.to_string();
         self.with_conn(conn, |app, c| crate::monitor::watch(app, c, &n));

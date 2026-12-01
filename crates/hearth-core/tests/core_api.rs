@@ -193,3 +193,37 @@ fn handles_share_one_engine_across_threads() {
     assert_eq!(on_disk["servers"].as_array().unwrap().len(), 20);
     core.close();
 }
+
+#[test]
+fn reconnect_all_restarts_a_live_connection_without_tokio() {
+    let dir = TempDir::new();
+    let (core, events, _vault) = open(&dir);
+    // With nothing connected it does nothing.
+    core.reconnect_all();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut last = Vec::new();
+        // The session, then the one that replaces it.
+        for _ in 0..2 {
+            let (sock, _) = listener.accept().unwrap();
+            let mut w = sock.try_clone().unwrap();
+            let mut r = BufReader::new(sock);
+            while !line(&mut r).starts_with("CAP LS") {}
+            w.write_all(b":srv CAP * LS :\r\n").unwrap();
+            while line(&mut r) != "CAP END" {}
+            w.write_all(b":srv 001 me :Welcome\r\n:srv 422 me :No MOTD\r\n").unwrap();
+            last.push(line(&mut r));
+        }
+        last
+    });
+    block_on(core.save_server(ServerConfig { id: "t".into(), host: "127.0.0.1".into(), port, tls: false, nick: "me".into(), ..Default::default() })).unwrap();
+    core.connect("t").unwrap();
+    let connected = |e: &Event| matches!(e, Event::Status { status: Status::Connected, .. });
+    expect_event(&events, "the first session", connected);
+    core.reconnect_all();
+    expect_event(&events, "the second session", connected);
+    core.shutdown();
+    assert_eq!(server.join().unwrap(), ["QUIT :Reconnecting", "QUIT :Hearth"]);
+}

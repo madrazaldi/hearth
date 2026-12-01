@@ -31,13 +31,14 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 - `irc/manager.rs`: owns the connections, spawns a child connection per soju network, and caps the send backlog (`MAX_BACKLOG`).
 - `irc/events.rs`: an emitter that batches events into one delivery per burst.
 - `irc/transport.rs`: TCP/TLS/WebSocket as a line reader and writer, including client certificates.
-- `store.rs`: SQLite (rusqlite, WAL, FTS5). Writes are queued and flushed in batches; reads flush first. Use `Db::memory()` in tests.
+- `store.rs`: SQLite (rusqlite, WAL, FTS5). Every write goes through the writer thread (log lines batched, anything else as a `Db::write` job); the read connection is query-only, and reads flush first. Use `Db::memory()` in tests.
+- `export.rs`: `/export`, a buffer's log as a text or JSON file.
 - `secrets.rs`: the keychain (service `app.hearth.irc`), behind a `Keychain` trait. Entries match what the old Bun build wrote (`Bun.secrets`), so saved passwords carry over. Tests use `MemoryKeychain`; never touch the real keychain from a test.
-- `preview.rs`: link previews and avatars with SSRF guards. Every hop must pass the public-address check.
+- `preview.rs`: link previews and avatars with SSRF guards. Every hop must pass the public-address check. Results are cached in memory (LRU, bounded by bytes) and in `<data>/cache` (`disk_cache.rs`: bounded, expiring; check what comes back from it).
 - `paths.rs`: config/data directories; `HEARTH_CONFIG_DIR`/`HEARTH_DATA_DIR` override them.
 
 **Client state (`crates/hearth-model`)**
-- `state.rs`: `App`, with `Conn` (`conn.rs`) and `Buffer` (`buffer.rs`). The host loop is `handle_events` → `take_effects` → execute → `resolve(req, result)`, plus `set_now`/`tick`/`next_wakeup` for timers. `revision()` and the per-buffer `rev()`/`lines_rev()` tell views what changed.
+- `state.rs`: `App`, with `Conn` (`conn.rs`) and `Buffer` (`buffer.rs`). The host loop is `handle_events` → `take_effects` → execute → `resolve(req, result)`, plus `set_now`/`tick`/`next_wakeup` for timers. `revision()` and the per-buffer `rev()`/`lines_rev()` tell views what changed; `chrome_revision()` holds still while only a draft changes, and a member list goes by `Buffer::members_rev()` with `Conn::roster_rev()`.
 - `effect.rs`: every side effect the model asks for. Request effects carry a `ReqId`.
 - `incoming.rs`: turns each server message into state changes.
 - `history.rs`: CHATHISTORY paging with the local-log fallback, history dedupe, and gaps for jumps.
@@ -51,7 +52,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 **App (`crates/hearth-app`)**
 - `host/`: the global `Hearth` entity that owns the model and outlives windows (on Windows and Linux close-to-tray destroys the window). It pumps engine events, executes effects against `Core`, schedules ticks, and drives the mock.
 - `ui/`: the views. `ui/data.rs` is the seam (`UiAction`, view structs); `ui/bind.rs` builds view data from the model. Views take plain data and emit `UiAction`s. Keep them small and reuse `ui/widgets.rs` and `ui/controls.rs`.
-- `platform/`: menus, tray, close-to-tray, notifications, dock badge, `open_url` (only http, https, mailto, tel), and the updater (cargo-packager-updater; the public key comes from `HEARTH_UPDATER_PUBKEY` at build time).
+- `platform/`: menus, tray, close-to-tray, notifications, dock badge, window geometry (`<data>/window.json`), single instance and `irc://` links, launch at login (`auto-launch`), `open_url` (only http, https, mailto, tel; `irc`/`ircs` are handled in the app), and the updater (cargo-packager-updater; the public key comes from `HEARTH_UPDATER_PUBKEY` at build time).
 
 ## Conventions and gotchas
 
@@ -72,4 +73,4 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 - **Client state:** feed raw IRC lines with `testing.rs` (`connect(app, caps, isupport)`, `feed(app, lines…)`, `sent(app)`), as the suites in `crates/hearth-model/src/tests/` do. Pin time with `set_now`.
 - **Engine:** `crates/hearth-core/tests/*.rs` run the actor against a scripted local TCP server (`tests/common`). Add a test there for protocol changes such as CAP, SASL, batches or labels.
 - **App:** `crates/hearth-app/tests/host_mock.rs` drives headless GPUI windows against the mock (typing, keys, overlays); `host_real.rs` runs the real engine against a scripted local server in temp directories.
-- **UI changes:** look at them with `cargo xtask screenshots` (renders offscreen, no window) or `HEARTH_MOCK=1 cargo run`. Mock environment variables: `HEARTH_VIEW=search|channels|settings|switcher|shortcuts`, `HEARTH_TAB=<settings tab>`, `HEARTH_SERVER=<id>`, `HEARTH_THEME=light`, `HEARTH_LAYOUT=columns|compact`, `HEARTH_UPDATE=available|error`, `HEARTH_EMPTY=1`, `HEARTH_NOAVATARS=1`, `HEARTH_BUFFER=<buffer>`, `HEARTH_QUERY=<search>`, and `HEARTH_STRESS=1|live` (`#stress`, about 10k lines and 5k members, for performance). `HEARTH_BACKGROUND=1` opens the window without taking focus.
+- **UI changes:** look at them with `cargo xtask screenshots` (renders offscreen, no window) or `HEARTH_MOCK=1 cargo run`. Mock environment variables: `HEARTH_VIEW=search|channels|settings|switcher|shortcuts|mentions|info|nickmenu` (with `HEARTH_NICK`), `HEARTH_TAB=<settings tab>`, `HEARTH_SERVER=<id>`, `HEARTH_THEME=light`, `HEARTH_LAYOUT=columns|compact`, `HEARTH_UPDATE=available|error`, `HEARTH_EMPTY=1`, `HEARTH_NOAVATARS=1`, `HEARTH_BUFFER=<buffer>`, `HEARTH_QUERY=<search>`, and `HEARTH_STRESS=1|live` (`#stress`, about 10k lines and 5k members, for performance). `HEARTH_BACKGROUND=1` opens the window without taking focus; `HEARTH_BACKGROUND=hidden` starts with no window.

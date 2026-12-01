@@ -16,14 +16,16 @@ pub mod images;
 pub mod updates;
 
 use async_channel::Receiver;
-use gpui_kit::{App as GpuiApp, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Global, Task, WeakEntity};
+use gpui_kit::{App as GpuiApp, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, Global, Subscription, Task, WeakEntity};
 use hearth_core::irc::events::Event;
 use hearth_core::{CmdResult, Core, Pending};
 use hearth_model::BufId;
+use hearth_model::effect::NotifyTarget;
 use hearth_model::mock::{MockBackend, MockOptions};
 use hearth_model::state::ToastKind;
 use hearth_model::{App, Effect, Reply, ReqId};
 use images::{Ask, Images};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -43,9 +45,17 @@ pub struct Hearth {
     platform: bool,
     last_rev: u64,
     close_to_tray: bool,
+    /// The launch-at-login entry as last set this run; `None` before the settings are first seen.
+    launch_at_login: Option<bool>,
     wake: Option<(i64, Task<()>)>,
     /// Remembers the open buffer between runs.
     remember: Option<PathBuf>,
+    /// What recent notifications were about, by the tag they were posted with.
+    notified: VecDeque<(u64, NotifyTarget)>,
+    next_tag: u64,
+    /// The window title last set.
+    title: String,
+    _on_wake: Subscription,
 }
 
 /// What the host runs against.
@@ -115,6 +125,8 @@ pub fn mock_from_env() -> Option<MockOptions> {
             Some("switcher") => Some(View::Switcher),
             Some("settings") => Some(View::Settings),
             Some("shortcuts") => Some(View::Shortcuts),
+            Some("mentions") => Some(View::Mentions),
+            Some("info") => Some(View::Info),
             Some("search") => Some(View::Search),
             Some("channels") => Some(View::Channels),
             _ => None,
@@ -153,6 +165,11 @@ impl Hearth {
             }
             Boot::Mock(opts) => (Backend::Mock(Box::new(hearth_model::mock::start(&mut app, opts))), None, true),
         };
+        // Sockets rarely survive a sleep, and a dead one is otherwise only noticed by its ping timeout.
+        let this = cx.weak_entity();
+        let on_wake = cx.on_system_wake(move |cx| {
+            let _ = this.update(cx, |h, cx| h.emit(Effect::ReconnectAll, cx));
+        });
         let mut host = Hearth {
             app,
             backend,
@@ -161,8 +178,14 @@ impl Hearth {
             platform,
             last_rev: u64::MAX,
             close_to_tray: false,
+            launch_at_login: None,
             wake: None,
             remember,
+            notified: VecDeque::new(),
+            // From the clock, so a notification left over from an earlier run matches nothing in this one.
+            next_tag: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            title: String::new(),
+            _on_wake: on_wake,
         };
         if let Some(rx) = events {
             cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
@@ -218,6 +241,7 @@ impl Hearth {
 
     /// Request the avatars and previews that views asked for while painting.
     pub fn flush_asks(&mut self, cx: &mut Context<Self>) {
+        self.decode_images(cx);
         let asks = self.images.take_asks();
         if asks.is_empty() {
             return;
@@ -230,6 +254,24 @@ impl Hearth {
                 }
             }
         });
+    }
+
+    /// Decode the pictures painting found missing on a background thread, then redraw.
+    fn decode_images(&mut self, cx: &mut Context<Self>) {
+        for job in self.images.take_jobs() {
+            let task = cx.background_spawn(async move {
+                let image = job.run();
+                (job.key, image)
+            });
+            cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
+                let (key, image) = task.await;
+                let _ = this.update(cx, |h, cx| {
+                    h.images.finish(&key, image);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn on_events(&mut self, events: &[Event], cx: &mut Context<Self>) {
@@ -274,6 +316,7 @@ impl Hearth {
         if rev != self.last_rev {
             self.last_rev = rev;
             self.settings_changed(cx);
+            self.update_title(cx);
             cx.notify();
         }
         self.schedule(cx);
@@ -287,6 +330,43 @@ impl Hearth {
                 crate::platform::set_close_to_tray(cx, on);
             }
         }
+        // Mock runs and tests never touch the real login items.
+        if self.platform && matches!(self.backend, Backend::Real(_)) {
+            let wanted = self.app.settings.launch_at_login;
+            let change = crate::platform::login::change(self.launch_at_login, wanted);
+            self.launch_at_login = Some(wanted);
+            if let Some(on) = change {
+                crate::platform::login::want(on);
+                let done = cx.background_spawn(async move { crate::platform::login::apply() });
+                cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
+                    if let Err(e) = done.await {
+                        log::warn!("{e}");
+                        let _ = this.update(cx, |h, cx| h.act(cx, |app| app.toast_error(e)));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Keep the window title on the open buffer and the mention count. Deferred, since this
+    /// can run inside a window's own update.
+    fn update_title(&mut self, cx: &mut Context<Self>) {
+        let title = self.app.window_title();
+        if title == self.title {
+            return;
+        }
+        self.title = title.clone();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                window.update(cx, |_, window, _| window.set_window_title(&title)).ok();
+            }
+        });
+    }
+
+    /// The title a newly opened window should start with.
+    pub fn window_title(&self) -> String {
+        self.app.window_title()
     }
 
     /// Sleep until the model (or the scripted backend) next has work.
@@ -336,6 +416,7 @@ impl Hearth {
             }
             Effect::Disconnect { server, reason } => core.disconnect(&server, reason),
             Effect::Reconnect { server } => core.reconnect(&server),
+            Effect::ReconnectAll => core.reconnect_all(),
             Effect::Reset => core.reset(),
             Effect::DeleteServer { id } => self.spawn_unit(core.delete_server(&id), "Couldn't delete the server", cx),
             Effect::SaveSettings { settings } => {
@@ -352,6 +433,9 @@ impl Hearth {
             }
             Effect::Search { req, query } => self.spawn_request(req, core.search(query), Reply::Hits, cx),
             Effect::ClearLogs { req } => self.spawn_request(req, core.clear_logs(), |()| Reply::Unit, cx),
+            Effect::ExportLog { req, conn, target, name, title, format, path } => {
+                self.spawn_request(req, core.export_log(&conn, &target, &name, &title, format, path), Reply::Text, cx)
+            }
             Effect::LinkPreview { req, url } => self.spawn_request(req, core.link_preview(&url), Reply::Preview, cx),
             Effect::Avatar { req, url } => self.spawn_request(req, core.avatar(&url), Reply::Text, cx),
             Effect::GenerateCert { req, server } => self.app.resolve(req, core.generate_cert(&server).map(Reply::Cert)),
@@ -359,6 +443,7 @@ impl Hearth {
             Effect::UploadBytes { req, server, url, name, content_type, data } => {
                 self.spawn_request(req, core.upload_bytes(&server, &url, &name, &content_type, data.0), Reply::Text, cx)
             }
+            Effect::SaveFile { req, path, data } => self.spawn_request(req, core.save_file(&path, data.0), Reply::Text, cx),
             Effect::UploadFile { req, server, url, path } => self.spawn_request(req, core.upload_file(&server, &url, &path), Reply::Text, cx),
             Effect::Notify { .. } | Effect::SetBadge { .. } | Effect::OpenUrl { .. } | Effect::CopyText { .. } | Effect::RememberActive { .. } => {}
         }
@@ -367,9 +452,10 @@ impl Hearth {
     /// Effects for the OS; true if `effect` was one.
     fn host_effect(&mut self, effect: &Effect, cx: &mut Context<Self>) -> bool {
         match effect {
-            Effect::Notify { title, body } => {
+            Effect::Notify { title, body, target } => {
+                let tag = self.remember_notification(target.clone());
                 if self.platform {
-                    crate::platform::notify(title, body);
+                    crate::platform::notify(cx, title, body, tag);
                 }
             }
             Effect::SetBadge { count } => {
@@ -391,6 +477,31 @@ impl Hearth {
             _ => return false,
         }
         true
+    }
+
+    /// Notifications outlive their usefulness quickly; clicks on older ones just show the window.
+    const NOTIFIED: usize = 64;
+
+    fn remember_notification(&mut self, target: Option<NotifyTarget>) -> u64 {
+        self.next_tag += 1;
+        if let Some(target) = target {
+            if self.notified.len() == Self::NOTIFIED {
+                self.notified.pop_front();
+            }
+            self.notified.push_back((self.next_tag, target));
+        }
+        self.next_tag
+    }
+
+    /// The tag of the newest notification.
+    pub fn last_notification_tag(&self) -> u64 {
+        self.next_tag
+    }
+
+    /// A notification was clicked: open the buffer it was about, at its message.
+    pub fn notification_clicked(&mut self, tag: u64, cx: &mut Context<Self>) {
+        let Some((_, target)) = self.notified.iter().find(|(t, _)| *t == tag).cloned() else { return };
+        self.act(cx, |app| app.jump_to(&target.buf, target.time, target.msgid.as_deref()));
     }
 
     /// Await a request in the engine and answer the model with the result.

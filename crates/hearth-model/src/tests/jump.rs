@@ -88,6 +88,102 @@ fn loads_around_an_old_message_by_timestamp_and_fills_the_gap_to_the_present() {
 }
 
 #[test]
+fn a_full_page_of_missed_lines_leaves_a_gap_before_the_live_ones() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let id = id_of(&app, "#a");
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    // Back after a reconnect: the catch-up is asked for, and a line arrives live before it is answered.
+    feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :live", iso(1000))]);
+    let mut queue = VecDeque::from([vec![at(20, "missed 1", "#a"), at(30, "missed 2", "#a")]]);
+    let asked = pump(&mut app, queued(&mut queue));
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10))]);
+    assert_eq!(gaps(&app, &id), [(t(30), t(1000))], "the page was full, so more may be missing after it");
+}
+
+#[test]
+fn missed_lines_are_paged_until_a_page_comes_back_short() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let id = id_of(&app, "#a");
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let mut queue = VecDeque::from([vec![at(20, "missed 1", "#a"), at(30, "missed 2", "#a")], vec![at(40, "missed 3", "#a")]]);
+    let asked = pump(&mut app, queued(&mut queue));
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10)), format!("CHATHISTORY AFTER #a timestamp={} 2", iso(30))]);
+    assert!(gaps(&app, &id).is_empty());
+    assert_eq!(app.buffer(&id).unwrap().lines().iter().filter(|l| l.text.starts_with("missed")).count(), 3);
+}
+
+#[test]
+fn a_full_page_that_adds_nothing_is_not_asked_for_again() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    // Both lines are already there, so the buffer's last line, where the next page would start, stays put.
+    let mut left = 5;
+    let asked = pump(&mut app, |_| {
+        left -= 1;
+        Ok(if left > 0 { vec![at(10, "before we left", "#a"), at(10, "before we left", "#a")] } else { Vec::new() })
+    });
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10))]);
+}
+
+#[test]
+fn a_page_of_ignored_lines_does_not_end_the_catch_up() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    app.run_input(&id_of(&app, "#a"), "/ignore ann", None);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let bob = |s: i64| parse(&format!("@time={} :bob!b@h PRIVMSG #a :hi", iso(s)));
+    let mut queue = VecDeque::from([vec![at(20, "ignored", "#a"), at(30, "ignored", "#a")], vec![bob(40)]]);
+    let asked = pump(&mut app, queued(&mut queue));
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10)), format!("CHATHISTORY AFTER #a timestamp={} 2", iso(30))]);
+    assert!(buf(&app, "#a").lines().iter().any(|l| l.nick == "bob"));
+}
+
+#[test]
+fn a_catch_up_that_never_ends_stops_after_a_bound() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "1")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    app.run_input(&id_of(&app, "#a"), "/ignore ann", None);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    // Every page is full and looks newer, as lines stamped on arrival would.
+    let mut t = 10;
+    let asked = pump(&mut app, |_| {
+        t += 1;
+        Ok(vec![at(t, "ignored", "#a")])
+    });
+    assert_eq!(asked.len(), 1 + 50);
+}
+
+#[test]
+fn a_reaction_sent_as_context_is_not_where_the_next_page_starts() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let react = parse(&format!("@time={};draft/chathistory-context=x;+draft/react=👍;+draft/reply=m1 :bob!b@h TAGMSG #a", iso(90)));
+    let mut queue = VecDeque::from([vec![at(20, "missed", "#a"), at(30, "missed", "#a"), react.clone()], vec![]]);
+    let asked = pump(&mut app, queued(&mut queue));
+    assert_eq!(asked[1], format!("CHATHISTORY AFTER #a timestamp={} 2", iso(30)));
+    // One regular line and a reaction is a short page: nothing more is missing.
+    feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :live", iso(1000))]);
+    let mut queue = VecDeque::from([vec![at(40, "missed", "#a"), react]]);
+    pump(&mut app, queued(&mut queue));
+    assert!(gaps(&app, &id_of(&app, "#a")).is_empty());
+}
+
+#[test]
 fn pages_up_into_a_gap_from_the_present() {
     let mut app = history_app();
     feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :now", iso(1000))]);

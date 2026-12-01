@@ -128,7 +128,11 @@ impl Peer {
     }
 
     async fn accept_now(listener: &TcpListener) -> Peer {
-        let (sock, _) = listener.accept().await.unwrap();
+        Peer::over(listener.accept().await.unwrap().0)
+    }
+
+    /// The server's end of a connection that was accepted some other way, such as by a proxy.
+    pub fn over(sock: tokio::net::TcpStream) -> Peer {
         let (r, w) = sock.into_split();
         Peer { reader: BufReader::new(r), writer: w, buf: Vec::new() }
     }
@@ -300,14 +304,19 @@ pub struct Direct {
 }
 
 impl Direct {
+    /// Without jitter, so the retry delays are exact.
     pub async fn start(configure: impl FnOnce(&mut ServerConfig), bind: Option<&str>) -> Direct {
+        Direct::start_with(configure, bind, false).await
+    }
+
+    pub async fn start_with(configure: impl FnOnce(&mut ServerConfig), bind: Option<&str>, jitter: bool) -> Direct {
         let db = Arc::new(Db::memory().unwrap());
         let (emitter, events) = recorder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut server = server_config(&listener);
         configure(&mut server);
         let backlog = Arc::new(AtomicUsize::new(0));
-        let spec = Spec { id: server.id.clone(), server, bind: bind.map(str::to_string), generation: 1, db: db.clone(), backlog: backlog.clone() };
+        let spec = Spec { id: server.id.clone(), server, bind: bind.map(str::to_string), generation: 1, db: db.clone(), backlog: backlog.clone(), jitter };
         let (tx, rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(client::run(spec, rx, emitter, Weak::<Manager>::new()));
         Direct { tx, backlog, db, events, listener, task }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub use hearth_core::certs::CertInfo as CertView;
 pub use hearth_model::BufferKind;
+pub use hearth_model::panels::MessageMenu;
 
 /// The model's buffer identity.
 pub type BufferId = hearth_model::BufId;
@@ -61,6 +62,9 @@ pub struct BufferRow {
     pub typing: bool,
     /// The person's picture (queries).
     pub picture: Pic,
+    pub pinned: bool,
+    /// Unsent text waits in its composer.
+    pub draft: bool,
 }
 
 impl BufferRow {
@@ -79,6 +83,8 @@ pub struct NetworkGroup {
     /// A bouncer's own entry: drawn as the small uppercase section label.
     pub is_control: bool,
     pub collapsed: bool,
+    /// Mentions in the buffers hidden while collapsed.
+    pub hidden_highlights: usize,
     /// The server buffer, opened by clicking the row.
     pub server_buffer: BufferId,
     pub buffers: Vec<BufferRow>,
@@ -118,7 +124,9 @@ pub struct HeaderView {
     pub online: Option<bool>,
     pub member_count: usize,
     pub show_members: bool,
+    pub info_open: bool,
     pub picture: Pic,
+    pub pinned: bool,
 }
 
 // ── Messages ────────────────────────────────────────────────
@@ -187,6 +195,8 @@ pub struct ComposerView {
     pub can_upload: bool,
     /// Uploads in flight for this buffer.
     pub uploading: u32,
+    /// A line is too long for the server: the text will go out as this many messages.
+    pub split_into: Option<usize>,
 }
 
 // ── Actions ─────────────────────────────────────────────────
@@ -198,16 +208,32 @@ pub enum UiAction {
     CloseBuffer(BufferId),
     Rejoin(BufferId),
     MarkRead(BufferId),
+    MarkUnread(BufferId),
+    /// Every buffer of a connection (by id).
+    MarkNetworkRead(String),
+    MarkAllRead,
+    SetPinned(BufferId, bool),
     SetNotify(BufferId, Option<NotifyLevel>),
     OpenNick(String),
     OpenUrl(String),
     JoinChannel(String),
     Reply(u64),
+    /// Show the message line `id` replies to, loading history around it if need be.
+    JumpToReply(u64),
     CancelReply,
     React(u64, String),
+    /// The full emoji picker, to react to message `id` with any emoji.
+    ReactMore(u64),
     CopyLine(u64),
     DeleteLine(u64),
+    /// Right-click on a message: its menu.
+    MessageMenu(u64),
+    /// Put the message into the composer as a quote.
+    Quote(u64),
+    CopyText(String),
     ToggleMembers,
+    /// Page Up/Down, Home and End from the composer.
+    ScrollMessages(Scroll),
     OpenSearch,
     /// Show the filter box in the header (Cmd/Ctrl+F does too).
     OpenFilter,
@@ -221,6 +247,16 @@ pub enum UiAction {
         url: String,
         image: ImageView,
     },
+    /// The image viewer's picture: ask where to save it, then write it through the host.
+    SaveImage,
+    CopyImage,
+    ToggleMentions,
+    /// The channel info drawer, in place of the member list.
+    ToggleChannelInfo,
+    /// Ask the server for the open channel's bans.
+    BanList,
+    Unban(String),
+    OpenMention(hearth_model::mentions::MentionRow),
 
     // Nick menu
     OpenQuery(String),
@@ -234,9 +270,21 @@ pub enum UiAction {
         on: bool,
     },
     Kick(String),
+    /// Set this ban mask in the open channel.
+    Ban(String),
 
     /// The dialog on screen was dismissed (Escape, the backdrop, its close button).
     DialogClosed(u64),
+}
+
+/// Where the keyboard scrolls the message list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    PageUp,
+    PageDown,
+    /// The oldest loaded line (which asks for older history).
+    Top,
+    Bottom,
 }
 
 /// Receives user intent from any view.
@@ -337,6 +385,7 @@ pub struct NickMenuView {
     pub can_moderate: bool,
     pub is_op: bool,
     pub is_voice: bool,
+    pub ban_mask: String,
     /// Show the avatar tile (profile pictures are on and the person has one).
     pub show_avatar: bool,
     pub picture: Pic,

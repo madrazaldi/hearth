@@ -41,6 +41,9 @@ pub enum View {
     Shortcuts,
     Search,
     Channels,
+    Mentions,
+    /// The channel info drawer.
+    Info,
 }
 
 #[derive(Debug, Clone)]
@@ -786,6 +789,7 @@ impl MockBackend {
                 ok(app, req, Reply::Hits(hits));
             }
             Effect::ClearLogs { req } => ok(app, req, Reply::Unit),
+            Effect::ExportLog { req, .. } => app.resolve(req, Err("the demo keeps no messages on this computer".into())),
             Effect::LinkPreview { req, url } => self.after(now, 120, Due::Answer(req, preview(&url).map(Reply::Preview))),
             Effect::Avatar { req, url } => ok(app, req, Reply::Text(mock_avatar(&url))),
             Effect::CertInfo { req, .. } => app.resolve(req, Err("file not found".into())),
@@ -795,12 +799,15 @@ impl MockBackend {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
                 ok(app, req, Reply::Text(format!("https://files.hearth.example/uploads/mock/{name}")));
             }
+            // The demo writes nothing to disk.
+            Effect::SaveFile { req, path, .. } => ok(app, req, Reply::Text(path)),
             Effect::Send { conn, lines } => self.echo(now, &conn, &lines),
             Effect::Notify { .. } | Effect::SetBadge { .. } | Effect::OpenUrl { .. } | Effect::CopyText { .. } | Effect::RememberActive { .. } => {
                 return Some(e)
             }
             Effect::Disconnect { .. }
             | Effect::Reconnect { .. }
+            | Effect::ReconnectAll
             | Effect::Reset
             | Effect::DeleteServer { .. }
             | Effect::SaveSettings { .. }
@@ -907,20 +914,22 @@ impl MockBackend {
             // Like Cmd+, in the app: the Appearance tab.
             Some(View::Settings) => app.open_settings("appearance", None),
             Some(View::Shortcuts) => app.toggle_shortcuts(),
+            Some(View::Mentions) => app.toggle_mentions(),
+            Some(View::Info) => app.toggle_channel_info(),
             Some(View::Search) => app.open_search(self.opts.query.as_deref().unwrap_or("transport")),
             Some(View::Channels) => {
                 if let Some(c) = app.conn_mut("soju/1") {
                     let item = |name: &str, users, topic: &str| ChannelInfo { name: name.into(), users, topic: topic.into() };
-                    c.channel_list = Some(ChannelList {
-                        loading: false,
-                        at: self.t0,
-                        items: vec![
+                    c.channel_list = Some(ChannelList::new(
+                        false,
+                        vec![
                             item("#libera", 2210, "Welcome to Libera.Chat | https://libera.chat"),
                             item("#linux", 1874, "Linux help and discussion"),
                             item("#rust", 1203, "The Rust programming language | https://rust-lang.org"),
                             item("#hearth", 16, "Hearth \u{2014} a quiet IRC client"),
                         ],
-                    });
+                        self.t0,
+                    ));
                     app.browser_conn = Some("soju/1".into());
                 }
             }
