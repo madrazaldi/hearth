@@ -244,6 +244,9 @@ pub enum UiAction {
         url: String,
         image: ImageView,
     },
+    /// The image viewer's picture: ask where to save it, then write it through the host.
+    SaveImage,
+    CopyImage,
 
     // Nick menu
     OpenQuery(String),

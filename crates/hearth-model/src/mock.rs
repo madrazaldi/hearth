@@ -796,6 +796,8 @@ impl MockBackend {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or("file").to_string();
                 ok(app, req, Reply::Text(format!("https://files.hearth.example/uploads/mock/{name}")));
             }
+            // The demo writes nothing to disk.
+            Effect::SaveFile { req, path, .. } => ok(app, req, Reply::Text(path)),
             Effect::Send { conn, lines } => self.echo(now, &conn, &lines),
             Effect::Notify { .. } | Effect::SetBadge { .. } | Effect::OpenUrl { .. } | Effect::CopyText { .. } | Effect::RememberActive { .. } => {
                 return Some(e)

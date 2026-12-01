@@ -115,6 +115,8 @@ pub enum Effect {
     UploadBytes { req: ReqId, server: String, url: String, name: String, content_type: String, data: Secret<Vec<u8>> },
     /// `Core::upload_file(server, url, path)`. Answer: `Reply::Text`.
     UploadFile { req: ReqId, server: String, url: String, path: String },
+    /// `Core::save_file(path, data)`: a picture from the image viewer, to where the user chose. Answer: `Reply::Text` (the file written).
+    SaveFile { req: ReqId, path: String, data: Secret<Vec<u8>> },
 }
 
 impl Effect {
@@ -133,7 +135,8 @@ impl Effect {
             | Effect::GenerateCert { req, .. }
             | Effect::CertInfo { req, .. }
             | Effect::UploadBytes { req, .. }
-            | Effect::UploadFile { req, .. } => Some(*req),
+            | Effect::UploadFile { req, .. }
+            | Effect::SaveFile { req, .. } => Some(*req),
             _ => None,
         }
     }

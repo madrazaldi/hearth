@@ -28,6 +28,99 @@ pub fn fit_box(w: u32, h: u32) -> BoxSize {
     fit_box_in(w, h, THUMB_W, THUMB_H)
 }
 
+/// The image viewer's zoom: fitted to the window, or a fixed scale with the picture panned
+/// (`pan` is how far its centre sits from the view's, in screen pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Zoom {
+    /// `None` fits the picture to the view.
+    pub scale: Option<f32>,
+    pub pan: (f32, f32),
+}
+
+const ZOOM_STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 8.0;
+
+impl Zoom {
+    /// The scale that fits `img` into `view`, never enlarging.
+    pub fn fit_scale(img: (f32, f32), view: (f32, f32)) -> f32 {
+        if img.0 <= 0. || img.1 <= 0. {
+            return 1.;
+        }
+        (view.0 / img.0).min(view.1 / img.1).clamp(ZOOM_MIN, 1.)
+    }
+
+    pub fn scale(&self, img: (f32, f32), view: (f32, f32)) -> f32 {
+        self.scale.unwrap_or_else(|| Zoom::fit_scale(img, view))
+    }
+
+    pub fn fitted(&self) -> bool {
+        self.scale.is_none()
+    }
+
+    /// The next step up from what is on screen.
+    pub fn zoom_in(&mut self, img: (f32, f32), view: (f32, f32)) {
+        let now = self.scale(img, view);
+        let next = ZOOM_STEPS.iter().copied().find(|s| *s > now + 0.001).unwrap_or(ZOOM_MAX);
+        self.set(next, img, view);
+    }
+
+    pub fn zoom_out(&mut self, img: (f32, f32), view: (f32, f32)) {
+        let now = self.scale(img, view);
+        let next = ZOOM_STEPS.iter().rev().copied().find(|s| *s < now - 0.001).unwrap_or(ZOOM_MIN);
+        self.set(next, img, view);
+    }
+
+    /// Scroll-wheel zoom by a factor of the current scale.
+    pub fn zoom_by(&mut self, factor: f32, img: (f32, f32), view: (f32, f32)) {
+        let now = self.scale(img, view);
+        self.set(now * factor, img, view);
+    }
+
+    /// Fit to the view and centre.
+    pub fn fit(&mut self) {
+        *self = Zoom::default();
+    }
+
+    /// One image pixel per screen pixel.
+    pub fn actual(&mut self, img: (f32, f32), view: (f32, f32)) {
+        self.set(1., img, view);
+    }
+
+    /// Fit when zoomed, actual size when fitted (a double click).
+    pub fn toggle(&mut self, img: (f32, f32), view: (f32, f32)) {
+        if self.fitted() {
+            self.actual(img, view)
+        } else {
+            self.fit()
+        }
+    }
+
+    fn set(&mut self, scale: f32, img: (f32, f32), view: (f32, f32)) {
+        self.scale = Some(scale.clamp(ZOOM_MIN, ZOOM_MAX));
+        self.pan_by(0., 0., img, view);
+    }
+
+    /// Drag the picture, never so far that an edge comes inside the view while it is larger than the view.
+    pub fn pan_by(&mut self, dx: f32, dy: f32, img: (f32, f32), view: (f32, f32)) {
+        let k = self.scale(img, view);
+        let limit = |size: f32, view: f32| ((size * k - view) / 2.).max(0.);
+        let (lx, ly) = (limit(img.0, view.0), limit(img.1, view.1));
+        self.pan = ((self.pan.0 + dx).clamp(-lx, lx), (self.pan.1 + dy).clamp(-ly, ly));
+    }
+
+    /// Whether the picture is larger than the view, so it can be dragged.
+    pub fn can_pan(&self, img: (f32, f32), view: (f32, f32)) -> bool {
+        let k = self.scale(img, view);
+        img.0 * k > view.0 + 0.5 || img.1 * k > view.1 + 0.5
+    }
+
+    /// The scale as a percentage, for the toolbar.
+    pub fn label(&self, img: (f32, f32), view: (f32, f32)) -> String {
+        format!("{}%", (self.scale(img, view) * 100.).round() as i32)
+    }
+}
+
 /// Messages that mention NSFW/NSFL get their images blurred until clicked.
 pub fn is_nsfw(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -225,6 +318,39 @@ mod tests {
         assert_eq!(c.get("huge"), Some(&"h"));
         c.set("huge", "h2", 10);
         assert_eq!(c.bytes(), 10);
+    }
+
+    #[test]
+    fn the_viewer_zooms_by_steps_and_keeps_the_picture_in_view() {
+        let (img, view) = ((2000., 1000.), (1000., 800.));
+        let mut z = Zoom::default();
+        assert_eq!(z.scale(img, view), 0.5, "fitted, never enlarged");
+        assert!(!z.can_pan(img, view));
+        z.zoom_in(img, view);
+        assert_eq!(z.scale, Some(0.75));
+        z.actual(img, view);
+        assert_eq!(z.label(img, view), "100%");
+        // At 100% the picture is 2000x1000 in a 1000x800 view: 500 to each side, 100 up and down.
+        z.pan_by(-900., 900., img, view);
+        assert_eq!(z.pan, (-500., 100.));
+        // Zooming out pulls the picture back inside.
+        z.zoom_out(img, view);
+        assert_eq!(z.scale, Some(0.75));
+        assert_eq!(z.pan, (-250., 0.));
+        for _ in 0..20 {
+            z.zoom_in(img, view);
+        }
+        assert_eq!(z.scale, Some(8.));
+        for _ in 0..20 {
+            z.zoom_by(0.5, img, view);
+        }
+        assert_eq!(z.scale, Some(0.1));
+        z.toggle(img, view);
+        assert!(z.fitted() && z.pan == (0., 0.));
+        z.toggle(img, view);
+        assert_eq!(z.scale, Some(1.));
+        // A small picture fits at its own size.
+        assert_eq!(Zoom::fit_scale((100., 50.), view), 1.);
     }
 
     #[test]

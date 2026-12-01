@@ -920,3 +920,50 @@ fn right_clicking_a_member_opens_the_nick_menu() {
     right_click(&mut cx, window, bounds.center());
     assert!(cx.update(|app| chat.read(app).popup_open()), "the nick menu opened");
 }
+
+#[test]
+fn the_image_viewer_zooms_from_the_keys_copies_and_saves_through_the_host() {
+    use gpui_kit::{Image, ImageFormat, ImageSource};
+    use hearth_app::ui::data::{ImageView, UiAction};
+    use std::sync::Arc;
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let png = Arc::new(Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', 1, 2, 3]));
+    let image = ImageView { src: ImageSource::Image(png), animated: false, still: None, width: 3000., height: 2000. };
+    let perform = |cx: &mut TestAppContext, action: UiAction| {
+        cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(action, w, cx))).unwrap();
+        advance(cx, window, 100);
+    };
+    perform(&mut cx, UiAction::OpenImage { url: "https://example.com/pics/cat.png?x=1".into(), image });
+    let lightbox = cx.update(|app| chat.read(app).lightbox()).expect("the viewer is open");
+    let zoom = |cx: &TestAppContext| cx.update(|app| lightbox.read(app).zoom());
+    assert!(zoom(&cx).fitted());
+
+    // The viewer has the keyboard: + zooms in a step, 1 is actual size, 0 fits again.
+    cx.simulate_keystrokes(window, "+");
+    draw(&mut cx, window);
+    let stepped = zoom(&cx).scale.expect("zoomed in");
+    cx.simulate_keystrokes(window, "1");
+    draw(&mut cx, window);
+    assert_eq!(zoom(&cx).scale, Some(1.), "after a step to {stepped}");
+    cx.simulate_keystrokes(window, "-");
+    draw(&mut cx, window);
+    assert!(zoom(&cx).scale.unwrap() < 1.);
+    cx.simulate_keystrokes(window, "0");
+    draw(&mut cx, window);
+    assert!(zoom(&cx).fitted());
+
+    perform(&mut cx, UiAction::CopyImage);
+    let copied = cx.read_from_clipboard().and_then(|c| c.entries().first().cloned());
+    assert!(matches!(copied, Some(gpui_kit::ClipboardEntry::Image(ref i)) if i.bytes.len() == 7), "{copied:?}");
+
+    perform(&mut cx, UiAction::SaveImage);
+    assert!(cx.did_prompt_for_new_path(), "a save dialog was shown");
+    cx.simulate_new_path_selection(|dir| Some(dir.join("cat.png")));
+    advance(&mut cx, window, 100);
+    let toasts: Vec<String> = cx.update(|app| host(app).app.toasts.iter().map(|t| t.text.clone()).collect());
+    assert!(toasts.iter().any(|t| t.starts_with("Saved to ") && t.ends_with("cat.png")), "{toasts:?}");
+
+    cx.simulate_keystrokes(window, "escape");
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| chat.read(app).lightbox().is_none()), "Escape closes the viewer");
+}

@@ -439,6 +439,7 @@ impl Hearth {
             Effect::UploadBytes { req, server, url, name, content_type, data } => {
                 self.spawn_request(req, core.upload_bytes(&server, &url, &name, &content_type, data.0), Reply::Text, cx)
             }
+            Effect::SaveFile { req, path, data } => self.spawn_request(req, core.save_file(&path, data.0), Reply::Text, cx),
             Effect::UploadFile { req, server, url, path } => self.spawn_request(req, core.upload_file(&server, &url, &path), Reply::Text, cx),
             Effect::Notify { .. } | Effect::SetBadge { .. } | Effect::OpenUrl { .. } | Effect::CopyText { .. } | Effect::RememberActive { .. } => {}
         }

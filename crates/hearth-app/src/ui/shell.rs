@@ -94,6 +94,7 @@ pub struct ChatWindow {
     /// The overlay flags as of the last sync, to notice which one was raised.
     flags: [bool; 6],
     image: Option<(String, ImageView)>,
+    lightbox: Option<Entity<Lightbox>>,
     welcome: Option<Entity<Welcome>>,
     member_filter: Entity<InputState>,
     /// The message filter in the header: open until closed or the buffer changes.
@@ -188,6 +189,7 @@ impl ChatWindow {
             serial: 0,
             flags: [false; 6],
             image: None,
+            lightbox: None,
             welcome: None,
             member_filter,
             filter,
@@ -382,6 +384,7 @@ impl ChatWindow {
         });
         if keep != Overlay::Image {
             self.image = None;
+            self.lightbox = None;
         }
     }
 
@@ -483,8 +486,10 @@ impl ChatWindow {
             Overlay::Image => {
                 let Some((url, image)) = self.image.clone() else { return };
                 let width = Lightbox::width(&image, window.viewport_size());
-                let e = cx.new(|_| Lightbox::new(url, image, d));
-                overlay::open(window, cx, e.into(), Spec { width, top: None, close_button: true }, |_, _| {}, closed);
+                let e = cx.new(|cx| Lightbox::new(url, image, d, cx));
+                self.lightbox = Some(e.clone());
+                let f = e.clone();
+                overlay::open(window, cx, e.into(), Spec { width, top: None, close_button: true }, move |w, cx| f.update(cx, |l, cx| l.focus(w, cx)), closed);
             }
         }
     }
@@ -504,6 +509,7 @@ impl ChatWindow {
         });
         if kind == Overlay::Image {
             self.image = None;
+            self.lightbox = None;
             self.flags[5] = false;
         }
     }
@@ -824,6 +830,13 @@ impl ChatWindow {
                 self.image = Some((url, image));
                 self.sync(window, cx);
             }
+            UiAction::SaveImage => self.save_image(window, cx),
+            UiAction::CopyImage => {
+                if let Some((_, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u, i.src.clone())) {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    self.act(cx, |app| app.toast("Copied image", hearth_model::state::ToastKind::Info));
+                }
+            }
 
             // Nick menu
             UiAction::OpenQuery(nick) => {
@@ -866,6 +879,27 @@ impl ChatWindow {
             UiAction::Kick(nick) => self.run(&format!("/kick {nick}"), cx),
             UiAction::Ban(mask) => self.run(&format!("/ban {mask}"), cx),
         }
+    }
+
+    /// The image viewer (tests).
+    pub fn lightbox(&self) -> Option<Entity<Lightbox>> {
+        self.lightbox.clone()
+    }
+
+    /// Ask where to save the viewer's picture (in Downloads, under its own name), then have the host write it.
+    fn save_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((url, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u.clone(), i.src.clone())) else { return };
+        let name = save_name(&url, image.format);
+        let dir = std::env::home_dir().map(|h| h.join("Downloads")).filter(|d| d.is_dir()).or_else(std::env::home_dir).unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let data = image.bytes.clone();
+                this.act(cx, |app| app.save_file(&path.to_string_lossy(), data));
+            });
+        })
+        .detach();
     }
 
     /// Run a slash command in the open buffer.
@@ -1027,6 +1061,23 @@ impl ChatWindow {
         let m = self.members.as_ref().expect("filled above");
         MemberList::new(id, m.rows.clone(), m.everyone, d.clone()).find(self.member_filter.clone())
     }
+}
+
+/// The file name to suggest for a picture: the URL's own, with an extension that matches its data.
+fn save_name(url: &str, format: ImageFormat) -> String {
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Svg => "svg",
+        _ => "img",
+    };
+    let name = hearth_model::media::file_name(url);
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).trim();
+    let stem: String = stem.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    format!("{}.{ext}", if stem.is_empty() { "image" } else { &stem })
 }
 
 /// The warning under the header while the network is not connected.
