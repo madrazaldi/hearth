@@ -269,7 +269,9 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
 
         "QUIT" => {
             let fk = conn.fold(&nick);
-            conn.metadata.remove(&fk);
+            if conn.metadata.remove(&fk).is_some() {
+                conn.touch_roster();
+            }
             for key in conn.keys() {
                 let line = {
                     let mut l = base.line(app, LineType::Quit);
@@ -295,6 +297,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             let (old_fold, new_fold) = (conn.fold(&nick), conn.fold(&next));
             if let Some(meta) = conn.metadata.remove(&old_fold) {
                 conn.metadata.insert(new_fold, meta);
+                conn.touch_roster();
             }
             // Keys snapshot: renaming a query re-files it under another key.
             for key in conn.keys() {
@@ -870,8 +873,7 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         "366" => {
             if let Some(b) = conn.buffer_mut(at(1)) {
                 if let Some(acc) = b.names_acc.take() {
-                    b.members = acc;
-                    b.touch();
+                    b.set_members(acc);
                 }
             }
         }

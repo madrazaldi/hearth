@@ -190,6 +190,8 @@ pub struct App {
     avatar_cache: ByteLru<Option<Arc<str>>>,
     last_prune: i64,
     last_away_check: i64,
+    /// The seconds the reconnect countdowns showed at the last tick, folded into one number.
+    last_countdown: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +250,7 @@ impl App {
             avatar_cache: ByteLru::new(1000, 16 * 1024 * 1024),
             last_prune: now,
             last_away_check: now,
+            last_countdown: 0,
         }
     }
 
@@ -282,6 +285,14 @@ impl App {
         self.env.revision()
     }
 
+    /// Like [`App::revision`], but still while only a draft changes (typing,
+    /// the caret, completion). Everything but the composer can go by this one;
+    /// a member list goes by [`Buffer::members_rev`] and [`Conn::roster_rev`],
+    /// a message list by [`Buffer::lines_rev`].
+    pub fn chrome_revision(&self) -> u64 {
+        self.env.chrome_revision()
+    }
+
     /// When [`App::tick`] next has work, in epoch milliseconds, if ever.
     /// Also wakes once a second while a reconnect countdown is showing.
     pub fn next_wakeup(&self) -> Option<i64> {
@@ -295,8 +306,9 @@ impl App {
         if self.settings.auto_away_minutes > 0 && !self.focused {
             consider(self.last_away_check + 30_000);
         }
-        if self.conns.values().any(|c| c.retry_at > now) {
-            consider(now + 1000);
+        // The countdown shows whole seconds, rounded: wake when the nearest one changes.
+        for c in self.conns.values().filter(|c| c.retry_at > now) {
+            consider(now + (c.retry_at - now + 500).rem_euclid(1000) + 1);
         }
         if !self.toasts.is_empty() {
             // Toasts have their own timers.
@@ -311,6 +323,16 @@ impl App {
             self.run_timer(t);
         }
         let now = self.now();
+        // The sidebar counts the seconds down to a reconnect: a new number is a change to show.
+        let countdown = self
+            .conns
+            .values()
+            .filter(|c| c.retry_at > 0)
+            .fold(0i64, |acc, c| acc.wrapping_mul(31).wrapping_add((c.retry_at - now + 500).div_euclid(1000).max(0)));
+        if countdown != self.last_countdown {
+            self.last_countdown = countdown;
+            self.env.touch();
+        }
         if now - self.last_prune >= 2000 {
             self.last_prune = now;
             self.prune_typing();
@@ -1474,6 +1496,7 @@ impl App {
                     }
                     conn.online.clear();
                     conn.metadata.clear();
+                    conn.touch_roster();
                     if was == ConnStatus::Connected || error.is_some() {
                         let mut text = String::from("Disconnected");
                         if let Some(e) = &error {
