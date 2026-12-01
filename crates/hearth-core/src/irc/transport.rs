@@ -51,6 +51,7 @@ pub struct Endpoint {
     /// SHA-256 of the one certificate the server may present. It replaces
     /// chain validation, and wins over `accept_invalid_certs`.
     pub pinned_cert: Option<String>,
+    pub fallback: Fallback,
 }
 
 impl Endpoint {
@@ -69,6 +70,35 @@ impl Endpoint {
             client_cert: (tls && !client_cert.is_empty()).then(|| client_cert.to_string()),
             proxy: (!s.proxy.is_none()).then(|| s.proxy.clone()),
             pinned_cert: (!pin.is_empty()).then(|| pin.to_string()),
+            fallback: Fallback::for_label(&s.fallback_encoding).unwrap_or_default(),
+        }
+    }
+}
+
+/// How to read a line that is not valid UTF-8.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Fallback(Option<&'static encoding_rs::Encoding>);
+
+impl Fallback {
+    /// The encoding a label names; an empty one is ISO-8859-1. `None` for a
+    /// label that names nothing usable.
+    pub fn for_label(label: &str) -> Option<Fallback> {
+        let label = label.trim();
+        // The encoding standard reads these labels as windows-1252. Here they
+        // mean the real thing, byte for code point, as Hearth always decoded.
+        if label.is_empty() || ["iso-8859-1", "iso8859-1", "latin1", "latin-1"].iter().any(|l| label.eq_ignore_ascii_case(l)) {
+            return Some(Fallback(None));
+        }
+        // Lines are split on bytes, which needs ASCII to mean ASCII.
+        encoding_rs::Encoding::for_label(label.as_bytes()).filter(|e| e.is_ascii_compatible()).map(|e| Fallback(Some(e)))
+    }
+
+    /// IRC has no mandated encoding; prefer UTF-8.
+    fn decode(self, bytes: &[u8]) -> String {
+        match (std::str::from_utf8(bytes), self.0) {
+            (Ok(s), _) => s.to_string(),
+            (Err(_), None) => bytes.iter().map(|&b| b as char).collect(),
+            (Err(_), Some(encoding)) => encoding.decode_without_bom_handling(bytes).0.into_owned(),
         }
     }
 }
@@ -87,8 +117,9 @@ pub enum LineReader {
     Raw {
         reader: BufReader<ReadHalf<BoxStream>>,
         partial: Vec<u8>,
+        fallback: Fallback,
     },
-    Ws(SplitStream<WebSocketStream<BoxStream>>),
+    Ws(SplitStream<WebSocketStream<BoxStream>>, Fallback),
 }
 
 pub enum LineWriter {
@@ -153,11 +184,11 @@ async fn connect_with(ep: &Endpoint, tls: Option<(Trust, Option<Identity>)>) -> 
             config.max_message_size = Some(MAX_LINE);
             let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(config)).await.context("WebSocket handshake failed")?;
             let (sink, stream) = ws.split();
-            Ok((LineReader::Ws(stream), LineWriter::Ws(sink)))
+            Ok((LineReader::Ws(stream, ep.fallback), LineWriter::Ws(sink)))
         }
         None => {
             let (r, w) = tokio::io::split(stream);
-            Ok((LineReader::Raw { reader: BufReader::new(r), partial: Vec::new() }, LineWriter::Raw(w)))
+            Ok((LineReader::Raw { reader: BufReader::new(r), partial: Vec::new(), fallback: ep.fallback }, LineWriter::Raw(w)))
         }
     }
 }
@@ -304,13 +335,13 @@ impl LineReader {
     /// Next complete line without its terminator. `None` means the peer closed.
     pub async fn next_line(&mut self) -> Result<Option<String>> {
         match self {
-            LineReader::Raw { reader, partial } => read_raw_line(reader, partial).await,
-            LineReader::Ws(s) => loop {
+            LineReader::Raw { reader, partial, fallback } => read_raw_line(reader, partial, *fallback).await,
+            LineReader::Ws(s, fallback) => loop {
                 match s.next().await {
                     None => return Ok(None),
                     Some(Err(e)) => return Err(e.into()),
                     Some(Ok(WsMessage::Text(t))) => return Ok(Some(t.as_str().trim_end().to_string())),
-                    Some(Ok(WsMessage::Binary(b))) => return Ok(Some(decode(&b).trim_end().to_string())),
+                    Some(Ok(WsMessage::Binary(b))) => return Ok(Some(fallback.decode(&b).trim_end().to_string())),
                     Some(Ok(WsMessage::Close(_))) => return Ok(None),
                     Some(Ok(_)) => continue,
                 }
@@ -321,7 +352,7 @@ impl LineReader {
 
 /// The next non-empty line. The buffer is bounded as it fills, not once a
 /// line is complete, so a peer that never sends a newline cannot grow it.
-async fn read_raw_line(r: &mut BufReader<ReadHalf<BoxStream>>, buf: &mut Vec<u8>) -> Result<Option<String>> {
+async fn read_raw_line(r: &mut BufReader<ReadHalf<BoxStream>>, buf: &mut Vec<u8>, fallback: Fallback) -> Result<Option<String>> {
     loop {
         let chunk = r.fill_buf().await?;
         let ended = chunk.is_empty();
@@ -340,7 +371,7 @@ async fn read_raw_line(r: &mut BufReader<ReadHalf<BoxStream>>, buf: &mut Vec<u8>
                 buf.pop();
             }
             if !buf.is_empty() {
-                let line = decode(buf);
+                let line = fallback.decode(buf);
                 buf.clear();
                 return Ok(Some(line));
             }
@@ -375,14 +406,6 @@ impl LineWriter {
                 let _ = s.close().await;
             }
         }
-    }
-}
-
-/// IRC has no mandated encoding; prefer UTF-8 and fall back to Latin-1.
-fn decode(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
     }
 }
 
@@ -536,6 +559,7 @@ mod tests {
             client_cert: None,
             proxy: None,
             pinned_cert: None,
+            fallback: Fallback::default(),
         };
         (listener, ep)
     }
@@ -1103,9 +1127,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn lines_that_are_not_utf8_are_read_in_the_servers_fallback_encoding() {
+        let (listener, mut ep) = listen().await;
+        let server = crate::config::ServerConfig { fallback_encoding: "Windows-1251".into(), ..Default::default() };
+        ep.fallback = Endpoint::for_server(&server, false, 6667).fallback;
+        let (client, peer) = tokio::join!(connect(&ep), listener.accept());
+        let (mut reader, _writer) = client.unwrap();
+        let (mut sock, _) = peer.unwrap();
+        sock.write_all(b":x PRIVMSG #a :\xcf\xf0\xe8\xe2\xe5\xf2\r\n:x PRIVMSG #a :\xd0\x9f\xd1\x80\xd0\xb8\r\n").await.unwrap();
+        assert_eq!(reader.next_line().await.unwrap().as_deref(), Some(":x PRIVMSG #a :Привет"));
+        // UTF-8 is still read as UTF-8.
+        assert_eq!(reader.next_line().await.unwrap().as_deref(), Some(":x PRIVMSG #a :При"));
+    }
+
+    #[test]
+    fn fallback_encodings_are_named_by_label() {
+        let of = |label: &str| Fallback::for_label(label).unwrap();
+        assert_eq!(of("windows-1252").decode(b"\x80 caf\xe9"), "€ café");
+        assert_eq!(of("koi8-r").decode(b"\xf0\xd2\xc9"), "При");
+        assert_eq!(of(" Shift_JIS ").decode(b"\x82\xb1\x82\xf1"), "こん");
+        // Latin-1 by name is the byte-for-code-point reading, not windows-1252.
+        for latin1 in ["", "ISO-8859-1", "latin1"] {
+            assert_eq!(of(latin1), Fallback::default(), "{latin1}");
+            assert_eq!(of(latin1).decode(b"\x80\xe9"), "\u{80}é");
+        }
+        // Unknown, or not a superset of ASCII, which line splitting relies on.
+        assert_eq!(Fallback::for_label("klingon"), None);
+        assert_eq!(Fallback::for_label("utf-16le"), None);
+        // An unusable label in a config falls back to the default rather than failing the connection.
+        let server = crate::config::ServerConfig { fallback_encoding: "klingon".into(), ..Default::default() };
+        assert_eq!(Endpoint::for_server(&server, true, 6697).fallback, Fallback::default());
+    }
+
     #[test]
     fn decode_prefers_utf8() {
-        assert_eq!(decode("naïve ☃".as_bytes()), "naïve ☃");
-        assert_eq!(decode(b"\xa3\xff"), "£ÿ");
+        let latin1 = Fallback::default();
+        assert_eq!(latin1.decode("naïve ☃".as_bytes()), "naïve ☃");
+        assert_eq!(latin1.decode(b"\xa3\xff"), "£ÿ");
     }
 }

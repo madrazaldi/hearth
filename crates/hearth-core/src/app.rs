@@ -55,9 +55,9 @@ where
     pending(runtime::spawn(fut))
 }
 
-/// The proxy and pin of a server about to be saved, tidied; or what is
-/// wrong with them. A pin that only failed later, at connect time, would
-/// leave the user guessing.
+/// The proxy, pin and encoding of a server about to be saved, tidied; or
+/// what is wrong with them. A pin or encoding that only failed later, at
+/// connect time, would leave the user guessing.
 fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static str> {
     if server.proxy.is_none() {
         server.proxy = Default::default();
@@ -72,6 +72,10 @@ fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static st
         server.pinned_cert_sha256 = crate::config::normalize_fingerprint(pin).ok_or("the pinned certificate is not a SHA-256 fingerprint (64 hex digits)")?;
     } else {
         server.pinned_cert_sha256.clear();
+    }
+    server.fallback_encoding = server.fallback_encoding.trim().to_string();
+    if crate::irc::transport::Fallback::for_label(&server.fallback_encoding).is_none() {
+        return Err("unknown fallback encoding");
     }
     Ok(())
 }
@@ -641,6 +645,8 @@ mod tests {
         assert_eq!(bad(|s| s.proxy.host.clear()).await.unwrap_err(), "the proxy needs a host and a port");
         assert_eq!(bad(|s| s.proxy.port = 0).await.unwrap_err(), "the proxy needs a host and a port");
         assert!(bad(|s| s.pinned_cert_sha256 = "abcd".into()).await.unwrap_err().contains("not a SHA-256 fingerprint"));
+        assert_eq!(bad(|s| s.fallback_encoding = "klingon".into()).await.unwrap_err(), "unknown fallback encoding");
+        assert_eq!(bad(|s| s.fallback_encoding = " KOI8-R ".into()).await.unwrap().fallback_encoding, "KOI8-R");
     }
 
     #[tokio::test]

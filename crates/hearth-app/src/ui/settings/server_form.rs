@@ -10,7 +10,7 @@ use crate::ui::theme::{HearthTheme as _, MONO};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use hearth_core::config::{ProxyKind, normalize_fingerprint};
-use hearth_core::irc::transport::offered_fingerprint;
+use hearth_core::irc::transport::{Fallback, offered_fingerprint};
 use hearth_model::onboarding::parse_channels;
 use hearth_model::types::{SaslMechanism, ServerConfig};
 use hearth_model::{Reply, ReqId};
@@ -52,6 +52,7 @@ pub struct ServerForm {
     proxy_user: Entity<InputState>,
     proxy_pass: Entity<InputState>,
     pin: Entity<InputState>,
+    encoding: Entity<InputState>,
     advanced: bool,
     confirm_delete: bool,
     saving: bool,
@@ -88,6 +89,7 @@ impl ServerForm {
         let proxy_user = new_input(window, cx, &cfg.proxy.username, "optional");
         let proxy_pass = new_password(window, cx, &cfg.proxy.password, "optional");
         let pin = new_input(window, cx, &cfg.pinned_cert_sha256, "SHA-256 fingerprint");
+        let encoding = new_input(window, cx, &cfg.fallback_encoding, "ISO-8859-1");
         let subs = vec![
             cx.subscribe_in(&cert, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -118,6 +120,7 @@ impl ServerForm {
             proxy_user,
             proxy_pass,
             pin,
+            encoding,
             advanced: false,
             confirm_delete: false,
             saving: false,
@@ -260,7 +263,7 @@ impl ServerForm {
     }
 }
 
-/// The proxy and the pinned certificate.
+/// The proxy, the pinned certificate and the fallback encoding.
 impl ServerForm {
     fn read_connection_options(&self, c: &mut ServerConfig, cx: &App) -> Result<(), &'static str> {
         if c.proxy.kind != ProxyKind::None {
@@ -277,6 +280,10 @@ impl ServerForm {
             "" => String::new(),
             pin => normalize_fingerprint(pin).ok_or("The pinned certificate is a SHA-256 fingerprint: 64 hex digits.")?,
         };
+        c.fallback_encoding = text(&self.encoding, cx).trim().to_string();
+        if Fallback::for_label(&c.fallback_encoding).is_none() {
+            return Err("Unknown fallback encoding. Try windows-1252, windows-1251, KOI8-R, ISO-8859-15, Shift_JIS or GBK.");
+        }
         Ok(())
     }
 
@@ -350,6 +357,13 @@ impl ServerForm {
                             .child(hint("Compare it with the fingerprint the server's operator gives you before trusting it, then save.", p))
                     }))
                     .child(hint("For self-signed servers and bouncers: only this exact certificate (its SHA-256 fingerprint) is accepted, and a different one is refused.", p)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(7.))
+                    .child(label("Fallback encoding"))
+                    .child(mono_input(&self.encoding))
+                    .child(hint("How to read messages that are not UTF-8, such as windows-1252, windows-1251 or KOI8-R. What you send is always UTF-8.", p)),
             )
     }
 }

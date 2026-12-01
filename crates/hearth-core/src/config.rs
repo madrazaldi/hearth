@@ -112,6 +112,10 @@ pub struct ServerConfig {
     /// must present exactly this certificate, and nothing else about it is checked.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pinned_cert_sha256: String,
+    /// How to read lines that are not UTF-8: an encoding label such as
+    /// `windows-1252`. Empty means ISO-8859-1.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fallback_encoding: String,
     /// Secrets are held in the OS keychain rather than this file.
     #[serde(skip)]
     pub in_keychain: bool,
@@ -141,6 +145,7 @@ impl Default for ServerConfig {
             client_cert: String::new(),
             proxy: ProxyConfig::default(),
             pinned_cert_sha256: String::new(),
+            fallback_encoding: String::new(),
             in_keychain: false,
         }
     }
@@ -376,6 +381,7 @@ mod tests {
         let mut s = ServerConfig { id: "a".into(), host: "h".into(), nick: "n".into(), ..Default::default() };
         s.proxy = ProxyConfig { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: 9050, username: "u".into(), password: "proxypw".into() };
         s.pinned_cert_sha256 = "ab".repeat(32);
+        s.fallback_encoding = "windows-1251".into();
         secrets::store(vault.as_ref(), &mut s);
         store.save(&Config { servers: vec![s], settings: json!({}) }).unwrap();
         let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
@@ -384,7 +390,7 @@ mod tests {
         assert_eq!(vault.get(secrets::SERVICE, "a:proxy").unwrap().as_deref(), Some("proxypw"));
         let back = store.load().unwrap().servers.remove(0);
         assert_eq!((back.proxy.kind, back.proxy.port, back.proxy.password.as_str()), (ProxyKind::Socks5, 9050, "proxypw"));
-        assert_eq!(back.pinned_cert_sha256, "ab".repeat(32));
+        assert_eq!((back.pinned_cert_sha256.clone(), back.fallback_encoding.as_str()), ("ab".repeat(32), "windows-1251"));
         assert!(!format!("{back:?}").contains("proxypw"));
     }
 
