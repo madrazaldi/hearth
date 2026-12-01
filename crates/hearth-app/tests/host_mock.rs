@@ -531,6 +531,26 @@ fn animations_do_not_autoplay_when_the_system_asks_for_reduced_motion() {
     advance(&mut cx, window, 100);
     assert!(cx.update(|app| !list.read(app).autoplay()), "the system's reduced motion wins");
 }
+
+#[test]
+fn clicking_a_reply_quote_jumps_to_the_quoted_message() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let found = cx.update(|app| {
+        let b = host(app).app.buffer(&id)?;
+        let reply = b.lines().iter().rev().find(|l| l.reply_to.as_deref().is_some_and(|m| b.find_msgid(m).is_some()))?;
+        Some((reply.id, b.find_msgid(reply.reply_to.as_deref()?)?.id))
+    });
+    let (reply, parent) = found.expect("the mock has a reply to a loaded message");
+    let list = cx.update(|app| chat.read(app).message_list());
+    let ix = cx.update(|app| list.read(app).item_of(reply, app)).unwrap();
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(list.read(cx).row_count() - ix, cx)));
+    draw(&mut cx, window);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let quote = vcx.debug_bounds(format!("quote-{reply}").leak()).expect("the quote is on screen");
+    vcx.simulate_click(quote.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 100);
+    assert_eq!(cx.update(|app| host(app).app.flash_line()), Some(parent), "the quoted message is shown and highlighted");
+}
 #[test]
 fn typing_does_not_notify_the_message_list() {
     let (mut cx, window, _, chat) = open_with(MockOptions::default());

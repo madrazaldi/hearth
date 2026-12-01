@@ -669,6 +669,15 @@ impl ChatWindow {
                     self.act(cx, |app| app.react(&buf, &line, &emoji));
                 }
             }
+            UiAction::JumpToReply(id) => {
+                if let Some((buf, line)) = self.line(id, cx)
+                    && let Some(msgid) = line.reply_to
+                {
+                    // An unloaded parent is older than the reply: history loads back from there.
+                    let time = self.hearth.read(cx).app.buffer(&buf).and_then(|b| b.find_msgid(&msgid)).map_or(line.time, |p| p.time);
+                    self.act(cx, |app| app.jump_to(&buf, time, Some(&msgid)));
+                }
+            }
             UiAction::CopyLine(id) => {
                 if let Some((_, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.copy_line(&line));

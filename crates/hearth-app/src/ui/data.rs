@@ -205,6 +205,8 @@ pub enum UiAction {
     OpenUrl(String),
     JoinChannel(String),
     Reply(u64),
+    /// Show the message line `id` replies to, loading history around it if need be.
+    JumpToReply(u64),
     CancelReply,
     React(u64, String),
     CopyLine(u64),

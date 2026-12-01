@@ -776,7 +776,14 @@ fn message_row(data: RowData, order: u64, cont: bool, c: &RowCtx, p: &Palette, w
     };
 
     let quote = l.reply_to.as_ref().filter(|_| !l.redacted).map(|_| {
+        let (d, id) = (c.dispatch.clone(), l.id);
+        let hover = p.foreground;
         h_flex()
+            .id(SharedString::from(format!("quote-{id}")))
+            .debug_selector(move || format!("quote-{id}"))
+            .cursor_pointer()
+            .hover(move |s| s.text_color(hover))
+            .on_click(move |_, w, cx| d(UiAction::JumpToReply(id), w, cx))
             .max_w_full()
             .mt(px(2.))
             .mb(px(3.))
