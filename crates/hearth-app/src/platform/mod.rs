@@ -111,7 +111,7 @@ pub fn init(cx: &mut App, config: Config) {
     cx.set_quit_mode(QuitMode::Explicit);
 
     let (tx, rx) = channel().clone();
-    notify::set_commands(tx.clone());
+    notify::init(tx.clone(), cx);
     menus::init(cx);
 
     cx.set_global(State {
@@ -299,10 +299,10 @@ pub fn set_badge(cx: &mut App, count: u32) {
     }
 }
 
-/// A system notification. Any thread. Clicking it calls `Config::on_notification_click` with
-/// `tag` where the platform reports clicks (macOS app bundles, Linux), and only shows the window elsewhere.
-pub fn notify(title: &str, body: &str, tag: u64) {
-    notify::send(title, body, tag);
+/// A system notification. Clicking it calls `Config::on_notification_click` with `tag` where
+/// the platform reports clicks (macOS app bundles, Windows, Linux), and only shows the window elsewhere.
+pub fn notify(cx: &App, title: &str, body: &str, tag: u64) {
+    notify::send(title, body, tag, cx);
 }
 
 /// Opens a link from a chat message, if it is a web, mail or phone link.

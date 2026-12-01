@@ -412,7 +412,7 @@ impl Hearth {
             Effect::Notify { title, body, target } => {
                 let tag = self.remember_notification(target.clone());
                 if self.platform {
-                    crate::platform::notify(title, body, tag);
+                    crate::platform::notify(cx, title, body, tag);
                 }
             }
             Effect::SetBadge { count } => {
