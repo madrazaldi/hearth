@@ -371,10 +371,16 @@ impl SettingsView {
         let p = cx.hearth().clone();
         let this = cx.entity();
         let s = &self.data.settings;
-        let (phase, version, unavailable) = {
+        let (phase, version, unavailable, notes) = {
             let h = host(cx);
-            (h.updates.phase.clone(), env!("CARGO_PKG_VERSION"), h.updates.unavailable_reason())
+            (h.updates.phase.clone(), env!("CARGO_PKG_VERSION"), h.updates.unavailable_reason(), h.updates.notes.clone())
         };
+        // What the offered release changes, under its version.
+        let notes = notes
+            .filter(|_| matches!(phase, UpdatePhase::Available(_) | UpdatePhase::Installing { .. }))
+            .map(|n| crate::host::updates::notes_excerpt(&n))
+            .filter(|n| !n.is_empty())
+            .map(|n| div().id("update-notes").text_size(px(12.)).text_color(p.muted_foreground).whitespace_normal().child(n));
         let busy = matches!(phase, UpdatePhase::Checking | UpdatePhase::Installing { .. });
         let status = match (&unavailable, &phase) {
             (Some(why), _) => why.clone(),
@@ -436,12 +442,18 @@ impl SettingsView {
                     .gap(px(16.))
                     .items_center()
                     .child(
-                        v_flex().flex_1().min_w_0().gap(px(2.)).child(div().text_size(px(13.5)).child(format!("Hearth {version}"))).child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if matches!(phase, UpdatePhase::Error(_)) { p.destructive } else { p.muted_foreground })
-                                .child(status),
-                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).child(format!("Hearth {version}")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if matches!(phase, UpdatePhase::Error(_)) { p.destructive } else { p.muted_foreground })
+                                    .child(status),
+                            )
+                            .children(notes),
                     )
                     .child(div().flex_none().child(button))
                     .into_any_element(),
