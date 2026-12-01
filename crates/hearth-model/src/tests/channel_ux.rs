@@ -377,3 +377,49 @@ fn drafts_stay_per_buffer_flag_the_sidebar_and_come_back_after_a_restart() {
     advance(&mut again, 1500);
     assert!(again.settings.drafts.is_empty());
 }
+
+// ── Composer ──────────────────────────────────────────────────
+
+#[test]
+fn formatting_keys_wrap_the_selection_or_open_a_pair_at_the_caret() {
+    let (mut app, id) = chan_app(&[]);
+    app.composer_set_text(&id, "say hello now");
+    app.composer_wrap(&id, 4, 9, '\x02');
+    let c = app.composer(&id).unwrap();
+    assert_eq!((c.text.as_str(), c.caret), ("say \x02hello\x02 now", 11));
+    app.composer_set_text(&id, "ab");
+    app.composer_wrap(&id, 1, 1, '\x1d');
+    let c = app.composer(&id).unwrap();
+    assert_eq!((c.text.as_str(), c.caret), ("a\x1d\x1db", 2));
+    // A selection that is not on character boundaries is left alone.
+    app.composer_set_text(&id, "é");
+    app.composer_wrap(&id, 0, 1, '\x1f');
+    assert_eq!(app.composer(&id).unwrap().text, "é");
+}
+
+#[test]
+fn the_composer_warns_when_a_line_will_be_split_and_sends_it_as_before() {
+    let (mut app, id) = chan_app(&[]);
+    app.composer_set_text(&id, "short");
+    assert_eq!(app.composer_split_count(&id), None);
+    let long = "word ".repeat(120);
+    app.composer_set_text(&id, &long);
+    let n = app.composer_split_count(&id).expect("a warning");
+    assert!(n >= 2);
+    app.composer_set_text(&id, &format!("/me {long}"));
+    assert!(app.composer_split_count(&id).is_some());
+    app.composer_set_text(&id, &format!("/topic {long}"));
+    assert_eq!(app.composer_split_count(&id), None, "commands are not split");
+    // Splitting itself is unchanged: the count matches what goes out.
+    app.composer_set_text(&id, &long);
+    assert!(app.composer_submit(&id));
+    assert_eq!(sent(&mut app).iter().filter(|l| l.starts_with("PRIVMSG #a")).count(), n);
+
+    // Multiline batches carry long lines whole.
+    let mut app = new_app();
+    connect_with(&mut app, ConnectOpts { caps: &["batch", "draft/multiline"], cap_values: &[("draft/multiline", "max-bytes=4096")], ..ConnectOpts::default() });
+    join_with(&mut app, "#a", "@me");
+    let id = id_of(&app, "#a");
+    app.composer_set_text(&id, &format!("{long}\nsecond"));
+    assert_eq!(app.composer_split_count(&id), None);
+}

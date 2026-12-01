@@ -49,6 +49,19 @@ impl Composer {
                 }
                 return;
             }
+            // Cmd/Ctrl+B, I and U: IRC bold, italic and underline codes.
+            let code = match k.key.as_str() {
+                "b" => Some('\x02'),
+                "i" => Some('\x1d'),
+                "u" => Some('\x1f'),
+                _ => None,
+            };
+            if let Some(code) = code.filter(|_| primary && !m.alt && !m.shift) {
+                if this.update(cx, |c, cx| c.wrap(code, window, cx)) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if m.control || m.alt || m.platform || m.function {
                 return;
             }
@@ -114,6 +127,17 @@ impl Composer {
             (s.value().to_string(), s.cursor())
         };
         hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.composer_edit(&id, &text, caret)));
+    }
+
+    /// Put a formatting code around the selection. True when the box had focus.
+    fn wrap(&mut self, code: char, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.input.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let Some(id) = self.buffer() else { return false };
+        let range = self.input.read(cx).selected_range();
+        hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.composer_wrap(&id, range.start, range.end, code)));
+        true
     }
 
     /// A key the model may want. True when it took it, so the field must not.
@@ -260,9 +284,15 @@ impl Render for Composer {
             [a, b] => Some(format!("{a} and {b} are typing")),
             n => Some(format!("{} people are typing", n.len())),
         };
-        let typing_row = h_flex().h(px(20.)).flex_none().px(px(22.)).gap(px(8.)).items_center().text_size(px(12.)).text_color(p.muted_foreground).when_some(
-            typing,
-            |d, text| {
+        let typing_row = h_flex()
+            .h(px(20.))
+            .flex_none()
+            .px(px(22.))
+            .gap(px(8.))
+            .items_center()
+            .text_size(px(12.))
+            .text_color(p.muted_foreground)
+            .when_some(typing, |d, text| {
                 let who = view.typing.first().cloned().unwrap_or_default();
                 let rest = text.strip_prefix(&who).map(str::to_string);
                 d.child(h_flex().gap(px(3.)).children((0..3).map(|_| div().size(px(4.)).rounded_full().bg(p.muted_foreground)))).child(
@@ -274,8 +304,10 @@ impl Render for Composer {
                         _ => div().child(text).into_any_element(),
                     },
                 )
-            },
-        );
+            })
+            .when_some(view.split_into, |d, n| {
+                d.child(div().ml_auto().text_color(p.destructive).child(format!("Too long for one message: it will be sent as {n}")))
+            });
 
         let reply = view.reply_to.clone().map(|r| {
             let d = dispatch.clone();

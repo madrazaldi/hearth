@@ -137,6 +137,7 @@ Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `
 | Tab / ⇧Tab | Complete a nick, channel, command or alias |
 | ↑ / ↓ | Input history |
 | ⇧↵ | New line |
+| ⌘B / ⌘I / ⌘U | Bold, italic or underline the selection |
 
 On Windows and Linux, use Ctrl instead of ⌘ and Alt instead of ⌥.
 

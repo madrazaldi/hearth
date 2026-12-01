@@ -193,6 +193,8 @@ pub struct ComposerView {
     pub can_upload: bool,
     /// Uploads in flight for this buffer.
     pub uploading: u32,
+    /// A line is too long for the server: the text will go out as this many messages.
+    pub split_into: Option<usize>,
 }
 
 // ── Actions ─────────────────────────────────────────────────

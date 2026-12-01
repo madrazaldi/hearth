@@ -205,6 +205,13 @@ pub(crate) struct ConnMeta {
     pub name: String,
 }
 
+/// The bytes of text one PRIVMSG or NOTICE to `target` can carry: 510 less room for
+/// ":nick!user@host CMD target :" (the host as others see it is unknown) and CTCP wrapping.
+pub(crate) fn text_budget(conn: &Conn, cmd: &str, target: &str, action: bool) -> usize {
+    let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+    budget.max(60) as usize
+}
+
 impl Default for App {
     fn default() -> Self {
         App::new()
@@ -1016,10 +1023,9 @@ impl App {
         let target = buf.name.clone();
         let reply = reply_to.filter(|_| conn.can_tag("draft/reply"));
         let cmd = kind.command();
-        // Leave room for ":nick!user@host CMD target :" plus CTCP wrapping.
-        let budget = 510_i64 - (conn.nick.len() + 100 + cmd.len() + target.len() + if action { 9 } else { 0 }) as i64;
+        let budget = text_budget(conn, cmd, &target, action);
         let echo = conn.has("echo-message");
-        for (i, part) in split_message(text, budget.max(60) as usize).into_iter().enumerate() {
+        for (i, part) in split_message(text, budget).into_iter().enumerate() {
             let body = if action { format!("\x01ACTION {part}\x01") } else { part.clone() };
             let tags = match reply.filter(|_| i == 0) {
                 Some(r) => format!("@+draft/reply={} ", escape_tag(r)),
@@ -1056,6 +1062,28 @@ impl App {
         self.with_conn(&id.conn, |app, conn| app.send_multiline_in(conn, &key, text, reply.as_deref())).unwrap_or(false)
     }
 
+    /// The number of messages the composer's text will go out as, when a line is
+    /// too long for the server and gets split; `None` when each line fits (or is
+    /// a command, or goes in a multiline batch that the other side joins up again).
+    pub fn composer_split_count(&self, id: &BufId) -> Option<usize> {
+        let c = self.conns.get(&id.conn)?;
+        let b = c.buf(&id.key).filter(|b| b.kind != BufferKind::Server)?;
+        let input = b.composer.text.as_str();
+        let (text, action) = match input.strip_prefix('/') {
+            Some(rest) if rest.starts_with('/') => (rest, false),
+            Some(rest) => (rest.strip_prefix("me ").or_else(|| rest.strip_prefix("ME "))?, true),
+            None => (input, false),
+        };
+        let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
+        let batched = !action && lines.len() > 1 && c.has("batch") && parse_multiline_cap(c.cap_values.get("draft/multiline").map(String::as_str)).is_some();
+        if lines.is_empty() || batched {
+            return None;
+        }
+        let budget = text_budget(c, "PRIVMSG", &b.name, action);
+        let parts: usize = if action { split_message(text, budget).len() } else { lines.iter().map(|l| split_message(l, budget).len()).sum() };
+        (parts > if action { 1 } else { lines.len() }).then_some(parts)
+    }
+
     pub(crate) fn send_multiline_in(&mut self, conn: &mut Conn, key: &str, text: &str, reply_to: Option<&str>) -> bool {
         let Some(buf) = conn.buf(key) else { return false };
         let Some(limits) = parse_multiline_cap(conn.cap_values.get("draft/multiline").map(String::as_str)) else { return false };
@@ -1067,8 +1095,7 @@ impl App {
             return false;
         }
         let target = buf.name.clone();
-        let budget = 510_i64 - (conn.nick.len() + 100 + "PRIVMSG".len() + target.len()) as i64;
-        let batches = multiline_batches(text, limits, budget.max(60) as usize);
+        let batches = multiline_batches(text, limits, text_budget(conn, "PRIVMSG", &target, false));
         if batches.is_empty() {
             return false;
         }

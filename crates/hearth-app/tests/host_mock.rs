@@ -612,3 +612,17 @@ fn ctrl_tab_back_and_the_sidebar_toggle_reach_the_model_from_the_composer() {
     advance(&mut cx, window, 100);
     assert!(!shown(&cx));
 }
+
+#[test]
+fn the_primary_b_i_and_u_put_formatting_codes_around_the_selection() {
+    let (mut cx, window, id) = open();
+    cx.simulate_input(window, "hi");
+    cx.simulate_keystrokes(window, &primary("a"));
+    cx.simulate_keystrokes(window, &primary("b"));
+    advance(&mut cx, window, 100);
+    assert_eq!(draft(&cx, &id), "\x02hi\x02");
+    cx.simulate_keystrokes(window, &primary("u"));
+    cx.simulate_input(window, "x");
+    advance(&mut cx, window, 100);
+    assert_eq!(draft(&cx, &id), "\x02hi\x02\x1fx\x1f");
+}

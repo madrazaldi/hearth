@@ -177,6 +177,7 @@ pub fn composer(h: &Hearth) -> Option<ComposerView> {
         suggestions: app.composer_suggestions(&id),
         can_upload: app.can_upload(&id),
         uploading: b.composer.uploading,
+        split_into: app.composer_split_count(&id),
         buffer: id,
     })
 }

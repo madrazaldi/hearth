@@ -90,6 +90,7 @@ pub fn shortcut_groups(p: Platform) -> Vec<ShortcutGroup> {
                 sc(&[&[":", "name"]], "Suggest emoji (Tab or \u{21b5} picks, :name: inserts)"),
                 sc(&[&["\u{2191}"], &["\u{2193}"]], "Input history"),
                 sc(&[&["\u{21e7}", "\u{21b5}"]], "New line"),
+                sc(&[&[m, "B"], &[m, "I"], &[m, "U"]], "Bold, italic, underline"),
             ],
         },
     ]

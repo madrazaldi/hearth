@@ -199,6 +199,22 @@ impl App {
         });
     }
 
+    /// Wrap the selection (`start..end`, bytes) in a formatting code such as
+    /// bold (`\x02`), or put a pair at the caret to type between.
+    pub fn composer_wrap(&mut self, id: &BufId, start: usize, end: usize, code: char) {
+        self.with_composer(id, |c, _| {
+            let (start, end) = (start.min(end), start.max(end));
+            if end > c.text.len() || !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) {
+                return;
+            }
+            let t = format!("{}{code}{}{code}{}", &c.text[..start], &c.text[start..end], &c.text[end..]);
+            // After the closing code with a selection; between the pair without one.
+            let caret = if start == end { start + code.len_utf8() } else { end + 2 * code.len_utf8() };
+            c.set_text(t, caret);
+            c.completion = None;
+        });
+    }
+
     /// Put the nickname-change command in the box.
     pub fn composer_prompt_nick(&mut self, id: &BufId) {
         let Some(nick) = self.conns.get(&id.conn).map(|c| c.nick.clone()) else { return };
