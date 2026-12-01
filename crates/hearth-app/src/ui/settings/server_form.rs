@@ -9,6 +9,7 @@ use crate::ui::prelude::*;
 use crate::ui::theme::{HearthTheme as _, MONO};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use hearth_core::config::ProxyKind;
 use hearth_model::onboarding::parse_channels;
 use hearth_model::types::{SaslMechanism, ServerConfig};
 use hearth_model::{Reply, ReqId};
@@ -45,6 +46,10 @@ pub struct ServerForm {
     autojoin: Entity<InputState>,
     srv_pass: Entity<InputState>,
     perform: Entity<TextareaState>,
+    proxy_host: Entity<InputState>,
+    proxy_port: Entity<InputState>,
+    proxy_user: Entity<InputState>,
+    proxy_pass: Entity<InputState>,
     advanced: bool,
     confirm_delete: bool,
     saving: bool,
@@ -76,6 +81,10 @@ impl ServerForm {
             s.set_value(cfg.perform.join("\n"), window, cx);
             s
         });
+        let proxy_host = new_input(window, cx, &cfg.proxy.host, "127.0.0.1");
+        let proxy_port = new_input(window, cx, &if cfg.proxy.port == 0 { String::new() } else { cfg.proxy.port.to_string() }, "9050");
+        let proxy_user = new_input(window, cx, &cfg.proxy.username, "optional");
+        let proxy_pass = new_password(window, cx, &cfg.proxy.password, "optional");
         let subs = vec![
             cx.subscribe_in(&cert, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -101,6 +110,10 @@ impl ServerForm {
             autojoin,
             srv_pass,
             perform,
+            proxy_host,
+            proxy_port,
+            proxy_user,
+            proxy_pass,
             advanced: false,
             confirm_delete: false,
             saving: false,
@@ -234,9 +247,70 @@ impl ServerForm {
         if c.sasl == SaslMechanism::External && !c.tls {
             return self.set_error("Certificate authentication needs TLS.", cx);
         }
+        if let Err(e) = self.read_connection_options(&mut c, cx) {
+            return self.set_error(e, cx);
+        }
         self.saving = true;
         cx.emit(FormEvent::Save(Box::new(c)));
         cx.notify();
+    }
+}
+
+/// The proxy.
+impl ServerForm {
+    fn read_connection_options(&self, c: &mut ServerConfig, cx: &App) -> Result<(), &'static str> {
+        if c.proxy.kind != ProxyKind::None {
+            c.proxy.host = text(&self.proxy_host, cx).trim().to_string();
+            c.proxy.username = text(&self.proxy_user, cx).trim().to_string();
+            c.proxy.password = text(&self.proxy_pass, cx);
+            c.proxy.port = text(&self.proxy_port, cx).trim().parse().unwrap_or(0);
+            if c.proxy.host.is_empty() || c.proxy.port == 0 {
+                return Err("The proxy needs a host and a port.");
+            }
+        }
+        Ok(())
+    }
+
+    fn connection_options(&self, p: &crate::ui::theme::Palette, cx: &mut Context<Self>) -> Div {
+        let this = cx.entity();
+        let kind = self.cfg.proxy.kind;
+        let proxy = {
+            let t = this.clone();
+            let options = [(ProxyKind::None, "None"), (ProxyKind::Socks5, "SOCKS5"), (ProxyKind::Http, "HTTP")];
+            segmented(
+                "proxy",
+                &options,
+                kind,
+                move |v, _, cx| {
+                    t.update(cx, |f, cx| {
+                        f.cfg.proxy.kind = v;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+        };
+        v_flex()
+            .gap(px(16.))
+            .child(
+                v_flex().gap(px(7.)).child(label("Proxy")).child(proxy).when(kind != ProxyKind::None, |d| {
+                    d.child(h_flex().gap(px(10.5)).child(field("Proxy host", mono_input(&self.proxy_host)).flex_1()).child(field("Port", mono_input(&self.proxy_port)).w(px(96.))))
+                        .child(
+                            h_flex()
+                                .gap(px(10.5))
+                                .child(field("Proxy username", Input::new(&self.proxy_user)).flex_1())
+                                .child(field("Proxy password", Input::new(&self.proxy_pass).mask_toggle()).flex_1()),
+                        )
+                        .child(hint(
+                            if kind == ProxyKind::Socks5 {
+                                "The proxy looks up the server's name, so .onion addresses work through Tor (127.0.0.1, port 9050). Link previews and uploads do not use the proxy."
+                            } else {
+                                "Uses HTTP CONNECT; the proxy looks up the server's name. Link previews and uploads do not use the proxy."
+                            },
+                            p,
+                        ))
+                }),
+            )
     }
 }
 
@@ -360,6 +434,7 @@ impl Render for ServerForm {
                 )
                 .when(open, |d| {
                     let (t1, t2) = (this.clone(), this.clone());
+                    let connection = self.connection_options(&p, cx);
                     d.child(
                         v_flex()
                             .gap(px(16.))
@@ -399,7 +474,8 @@ impl Render for ServerForm {
                                     })
                                 },
                                 &p,
-                            )),
+                            ))
+                            .child(connection),
                     )
                 })
         };

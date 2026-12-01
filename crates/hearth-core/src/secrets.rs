@@ -301,21 +301,26 @@ fn put(kc: &dyn Keychain, server: &str, kind: &str, value: &str) -> bool {
 
 /// Move a server's secrets into the keychain. Sets `in_keychain` on success.
 pub fn store(kc: &dyn Keychain, server: &mut ServerConfig) {
-    server.in_keychain = put(kc, &server.id, "password", &server.password) && put(kc, &server.id, "sasl", &server.sasl_password);
+    server.in_keychain = put(kc, &server.id, "password", &server.password)
+        && put(kc, &server.id, "sasl", &server.sasl_password)
+        && put(kc, &server.id, "proxy", &server.proxy.password);
 }
 
 /// Fill in secrets for a server loaded from disk. Returns true when secrets
 /// were found in the file and migrated, so the caller should re-save.
 pub fn load(kc: &dyn Keychain, server: &mut ServerConfig) -> bool {
-    if !server.password.is_empty() || !server.sasl_password.is_empty() {
+    if !server.password.is_empty() || !server.sasl_password.is_empty() || !server.proxy.password.is_empty() {
         store(kc, server);
         return server.in_keychain;
     }
     let password = get(kc, &server.id, "password");
     let sasl = get(kc, &server.id, "sasl");
-    if password.is_some() || sasl.is_some() {
+    // Nothing is stored for a server without a proxy, so there is nothing to look up.
+    let proxy = if server.proxy.is_none() { None } else { get(kc, &server.id, "proxy") };
+    if password.is_some() || sasl.is_some() || proxy.is_some() {
         server.password = password.unwrap_or_default();
         server.sasl_password = sasl.unwrap_or_default();
+        server.proxy.password = proxy.unwrap_or_default();
         server.in_keychain = true;
     }
     false
@@ -324,6 +329,7 @@ pub fn load(kc: &dyn Keychain, server: &mut ServerConfig) -> bool {
 pub fn forget(kc: &dyn Keychain, server: &str) {
     put(kc, server, "password", "");
     put(kc, server, "sasl", "");
+    put(kc, server, "proxy", "");
 }
 
 #[cfg(test)]

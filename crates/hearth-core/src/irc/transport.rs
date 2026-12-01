@@ -3,16 +3,19 @@
 //! Every transport is reduced to a line reader and a line writer so the
 //! protocol layer never cares how bytes travel.
 
-use anyhow::{anyhow, Context, Result};
+use crate::config::{ProxyConfig, ProxyKind, ServerConfig};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -22,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
 const MAX_LINE: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -37,6 +41,26 @@ pub struct Endpoint {
     pub websocket_path: Option<String>,
     /// PEM file with a client certificate and key to present (CertFP).
     pub client_cert: Option<String>,
+    /// Reach the server through this proxy, which also resolves its name.
+    pub proxy: Option<ProxyConfig>,
+}
+
+impl Endpoint {
+    /// Where and how to reach a server. `tls` and `port` are passed in because
+    /// an STS policy can override the configured ones; everything else, the
+    /// proxy included, is the same for every attempt.
+    pub fn for_server(s: &ServerConfig, tls: bool, port: u16) -> Endpoint {
+        let client_cert = s.client_cert.trim();
+        Endpoint {
+            host: s.host.trim().to_string(),
+            port,
+            tls,
+            accept_invalid_certs: s.accept_invalid_certs,
+            websocket_path: s.websocket.then(|| s.websocket_path.clone()),
+            client_cert: (tls && !client_cert.is_empty()).then(|| client_cert.to_string()),
+            proxy: (!s.proxy.is_none()).then(|| s.proxy.clone()),
+        }
+    }
 }
 
 pub enum LineReader {
@@ -67,12 +91,15 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
     } else {
         None
     };
-    let tcp = open_tcp(&ep.host, ep.port).await?;
+    let tcp = match &ep.proxy {
+        Some(proxy) => through_proxy(proxy, &ep.host, ep.port).await?,
+        None => open_tcp(&ep.host, ep.port).await?,
+    };
 
     let stream: BoxStream = match connector {
         Some(connector) => {
             let name = ServerName::try_from(ep.host.clone()).context("invalid TLS server name")?;
-            let tls = tokio::time::timeout(Duration::from_secs(20), connector.connect(name, tcp))
+            let tls = tokio::time::timeout(TIMEOUT, connector.connect(name, tcp))
                 .await
                 .map_err(|_| anyhow!("TLS handshake timed out"))?
                 .context("TLS handshake failed")?;
@@ -102,7 +129,7 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
 }
 
 async fn open_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host, port)))
+    let tcp = tokio::time::timeout(TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| anyhow!("timed out connecting to {host}:{port}"))?
         .with_context(|| format!("could not reach {host}:{port}"))?;
@@ -112,6 +139,131 @@ async fn open_tcp(host: &str, port: u16) -> Result<TcpStream> {
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15));
     socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive).ok();
     Ok(tcp)
+}
+
+/// A connection to `host:port` made by the proxy. The name is sent as it is
+/// and never resolved here, so the proxy sees `.onion` names and no DNS query
+/// leaves this machine.
+async fn through_proxy(proxy: &ProxyConfig, host: &str, port: u16) -> Result<TcpStream> {
+    let mut tcp = open_tcp(proxy.host.trim(), proxy.port).await.context("connecting to the proxy")?;
+    let handshake = async {
+        match proxy.kind {
+            ProxyKind::Http => http_connect(&mut tcp, proxy, host, port).await,
+            _ => socks5(&mut tcp, proxy, host, port).await,
+        }
+    };
+    tokio::time::timeout(TIMEOUT, handshake).await.map_err(|_| anyhow!("the proxy did not answer in time"))?.context("proxy")?;
+    Ok(tcp)
+}
+
+/// RFC 1928, with the username/password method of RFC 1929.
+async fn socks5(tcp: &mut TcpStream, proxy: &ProxyConfig, host: &str, port: u16) -> Result<()> {
+    let (user, pass) = (proxy.username.as_bytes(), proxy.password.as_bytes());
+    let login = !user.is_empty() || !pass.is_empty();
+    if user.len() > 255 || pass.len() > 255 {
+        bail!("the username and password may be 255 bytes at most");
+    }
+    tcp.write_all(if login { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?;
+    let mut chosen = [0u8; 2];
+    tcp.read_exact(&mut chosen).await.context("no answer")?;
+    match chosen {
+        [5, 0] => {}
+        [5, 2] if login => {
+            let mut auth = vec![1, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            tcp.write_all(&auth).await?;
+            let mut status = [0u8; 2];
+            tcp.read_exact(&mut status).await?;
+            if status[1] != 0 {
+                bail!("the username or password was rejected");
+            }
+        }
+        [5, _] => bail!("it wants a login{}", if login { " of another kind" } else { "; set a username and password" }),
+        _ => bail!("not a SOCKS5 proxy"),
+    }
+
+    let mut request = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let name = host.as_bytes();
+            if name.is_empty() || name.len() > 255 {
+                bail!("the host name is too long for SOCKS5");
+            }
+            request.push(3);
+            request.push(name.len() as u8);
+            request.extend_from_slice(name);
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    tcp.write_all(&request).await?;
+
+    let mut reply = [0u8; 4];
+    tcp.read_exact(&mut reply).await.context("no answer")?;
+    if reply[0] != 5 {
+        bail!("not a SOCKS5 proxy");
+    }
+    if reply[1] != 0 {
+        let why = match reply[1] {
+            2 => "not allowed by its rules",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "timed out",
+            _ => "it failed",
+        };
+        bail!("could not reach {host}:{port} ({why})");
+    }
+    // The address it bound: of no use, but it has to be read off the stream.
+    let rest = match reply[3] {
+        1 => 4,
+        4 => 16,
+        3 => tcp.read_u8().await? as usize,
+        _ => bail!("not a SOCKS5 proxy"),
+    };
+    let mut bound = [0u8; 257];
+    tcp.read_exact(&mut bound[..rest + 2]).await?;
+    Ok(())
+}
+
+async fn http_connect(tcp: &mut TcpStream, proxy: &ProxyConfig, host: &str, port: u16) -> Result<()> {
+    // The values go into a header block as they are.
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        bail!("invalid host name");
+    }
+    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if !proxy.username.is_empty() || !proxy.password.is_empty() {
+        let login = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", proxy.username, proxy.password));
+        request.push_str(&format!("Proxy-Authorization: Basic {login}\r\n"));
+    }
+    request.push_str("\r\n");
+    tcp.write_all(request.as_bytes()).await?;
+
+    // A byte at a time: whatever follows the blank line belongs to the server.
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 8192 {
+            bail!("its answer is too long");
+        }
+        head.push(tcp.read_u8().await.context("no answer")?);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let status = head.lines().next().unwrap_or_default();
+    match status.split(' ').nth(1) {
+        Some(code) if status.starts_with("HTTP/1.") && code.len() == 3 && code.starts_with('2') => Ok(()),
+        Some("407") => bail!("the username or password was rejected"),
+        _ => bail!("could not reach {target} ({status})"),
+    }
 }
 
 impl LineReader {
@@ -262,7 +414,6 @@ impl ServerCertVerifier for NoVerify {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
@@ -275,6 +426,7 @@ mod tests {
             accept_invalid_certs: false,
             websocket_path: None,
             client_cert: None,
+            proxy: None,
         };
         (listener, ep)
     }
@@ -538,24 +690,20 @@ mod tests {
         }
 
         fn acceptor(ask_for_client_cert: bool) -> TlsAcceptor {
+            acceptor_and_cert(ask_for_client_cert).0
+        }
+
+        pub(super) fn acceptor_and_cert(ask_for_client_cert: bool) -> (TlsAcceptor, CertificateDer<'static>) {
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
             let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap();
             let builder = if ask_for_client_cert { builder.with_client_cert_verifier(Arc::new(AnyClient(provider))) } else { builder.with_no_client_auth() };
             let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-            TlsAcceptor::from(Arc::new(builder.with_single_cert(vec![cert.der().clone()], key).unwrap()))
+            (TlsAcceptor::from(Arc::new(builder.with_single_cert(vec![cert.der().clone()], key).unwrap())), cert.der().clone())
         }
 
-        async fn tls_listen() -> (TcpListener, Endpoint) {
-            let (listener, mut ep) = listen().await;
-            ep.tls = true;
-            (listener, ep)
-        }
-
-        #[tokio::test]
-        async fn accept_invalid_certs_controls_certificate_verification() {
-            let (listener, mut ep) = tls_listen().await;
-            let acceptor = acceptor(false);
+        /// Greets every TLS client that completes a handshake.
+        fn greet(listener: TcpListener, acceptor: TlsAcceptor) {
             tokio::spawn(async move {
                 loop {
                     let Ok((sock, _)) = listener.accept().await else { return };
@@ -568,6 +716,38 @@ mod tests {
                     });
                 }
             });
+        }
+
+        #[tokio::test]
+        async fn tls_runs_through_a_socks5_proxy_to_a_name_only_the_proxy_can_resolve() {
+            let (proxy, mut ep) = tls_listen().await;
+            let acceptor = acceptor(false);
+            ep.proxy = Some(ProxyConfig { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: ep.port, ..Default::default() });
+            ep.host = "hearthexamplehiddenservice.onion".into();
+            ep.port = 6697;
+            ep.accept_invalid_certs = true;
+            let server = tokio::spawn(async move {
+                let (sock, target, _) = proxy::socks5_accept(&proxy, 0).await;
+                let mut tls = acceptor.accept(sock).await.unwrap();
+                tls.write_all(b":srv NOTICE * :hello\r\n").await.unwrap();
+                tls.shutdown().await.unwrap();
+                target
+            });
+            let (mut reader, _writer) = connect(&ep).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some(":srv NOTICE * :hello"));
+            assert_eq!(server.await.unwrap(), "hearthexamplehiddenservice.onion:6697");
+        }
+
+        async fn tls_listen() -> (TcpListener, Endpoint) {
+            let (listener, mut ep) = listen().await;
+            ep.tls = true;
+            (listener, ep)
+        }
+
+        #[tokio::test]
+        async fn accept_invalid_certs_controls_certificate_verification() {
+            let (listener, mut ep) = tls_listen().await;
+            greet(listener, acceptor(false));
             let err = connect(&ep).await.err().expect("a self-signed certificate is not trusted");
             assert!(format!("{err:#}").contains("TLS handshake failed"), "{err:#}");
             ep.accept_invalid_certs = true;
@@ -600,6 +780,170 @@ mod tests {
             let err = connect(&ep).await.err().expect("no such file");
             assert!(format!("{err:#}").contains("could not read client certificate"), "{err:#}");
             assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "nothing connected");
+        }
+    }
+
+    pub(super) mod proxy {
+        use super::*;
+
+        /// Play a SOCKS5 proxy for one connection, answering the request with
+        /// `reply` (0 grants it). The target is `host:port`, where a host that
+        /// arrived as an address rather than a name is marked `ip:`.
+        pub async fn socks5_accept(listener: &TcpListener, reply: u8) -> (TcpStream, String, Option<(String, String)>) {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 5);
+            let mut methods = vec![0u8; head[1] as usize];
+            sock.read_exact(&mut methods).await.unwrap();
+            let login = if methods.contains(&2) {
+                sock.write_all(&[5, 2]).await.unwrap();
+                assert_eq!(sock.read_u8().await.unwrap(), 1);
+                let mut read = async || {
+                    let mut text = vec![0u8; sock.read_u8().await.unwrap() as usize];
+                    sock.read_exact(&mut text).await.unwrap();
+                    String::from_utf8(text).unwrap()
+                };
+                let login = (read().await, read().await);
+                let ok = login.1 != "wrong";
+                sock.write_all(&[1, if ok { 0 } else { 1 }]).await.unwrap();
+                Some(login)
+            } else {
+                sock.write_all(&[5, 0]).await.unwrap();
+                None
+            };
+            let mut request = [0u8; 4];
+            if sock.read_exact(&mut request).await.is_err() {
+                return (sock, String::new(), login);
+            }
+            assert_eq!(request[..3], [5, 1, 0]);
+            let host = match request[3] {
+                3 => {
+                    let mut name = vec![0u8; sock.read_u8().await.unwrap() as usize];
+                    sock.read_exact(&mut name).await.unwrap();
+                    String::from_utf8(name).unwrap()
+                }
+                1 => {
+                    let mut ip = [0u8; 4];
+                    sock.read_exact(&mut ip).await.unwrap();
+                    format!("ip:{}", std::net::Ipv4Addr::from(ip))
+                }
+                other => panic!("address type {other}"),
+            };
+            let port = sock.read_u16().await.unwrap();
+            // Answer with a bound name, the longest form there is to skip.
+            sock.write_all(&[5, reply, 0, 3, 5, b'b', b'o', b'u', b'n', b'd', 0, 0]).await.unwrap();
+            (sock, format!("{host}:{port}"), login)
+        }
+
+        fn via(kind: ProxyKind, listener: &TcpListener, ep: &mut Endpoint) {
+            ep.proxy = Some(ProxyConfig { kind, host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), ..Default::default() });
+        }
+
+        #[tokio::test]
+        async fn socks5_sends_the_name_unresolved_and_logs_in_when_asked() {
+            let (listener, mut ep) = listen().await;
+            via(ProxyKind::Socks5, &listener, &mut ep);
+            ep.host = "irc.hearth.invalid".into();
+            ep.port = 6667;
+            let server = tokio::spawn(async move {
+                let (mut sock, target, login) = socks5_accept(&listener, 0).await;
+                sock.write_all(b"PING a\r\n").await.unwrap();
+                let (mut again, literal, with_login) = socks5_accept(&listener, 0).await;
+                again.write_all(b"PING b\r\n").await.unwrap();
+                (target, login, literal, with_login)
+            });
+            let (mut reader, _writer) = connect(&ep).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some("PING a"));
+
+            ep.host = "192.0.2.7".into();
+            let proxy = ep.proxy.as_mut().unwrap();
+            (proxy.username, proxy.password) = ("ember".into(), "s3cret".into());
+            let (mut reader, _writer) = connect(&ep).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some("PING b"));
+
+            let (target, login, literal, with_login) = server.await.unwrap();
+            assert_eq!((target.as_str(), login), ("irc.hearth.invalid:6667", None));
+            assert_eq!((literal.as_str(), with_login), ("ip:192.0.2.7:6667", Some(("ember".to_string(), "s3cret".to_string()))));
+        }
+
+        #[tokio::test]
+        async fn socks5_failures_say_what_went_wrong() {
+            let (listener, mut ep) = listen().await;
+            via(ProxyKind::Socks5, &listener, &mut ep);
+            ep.host = "irc.hearth.invalid".into();
+            ep.proxy.as_mut().unwrap().password = "wrong".into();
+            let server = tokio::spawn(async move {
+                socks5_accept(&listener, 0).await;
+                socks5_accept(&listener, 5).await;
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
+            });
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert_eq!(err, "proxy: the username or password was rejected");
+            assert!(!err.contains("wrong"));
+            ep.proxy.as_mut().unwrap().password.clear();
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert_eq!(err, format!("proxy: could not reach irc.hearth.invalid:{} (connection refused)", ep.port));
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert_eq!(err, "proxy: not a SOCKS5 proxy");
+            server.await.unwrap();
+            // And a proxy that is not there is named as the proxy.
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert!(err.starts_with("connecting to the proxy: could not reach 127.0.0.1:"), "{err}");
+        }
+
+        /// Play an HTTP proxy for one connection: the request head, answered with `status`.
+        async fn http_accept(listener: &TcpListener, status: &str) -> (TcpStream, String) {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(sock.read_u8().await.unwrap());
+            }
+            sock.write_all(format!("HTTP/1.1 {status}\r\nProxy-Agent: test\r\n\r\n").as_bytes()).await.unwrap();
+            (sock, String::from_utf8(head).unwrap())
+        }
+
+        #[tokio::test]
+        async fn a_websocket_runs_through_an_http_connect_proxy() {
+            let (listener, mut ep) = listen().await;
+            via(ProxyKind::Http, &listener, &mut ep);
+            ep.host = "irc.hearth.invalid".into();
+            ep.port = 8080;
+            ep.websocket_path = Some("/irc".into());
+            let proxy = ep.proxy.as_mut().unwrap();
+            (proxy.username, proxy.password) = ("ember".into(), "s3cret".into());
+            let server = tokio::spawn(async move {
+                let (sock, head) = http_accept(&listener, "200 Connection established").await;
+                #[allow(clippy::result_large_err)]
+                let pick = |_: &Request, mut resp: Response| {
+                    resp.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("text.ircv3.net"));
+                    Ok(resp)
+                };
+                let mut ws = tokio_tungstenite::accept_hdr_async(sock, pick).await.unwrap();
+                ws.send(WsMessage::text("PING a")).await.unwrap();
+                let (_, refused) = http_accept(&listener, "403 Forbidden").await;
+                let (_, unauthorized) = http_accept(&listener, "407 Proxy Authentication Required").await;
+                (head, refused, unauthorized)
+            });
+            let (mut reader, _writer) = connect(&ep).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some("PING a"));
+
+            ep.proxy.as_mut().unwrap().username.clear();
+            ep.proxy.as_mut().unwrap().password.clear();
+            ep.host = "2001:db8::1".into();
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert_eq!(err, "proxy: could not reach [2001:db8::1]:8080 (HTTP/1.1 403 Forbidden)");
+            let err = format!("{:#}", connect(&ep).await.err().unwrap());
+            assert_eq!(err, "proxy: the username or password was rejected");
+
+            let (head, refused, _) = server.await.unwrap();
+            // "ember:s3cret"
+            assert_eq!(
+                head,
+                "CONNECT irc.hearth.invalid:8080 HTTP/1.1\r\nHost: irc.hearth.invalid:8080\r\nProxy-Authorization: Basic ZW1iZXI6czNjcmV0\r\n\r\n"
+            );
+            assert_eq!(refused, "CONNECT [2001:db8::1]:8080 HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n");
         }
     }
 
