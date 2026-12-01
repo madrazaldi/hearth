@@ -168,11 +168,13 @@ pub struct BrowserState {
     pub sort: ChannelSort,
     /// Largest, last or Z to A first. Users start descending (the busiest channels first), the others ascending.
     pub descending: bool,
+    /// The row Up and Down move and Enter joins.
+    pub selected: usize,
 }
 
 impl Default for BrowserState {
     fn default() -> Self {
-        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true }
+        BrowserState { query: String::new(), sort: ChannelSort::Users, descending: true, selected: 0 }
     }
 }
 
@@ -287,6 +289,7 @@ impl App {
 
     pub fn browser_set_query(&mut self, q: &str) {
         self.browser.query = q.to_string();
+        self.browser.selected = 0;
         self.env.touch();
     }
 
@@ -298,7 +301,25 @@ impl App {
             self.browser.sort = sort;
             self.browser.descending = sort == ChannelSort::Users;
         }
+        self.browser.selected = 0;
         self.env.touch();
+    }
+
+    /// Move the browser's highlighted row (Up and Down), stopping at the ends.
+    pub fn browser_move(&mut self, delta: i32) {
+        let n = self.browser_view().map_or(0, |v| v.items.len());
+        if n == 0 {
+            return;
+        }
+        self.browser.selected = (self.browser.selected as i64 + delta as i64).clamp(0, n as i64 - 1) as usize;
+        self.env.touch();
+    }
+
+    /// Enter: join (or open) the highlighted channel. False if there is none.
+    pub fn browser_join_selected(&mut self) -> bool {
+        let Some(name) = self.browser_view().and_then(|v| v.items.get(self.browser.selected).map(|c| c.name.clone())) else { return false };
+        self.browser_join(&name);
+        true
     }
 
     /// Join (or open) a channel from the browser and close it.

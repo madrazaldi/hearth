@@ -423,3 +423,29 @@ fn the_composer_warns_when_a_line_will_be_split_and_sends_it_as_before() {
     app.composer_set_text(&id, &format!("{long}\nsecond"));
     assert_eq!(app.composer_split_count(&id), None);
 }
+
+// ── Channel browser ───────────────────────────────────────────
+
+#[test]
+fn the_channel_browser_moves_with_up_and_down_and_joins_on_enter() {
+    let mut app = setup(&[], &[]);
+    feed(&mut app, &[":srv 321 me Channel :Users Name", ":srv 322 me #big 50 :", ":srv 322 me #mid 10 :", ":srv 322 me #small 2 :", ":srv 323 me :End"]);
+    app.browse_channels(CONN);
+    sent(&mut app);
+    app.browser_move(1);
+    app.browser_move(1);
+    app.browser_move(1);
+    assert_eq!(app.browser.selected, 2, "stops at the last row");
+    app.browser_move(-1);
+    assert!(app.browser_join_selected());
+    assert_eq!(sent(&mut app), ["JOIN #mid"]);
+    assert!(app.browser_conn.is_none(), "the browser closes");
+
+    // A new filter starts from the top.
+    app.browse_channels(CONN);
+    app.browser_move(2);
+    app.browser_set_query("s");
+    assert_eq!(app.browser.selected, 0);
+    assert!(app.browser_join_selected());
+    assert_eq!(sent(&mut app).last().map(String::as_str), Some("JOIN #small"));
+}

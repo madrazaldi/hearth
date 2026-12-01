@@ -1242,6 +1242,7 @@ impl App {
 
     pub(crate) fn browse_channels_in(&mut self, conn: &mut Conn) {
         self.browser_conn = Some(conn.id.clone());
+        self.browser.selected = 0;
         let now = self.now();
         let stale = match &conn.channel_list {
             None => true,

@@ -626,3 +626,27 @@ fn the_primary_b_i_and_u_put_formatting_codes_around_the_selection() {
     advance(&mut cx, window, 100);
     assert_eq!(draft(&cx, &id), "\x02hi\x02\x1fx\x1f");
 }
+
+#[test]
+fn the_channel_browser_moves_with_the_arrows_and_joins_on_enter() {
+    use hearth_model::mock::View;
+    let (mut cx, window, _, _) = open_with(MockOptions { view: Some(View::Channels), ..MockOptions::default() });
+    let pick = |cx: &TestAppContext| {
+        cx.update(|app| {
+            let a = &host(app).app;
+            a.browser_view().and_then(|v| v.items.get(a.browser.selected).map(|c| c.name.clone()))
+        })
+    };
+    let first = pick(&cx).expect("the mock lists channels");
+    cx.simulate_keystrokes(window, "down");
+    advance(&mut cx, window, 100);
+    let second = pick(&cx).unwrap();
+    assert_ne!(second, first);
+    cx.simulate_keystrokes(window, "down up");
+    advance(&mut cx, window, 100);
+    assert_eq!(pick(&cx), Some(second.clone()), "down then up: back on the second row");
+    cx.simulate_keystrokes(window, "enter");
+    advance(&mut cx, window, 1000);
+    assert!(cx.update(|app| host(app).app.browser_conn.is_none()), "Enter closes the browser");
+    // Which channel it joins is the model's part (tests/channel_ux.rs); the mock does not answer the JOIN.
+}
