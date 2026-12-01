@@ -452,3 +452,26 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     let after = cx.update_window(window, |_, w, cx| TextSelection::selected_text(w, cx)).unwrap();
     assert_eq!(after, "", "a click clears the selection without starting one");
 }
+
+#[test]
+fn clicking_a_notification_opens_the_buffer_it_was_about() {
+    use hearth_model::Effect;
+    use hearth_model::effect::NotifyTarget;
+    let (mut cx, window, _) = open();
+    let active = |cx: &mut TestAppContext| cx.update(|app| host(app).app.active().cloned());
+    let before = active(&mut cx).unwrap();
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != before && !b.is_server()).expect("another buffer"));
+    cx.update(|app| {
+        hearth(app).update(app, |h, cx| {
+            let target = NotifyTarget { buf: other.clone(), time: h.app.now(), msgid: None };
+            h.emit(Effect::Notify { title: "ann".into(), body: "hi".into(), target: Some(target) }, cx);
+            h.emit(Effect::Notify { title: "server".into(), body: "no target".into(), target: None }, cx);
+            // The second notification has no target: clicking it changes nothing.
+            h.notification_clicked(h.last_notification_tag(), cx);
+        })
+    });
+    assert_eq!(active(&mut cx), Some(before));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.notification_clicked(h.last_notification_tag() - 1, cx)));
+    assert_eq!(active(&mut cx), Some(other));
+    draw(&mut cx, window);
+}

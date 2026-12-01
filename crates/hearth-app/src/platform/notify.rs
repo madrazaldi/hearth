@@ -11,22 +11,32 @@ pub(super) fn set_commands(commands: Commands) {
     let _ = COMMANDS.set(commands);
 }
 
+/// The identifier a notification is posted under; its click comes back with it.
+pub(super) fn id(tag: u64) -> String {
+    format!("hearth-{tag}")
+}
+
+pub(super) fn parse_id(id: &str) -> Option<u64> {
+    id.strip_prefix("hearth-")?.parse().ok()
+}
+
 #[cfg(target_os = "macos")]
-pub(super) fn send(title: &str, body: &str) {
-    super::mac::notify(title, body);
+pub(super) fn send(title: &str, body: &str, tag: u64) {
+    super::mac::notify(title, body, tag);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn send(title: &str, body: &str) {
+pub(super) fn send(title: &str, body: &str, tag: u64) {
     let (title, body) = (title.to_owned(), body.to_owned());
-    let spawned = std::thread::Builder::new().name("hearth-notify".into()).spawn(move || show(&title, &body));
+    let spawned = std::thread::Builder::new().name("hearth-notify".into()).spawn(move || show(&title, &body, tag));
     if let Err(e) = spawned {
         log::warn!("could not post a notification: {e}");
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn show(title: &str, body: &str) {
+#[cfg_attr(windows, allow(unused_variables))]
+fn show(title: &str, body: &str, tag: u64) {
     let mut notification = notify_rust::Notification::new();
     notification.appname(super::APP_NAME).summary(title).body(body);
 
@@ -50,7 +60,7 @@ fn show(title: &str, body: &str) {
                 if action == "default"
                     && let Some(commands) = COMMANDS.get()
                 {
-                    let _ = commands.try_send(super::Command::Show);
+                    let _ = commands.try_send(super::Command::Clicked(tag));
                 }
             }),
             Ok(_) => {}
@@ -61,5 +71,17 @@ fn show(title: &str, body: &str) {
     #[cfg(windows)]
     if let Err(e) = notification.show() {
         log::warn!("could not post a notification: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_finds_its_tag_in_the_id() {
+        assert_eq!(parse_id(&id(42)), Some(42));
+        assert_eq!(parse_id("someone-else-42"), None);
+        assert_eq!(parse_id("hearth-x"), None);
     }
 }

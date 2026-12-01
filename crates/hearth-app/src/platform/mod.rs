@@ -44,6 +44,9 @@ pub type ShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// engine's tokio runtime, e.g. `Arc::new(move |max| core.shutdown_gracefully(max))`.
 pub type ShutdownHook = Arc<dyn Fn(Duration) -> ShutdownFuture + Send + Sync>;
 
+/// Called with a clicked notification's tag.
+pub type NotificationClick = Rc<dyn Fn(u64, &mut App)>;
+
 pub struct Config {
     /// Opens the main window (and calls `attach_window` on it). Used when the
     /// window was closed to the tray, and when the Dock icon is clicked with
@@ -52,6 +55,8 @@ pub struct Config {
     pub shutdown: ShutdownHook,
     /// The `closeToTray` setting at startup; keep it current with `set_close_to_tray`.
     pub close_to_tray: bool,
+    /// A notification posted with this tag (see `notify`) was clicked; the window is already shown.
+    pub on_notification_click: NotificationClick,
 }
 
 /// What the tray menu and notification clicks ask of the app. They come from
@@ -59,12 +64,15 @@ pub struct Config {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Command {
     Show,
+    /// A notification was clicked; carries the tag it was posted with.
+    Clicked(u64),
     Quit,
 }
 pub(crate) type Commands = async_channel::Sender<Command>;
 
 struct State {
     open_main_window: Rc<dyn Fn(&mut App)>,
+    on_notification_click: NotificationClick,
     shutdown: ShutdownHook,
     close_to_tray: bool,
     /// Windows and Linux cannot hide a GPUI window, so closing to the tray
@@ -89,6 +97,7 @@ pub fn init(cx: &mut App, config: Config) {
 
     cx.set_global(State {
         open_main_window: config.open_main_window,
+        on_notification_click: config.on_notification_click,
         shutdown: config.shutdown,
         close_to_tray: config.close_to_tray,
         in_tray: false,
@@ -124,6 +133,11 @@ pub fn init(cx: &mut App, config: Config) {
         while let Ok(command) = rx.recv().await {
             cx.update(|cx| match command {
                 Command::Show => show_main_window(cx),
+                Command::Clicked(tag) => {
+                    show_main_window(cx);
+                    let hook = cx.global::<State>().on_notification_click.clone();
+                    hook(tag, cx);
+                }
                 Command::Quit => quit(cx),
             });
         }
@@ -231,9 +245,10 @@ pub fn set_badge(cx: &mut App, count: u32) {
     }
 }
 
-/// A system notification. Any thread.
-pub fn notify(title: &str, body: &str) {
-    notify::send(title, body);
+/// A system notification. Any thread. Clicking it calls `Config::on_notification_click` with
+/// `tag` where the platform reports clicks (macOS app bundles, Linux), and only shows the window elsewhere.
+pub fn notify(title: &str, body: &str, tag: u64) {
+    notify::send(title, body, tag);
 }
 
 /// Opens a link from a chat message, if it is a web, mail or phone link.

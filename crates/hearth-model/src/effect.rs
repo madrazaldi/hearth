@@ -3,6 +3,7 @@
 //! `hearth_core::Core` (or the OS), and feeds the answers of requests back
 //! with [`App::resolve`](crate::App::resolve).
 
+use crate::buffer::BufId;
 use crate::types::{ServerConfig, Settings};
 use hearth_core::certs::CertInfo;
 use hearth_core::export::ExportFormat;
@@ -43,6 +44,14 @@ impl HistoryKind {
     }
 }
 
+/// The message a notification is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyTarget {
+    pub buf: BufId,
+    pub time: i64,
+    pub msgid: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Effect {
     // ── Commands: nothing to report back ──────────────────────
@@ -66,8 +75,8 @@ pub enum Effect {
     SaveBuffers { conn: String, buffers: Vec<SavedBuffer> },
 
     // ── Host (OS) integration ────────────────────────────────
-    /// Show a system notification.
-    Notify { title: String, body: String },
+    /// Show a system notification. Clicking it should call `App::jump_to` on `target`.
+    Notify { title: String, body: String, target: Option<NotifyTarget> },
     /// Set the dock/taskbar badge to the number of mentions waiting.
     SetBadge { count: u32 },
     /// Open a link in the user's browser.

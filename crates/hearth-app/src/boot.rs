@@ -83,7 +83,11 @@ pub fn run() {
     let mut boot = Some(boot);
     app.run(move |cx| {
         init_ui(cx);
-        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray });
+        let on_notification_click = Rc::new(|tag, cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.notification_clicked(tag, cx));
+        });
+        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray, on_notification_click });
         ui::keys::init(cx);
         if let Some(boot) = boot.take() {
             Hearth::install(boot, true, cx);

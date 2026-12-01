@@ -12,7 +12,6 @@ use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
     UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn set_dock_badge(label: Option<&str>) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -75,8 +74,10 @@ define_class!(
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
-        fn did_receive(&self, _center: &UNUserNotificationCenter, _response: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
-            let _ = self.ivars().commands.try_send(Command::Show);
+        fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
+            let id = response.notification().request().identifier().to_string();
+            let command = super::notify::parse_id(&id).map_or(Command::Show, Command::Clicked);
+            let _ = self.ivars().commands.try_send(command);
             done.call(());
         }
     }
@@ -94,7 +95,7 @@ pub struct Notifier {
     _delegate: Retained<Delegate>,
 }
 
-/// Asks for permission and routes notification clicks to `Command::Show`.
+/// Asks for permission and routes notification clicks to `Command::Clicked`.
 /// `None` outside an app bundle, where `notify` falls back to AppleScript.
 pub fn init_notifications(commands: Commands) -> Option<Notifier> {
     if !bundled() {
@@ -114,16 +115,15 @@ pub fn init_notifications(commands: Commands) -> Option<Notifier> {
     Some(Notifier { _delegate: delegate })
 }
 
-pub fn notify(title: &str, body: &str) {
+pub fn notify(title: &str, body: &str, tag: u64) {
     if !bundled() {
         return script_notification(title, body);
     }
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
     content.setSound(Some(&UNNotificationSound::defaultSound()));
-    let id = NSString::from_str(&format!("hearth-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let id = NSString::from_str(&super::notify::id(tag));
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
     UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, None);
 }
