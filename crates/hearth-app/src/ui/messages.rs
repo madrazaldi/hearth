@@ -410,7 +410,7 @@ fn row_sig(item: &Item, buf: &BufferId, st: &MessageSettings, cx: &App) -> u64 {
                         match h.app.preview(&url) {
                             PreviewState::Ready(p) => {
                                 let key = format!("p:{url}");
-                                let ready = p.image.as_deref().is_some_and(|d| h.images.get(&key, d).is_some());
+                                let ready = h.images.settled(&key) && (!p.animated || h.images.settled(&format!("still:{key}")));
                                 (1u8, &p.kind, p.image.is_some(), ready, p.width, p.height, p.animated, &p.title, &p.description, &p.site).hash(&mut s);
                             }
                             PreviewState::Loading | PreviewState::NotLoaded => 2u8.hash(&mut s),
@@ -439,15 +439,45 @@ struct RowData {
 
 /// A link preview as the row draws it.
 enum PreviewView {
-    Page { url: String, site: Option<String>, title: Option<String>, description: Option<String>, image: Option<ImageView> },
-    Image { url: String, image: ImageView, nsfw: bool },
-    File { url: String, name: String, kind: String },
+    Page {
+        url: String,
+        site: Option<String>,
+        title: Option<String>,
+        description: Option<String>,
+        image: Option<Pict>,
+    },
+    Image {
+        url: String,
+        image: ImageView,
+        nsfw: bool,
+    },
+    /// An inline image still being decoded, at the size it will take.
+    Pending {
+        width: f32,
+        height: f32,
+    },
+    File {
+        url: String,
+        name: String,
+        kind: String,
+    },
 }
 
-fn image_of(h: &crate::host::Hearth, key: &str, data: &str, w: Option<u32>, hgt: Option<u32>, animated: bool) -> Option<ImageView> {
-    let src = h.images.get(key, data)?;
+/// A picture, or the box it will fill once decoded.
+enum Pict {
+    Ready(ImageView),
+    Pending,
+}
+
+/// `None` when the data does not decode.
+fn image_of(h: &crate::host::Hearth, key: &str, data: &str, w: Option<u32>, hgt: Option<u32>, animated: bool) -> Option<Pict> {
+    let Some(src) = h.images.get(key, data) else { return (!h.images.settled(key)).then_some(Pict::Pending) };
     let still = animated.then(|| h.images.still(key, data)).flatten();
-    Some(ImageView { src, animated, still, width: w.unwrap_or(0) as f32, height: hgt.unwrap_or(0) as f32 })
+    // Wait for the resting frame rather than play the animation meanwhile.
+    if animated && still.is_none() && !h.images.settled(&format!("still:{key}")) {
+        return Some(Pict::Pending);
+    }
+    Some(Pict::Ready(ImageView { src, animated, still, width: w.unwrap_or(0) as f32, height: hgt.unwrap_or(0) as f32 }))
 }
 
 fn preview_of(h: &crate::host::Hearth, url: &str, st: &MessageSettings, nsfw: bool) -> Option<PreviewView> {
@@ -461,10 +491,10 @@ fn preview_of(h: &crate::host::Hearth, url: &str, st: &MessageSettings, nsfw: bo
     };
     let key = format!("p:{url}");
     match p.kind.as_str() {
-        "image" if st.inline_images && p.image.is_some() => {
-            let image = image_of(h, &key, p.image.as_deref()?, p.width, p.height, p.animated)?;
-            Some(PreviewView::Image { url: url.to_string(), image, nsfw })
-        }
+        "image" if st.inline_images && p.image.is_some() => match image_of(h, &key, p.image.as_deref()?, p.width, p.height, p.animated)? {
+            Pict::Ready(image) => Some(PreviewView::Image { url: url.to_string(), image, nsfw }),
+            Pict::Pending => Some(PreviewView::Pending { width: p.width.unwrap_or(0) as f32, height: p.height.unwrap_or(0) as f32 }),
+        },
         "image" | "media" => Some(PreviewView::File { url: url.to_string(), name: media::file_name(url), kind: media_label(&p) }),
         "page" => Some(PreviewView::Page {
             url: url.to_string(),
@@ -934,7 +964,10 @@ fn preview_el(pv: &PreviewView, line_id: u64, revealed: bool, c: &RowCtx, p: &Pa
                         .children(title.clone().map(|t| div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.foreground).child(t)))
                         .children(description.clone().map(|t| div().text_size(px(12.5)).text_color(p.muted_foreground).line_clamp(3).child(t))),
                 )
-                .children(image.as_ref().map(|im| image_box(im, 88., 88., 8.)))
+                .children(image.as_ref().map(|im| match im {
+                    Pict::Ready(im) => image_box(im, 88., 88., 8.),
+                    Pict::Pending => placeholder(88., 88., 8., p),
+                }))
                 .into_any_element()
         }
         PreviewView::Image { url, image, nsfw } => {
@@ -1004,6 +1037,10 @@ fn preview_el(pv: &PreviewView, line_id: u64, revealed: bool, c: &RowCtx, p: &Pa
                 })
                 .into_any_element()
         }
+        PreviewView::Pending { width, height } => {
+            let (w, h) = fit(*width, *height, THUMB_W, THUMB_H);
+            div().mt(px(6.)).mb(px(4.)).child(placeholder(w, h, 10., p)).into_any_element()
+        }
         PreviewView::File { url, name, kind } => {
             let url = url.clone();
             h_flex()
@@ -1055,6 +1092,11 @@ pub fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 pub fn thumb(im: &ImageView) -> (f32, f32) {
     let b = fit_box(im.width as u32, im.height as u32);
     (b.width as f32, b.height as f32)
+}
+
+/// The box a picture takes while it is decoded.
+fn placeholder(w: f32, h: f32, radius: f32, p: &Palette) -> AnyElement {
+    div().w(px(w)).h(px(h)).rounded(px(radius)).bg(p.muted).into_any_element()
 }
 
 /// A loaded picture, cropped to fill its box.
