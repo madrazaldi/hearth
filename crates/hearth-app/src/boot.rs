@@ -149,6 +149,7 @@ pub fn open_main_window(cx: &mut App) {
     } else {
         WindowBounds::centered(size(px(1280.), px(800.)), cx)
     };
+    let title = if cx.has_global::<host::HearthHandle>() { host::host(cx).window_title() } else { platform::APP_NAME.to_string() };
     let options = WindowOptions {
         window_bounds: Some(bounds),
         window_min_size: Some(size(px(720.), px(480.))),
@@ -156,7 +157,7 @@ pub fn open_main_window(cx: &mut App) {
         show: !hidden,
         // The desktop file's name, so Linux groups the window under the installed icon.
         app_id: Some(platform::DESKTOP_ID.into()),
-        titlebar: Some(TitlebarOptions { title: Some("Hearth".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
+        titlebar: Some(TitlebarOptions { title: Some(title.into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {

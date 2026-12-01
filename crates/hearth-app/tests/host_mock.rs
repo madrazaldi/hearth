@@ -475,3 +475,17 @@ fn clicking_a_notification_opens_the_buffer_it_was_about() {
     assert_eq!(active(&mut cx), Some(other));
     draw(&mut cx, window);
 }
+
+#[test]
+fn the_window_title_follows_the_open_buffer() {
+    let (mut cx, window, id) = open();
+    let title = |cx: &mut TestAppContext| gpui_kit::VisualTestContext::from_window(window, cx).window_title().unwrap_or_default();
+    let expected = cx.update(|app| host(app).app.window_title());
+    assert!(expected.contains(&cx.update(|app| host(app).app.buffer(&id).unwrap().name.clone())), "{expected}");
+    assert_eq!(title(&mut cx), expected);
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != id && !b.is_server()).unwrap());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open(&other))));
+    cx.run_until_parked();
+    let name = cx.update(|app| host(app).app.buffer(&other).unwrap().name.clone());
+    assert!(title(&mut cx).contains(&name), "{} should name {name}", title(&mut cx));
+}

@@ -51,6 +51,8 @@ pub struct Hearth {
     /// What recent notifications were about, by the tag they were posted with.
     notified: VecDeque<(u64, NotifyTarget)>,
     next_tag: u64,
+    /// The window title last set.
+    title: String,
     _on_wake: Subscription,
 }
 
@@ -176,6 +178,7 @@ impl Hearth {
             remember,
             notified: VecDeque::new(),
             next_tag: 0,
+            title: String::new(),
             _on_wake: on_wake,
         };
         if let Some(rx) = events {
@@ -288,6 +291,7 @@ impl Hearth {
         if rev != self.last_rev {
             self.last_rev = rev;
             self.settings_changed(cx);
+            self.update_title(cx);
             cx.notify();
         }
         self.schedule(cx);
@@ -301,6 +305,26 @@ impl Hearth {
                 crate::platform::set_close_to_tray(cx, on);
             }
         }
+    }
+
+    /// Keep the window title on the open buffer and the mention count. Deferred, since this
+    /// can run inside a window's own update.
+    fn update_title(&mut self, cx: &mut Context<Self>) {
+        let title = self.app.window_title();
+        if title == self.title {
+            return;
+        }
+        self.title = title.clone();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                window.update(cx, |_, window, _| window.set_window_title(&title)).ok();
+            }
+        });
+    }
+
+    /// The title a newly opened window should start with.
+    pub fn window_title(&self) -> String {
+        self.app.window_title()
     }
 
     /// Sleep until the model (or the scripted backend) next has work.
