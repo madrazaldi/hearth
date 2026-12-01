@@ -278,6 +278,7 @@ fn buffer_row(b: &BufferRow, ix: usize, view: &SidebarView, dispatch: &Dispatch,
                 .ghost()
                 .xsmall()
                 .icon(icon("ellipsis", 14., p.muted_foreground))
+                .accessibility_label("More actions")
                 .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level, pinned }, &dispatch, w, cx)),
         )
     };
