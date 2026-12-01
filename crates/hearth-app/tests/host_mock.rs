@@ -482,6 +482,37 @@ fn the_member_list_follows_the_find_text_not_the_fields_cursor() {
     assert_eq!(cx.update(|app| chat.read(app).rebuilds().members), built + 2, "and the rows were narrowed for each key");
 }
 
+#[test]
+fn the_channel_browsers_sort_buttons_reverse_on_a_second_click() {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use hearth_model::mock::View;
+    use hearth_model::panels::ChannelSort;
+    let (mut cx, window, _, _) = open_with(MockOptions { view: Some(View::Channels), ..MockOptions::default() });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let mut click = |cx: &mut TestAppContext, x: f32| {
+        let position = point(px(x), px(164.));
+        vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+        vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1 });
+        advance(cx, window, 100);
+    };
+    let state = |cx: &TestAppContext| {
+        cx.update(|app| {
+            let a = &host(app).app;
+            let first = a.browser_view().and_then(|v| v.items.first().map(|c| c.name.clone())).unwrap_or_default();
+            (a.browser.sort, a.browser.descending, first)
+        })
+    };
+    // The buttons sit right of the filter field: "Most users", then "Name".
+    let (users, name) = (856., 929.);
+    assert_eq!(state(&cx), (ChannelSort::Users, true, "#libera".into()));
+    click(&mut cx, users);
+    assert_eq!(state(&cx), (ChannelSort::Users, false, "#hearth".into()), "the button already chosen turns the order round");
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, false, "#hearth".into()));
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, true, "#rust".into()));
+}
+
 /// Typing in `#stress` (10k lines, 5k members) should cost the same as typing anywhere:
 /// run with `cargo test -p hearth-app --test host_mock stress_typing -- --ignored --nocapture`.
 #[test]

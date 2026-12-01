@@ -3,6 +3,7 @@
 
 use crate::buffer::{collate, MAX_LINES, TRIM_TO};
 use crate::irc::iso_time;
+use crate::panels::ChannelSort;
 use crate::testing::*;
 use crate::types::{ConnStatus, IrcEvent, IrcMessage, Line, LineType, SearchHit, ServerConfig, Source};
 use crate::App;
@@ -267,4 +268,58 @@ fn search_suggestions_list_each_name_once_recent_speakers_first() {
     assert_eq!(unique.len(), 8);
     app.search_set_query("x from:user_4");
     assert!(app.search_suggestions().is_empty(), "nothing to offer once the only match is typed out");
+}
+
+// ── Channel browser ───────────────────────────────────────────
+
+#[test]
+fn the_channel_browser_is_filtered_and_sorted_once_until_something_changes() {
+    let mut app = big(0, 0);
+    let list = [":srv 321 me Channel :Users Name", ":srv 322 me #b 3 :zebra talk", ":srv 322 me #A 12 :Apple pie", ":srv 322 me #c 12 :", ":srv 323 me :End"];
+    feed(&mut app, &list);
+    app.browse_channels(CONN);
+    let names = |app: &App| app.browser_view().unwrap().items.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&app), ["#A", "#c", "#b"]);
+    let built = app.browser_builds();
+    // Frames, keystrokes elsewhere and unrelated traffic leave it alone.
+    let id = id_of(&app, "#big");
+    app.composer_edit(&id, "hi", 2);
+    feed(&mut app, &[":x!u@h PRIVMSG #big :hello"]);
+    for _ in 0..50 {
+        assert_eq!(names(&app), ["#A", "#c", "#b"]);
+    }
+    assert_eq!(app.browser_builds(), built);
+    assert!(std::sync::Arc::ptr_eq(&app.browser_view().unwrap(), &app.browser_view().unwrap()), "the same rows are handed out, not copies");
+
+    app.browser_set_query(" PIE ");
+    assert_eq!(names(&app), ["#A"]);
+    app.browser_set_query("pie");
+    assert_eq!((names(&app), app.browser_builds()), (vec!["#A".to_string()], built + 1), "the same filter, trimmed and folded, is no change");
+    app.browser_set_query("");
+    app.browser_set_sort(ChannelSort::Users);
+    assert_eq!(names(&app), ["#b", "#A", "#c"], "the other direction");
+    app.browser_set_sort(ChannelSort::Name);
+    assert_eq!(names(&app), ["#A", "#b", "#c"]);
+    assert_eq!(app.browser_builds(), built + 3, "one build per view asked for after a change");
+
+    // A refreshed list of the same size, at the same instant, is still a new list.
+    feed(&mut app, &[list[0], ":srv 322 me #x 1 :", ":srv 322 me #y 2 :", ":srv 322 me #z 3 :", list[4]]);
+    assert_eq!(names(&app), ["#x", "#y", "#z"]);
+    app.refresh_channel_list(CONN);
+    assert!(app.browser_view().unwrap().loading);
+    app.close_channel_browser();
+    assert!(app.browser_view().is_none());
+}
+
+#[test]
+fn the_sort_buttons_say_which_way_they_sort() {
+    let mut app = big(0, 0);
+    let label = |app: &App| (app.browser.sort_label(ChannelSort::Users), app.browser.sort_label(ChannelSort::Name));
+    assert_eq!(label(&app), ("Most users", "Name"));
+    app.browser_set_sort(ChannelSort::Users);
+    assert_eq!(label(&app), ("Fewest users", "Name"));
+    app.browser_set_sort(ChannelSort::Name);
+    assert_eq!(label(&app), ("Most users", "Name"), "the other button offers its usual direction");
+    app.browser_set_sort(ChannelSort::Name);
+    assert_eq!(label(&app), ("Most users", "Name, Z to A"));
 }

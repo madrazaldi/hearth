@@ -9,7 +9,9 @@ use crate::irc::{casefold, escape_attr};
 use crate::state::{App, ToastKind};
 use crate::types::{ConnStatus, NotifyLevel, SaslMechanism, ServerConfig, Source};
 use hearth_core::certs::CertInfo;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 // ── Quick switcher ────────────────────────────────────────────
 
@@ -174,6 +176,39 @@ impl Default for BrowserState {
     }
 }
 
+impl BrowserState {
+    /// What the button for `sort` says: the direction it sorts in now, or would when chosen.
+    pub fn sort_label(&self, sort: ChannelSort) -> &'static str {
+        let descending = if self.sort == sort { self.descending } else { sort == ChannelSort::Users };
+        match (sort, descending) {
+            (ChannelSort::Users, true) => "Most users",
+            (ChannelSort::Users, false) => "Fewest users",
+            (ChannelSort::Name, false) => "Name",
+            (ChannelSort::Name, true) => "Name, Z to A",
+            (ChannelSort::Topic, false) => "Topic",
+            (ChannelSort::Topic, true) => "Topic, Z to A",
+        }
+    }
+}
+
+/// The last [`BrowserView`] and what it was built from: the browser asks for it on every frame.
+#[derive(Default)]
+pub(crate) struct BrowserCache {
+    view: RefCell<Option<(BrowserKey, Arc<BrowserView>)>>,
+    built: Cell<u32>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BrowserKey {
+    conn: String,
+    /// The list's stamp; `None` before one was fetched.
+    list: Option<u64>,
+    fold: crate::irc::Fold,
+    needle: String,
+    sort: ChannelSort,
+    descending: bool,
+}
+
 /// How many channels the browser lists before "refine your search".
 pub const BROWSER_SHOWN: usize = 300;
 
@@ -189,42 +224,65 @@ pub struct BrowserView {
 }
 
 impl App {
-    /// The channel list for the open browser, filtered and sorted.
-    pub fn browser_view(&self) -> Option<BrowserView> {
+    /// The channel list for the open browser, filtered and sorted. Kept until
+    /// the list, the filter or the sort changes.
+    pub fn browser_view(&self) -> Option<Arc<BrowserView>> {
         let conn = self.conns.get(self.browser_conn.as_ref()?)?;
         let list = conn.channel_list.as_ref();
-        let needle = self.browser.query.trim().to_lowercase();
-        let mut items: Vec<ChannelInfo> = list
+        let key = BrowserKey {
+            conn: conn.id.clone(),
+            list: list.map(|l| l.stamp()),
+            fold: conn.fold_kind(),
+            needle: self.browser.query.trim().to_lowercase(),
+            sort: self.browser.sort,
+            descending: self.browser.descending,
+        };
+        let mut cache = self.browser_cache.view.borrow_mut();
+        if let Some((k, v)) = cache.as_ref() {
+            if *k == key {
+                return Some(v.clone());
+            }
+        }
+        self.browser_cache.built.set(self.browser_cache.built.get() + 1);
+        let view = Arc::new(self.build_browser_view(conn, &key));
+        *cache = Some((key, view.clone()));
+        Some(view)
+    }
+
+    /// How often the browser's rows were filtered and sorted (tests).
+    pub fn browser_builds(&self) -> u32 {
+        self.browser_cache.built.get()
+    }
+
+    fn build_browser_view(&self, conn: &Conn, key: &BrowserKey) -> BrowserView {
+        let list = conn.channel_list.as_ref();
+        let needle = key.needle.as_str();
+        let by_topic = key.sort == ChannelSort::Topic;
+        // Each channel with its folded name (and its topic as it sorts), worked out once rather than per comparison.
+        let mut rows: Vec<(String, String, &ChannelInfo)> = list
             .map(|l| &l.items[..])
             .unwrap_or(&[])
             .iter()
-            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle) || strip_formatting(&c.topic).to_lowercase().contains(&needle))
-            .cloned()
+            .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(needle) || strip_formatting(&c.topic).to_lowercase().contains(needle))
+            .map(|c| (conn.fold(&c.name), if by_topic { strip_formatting(&c.topic).trim().to_lowercase() } else { String::new() }, c))
             .collect();
-        let desc = self.browser.descending;
+        let desc = key.descending;
         let flip = |o: std::cmp::Ordering| if desc { o.reverse() } else { o };
         // Ties always read A to Z, so flipping the direction moves whole groups, not their insides.
-        let by_name = |a: &ChannelInfo, b: &ChannelInfo| collate(&conn.fold(&a.name), &conn.fold(&b.name));
-        match self.browser.sort {
-            ChannelSort::Users => items.sort_by(|a, b| flip(a.users.cmp(&b.users)).then_with(|| by_name(a, b))),
-            ChannelSort::Name => items.sort_by(|a, b| flip(by_name(a, b))),
-            ChannelSort::Topic => {
-                let topic = |c: &ChannelInfo| strip_formatting(&c.topic).trim().to_lowercase();
-                // Channels without a topic stay at the bottom either way.
-                items.sort_by(|a, b| {
-                    let (ta, tb) = (topic(a), topic(b));
-                    match (ta.is_empty(), tb.is_empty()) {
-                        (true, true) => by_name(a, b),
-                        (true, false) => std::cmp::Ordering::Greater,
-                        (false, true) => std::cmp::Ordering::Less,
-                        (false, false) => flip(collate(&ta, &tb)).then_with(|| by_name(a, b)),
-                    }
-                })
-            }
+        match key.sort {
+            ChannelSort::Users => rows.sort_by(|a, b| flip(a.2.users.cmp(&b.2.users)).then_with(|| collate(&a.0, &b.0))),
+            ChannelSort::Name => rows.sort_by(|a, b| flip(collate(&a.0, &b.0))),
+            // Channels without a topic stay at the bottom either way.
+            ChannelSort::Topic => rows.sort_by(|a, b| match (a.1.is_empty(), b.1.is_empty()) {
+                (true, true) => collate(&a.0, &b.0),
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => flip(collate(&a.1, &b.1)).then_with(|| collate(&a.0, &b.0)),
+            }),
         }
-        let total = items.len();
-        items.truncate(BROWSER_SHOWN);
-        Some(BrowserView { loading: list.is_some_and(|l| l.loading), has_list: list.is_some(), items, total })
+        let total = rows.len();
+        let items = rows.into_iter().take(BROWSER_SHOWN).map(|r| r.2.clone()).collect();
+        BrowserView { loading: list.is_some_and(|l| l.loading), has_list: list.is_some(), items, total }
     }
 
     pub fn browser_set_query(&mut self, q: &str) {

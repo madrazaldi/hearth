@@ -21,6 +21,19 @@ pub struct ChannelList {
     pub items: Vec<ChannelInfo>,
     /// When the list was started or finished (ms).
     pub at: i64,
+    /// Differs for every list made, so a view built from one knows when it is stale.
+    stamp: u64,
+}
+
+impl ChannelList {
+    pub fn new(loading: bool, items: Vec<ChannelInfo>, at: i64) -> ChannelList {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        ChannelList { loading, items, at, stamp: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
 }
 
 /// What someone has published about themselves with draft/metadata-2.

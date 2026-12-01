@@ -961,18 +961,18 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         "321" => {
             conn.list_acc = Some(Vec::new());
             let items = conn.channel_list.take().map(|l| l.items).unwrap_or_default();
-            conn.channel_list = Some(ChannelList { loading: true, items, at: app.now() });
+            conn.channel_list = Some(ChannelList::new(true, items, app.now()));
         }
         "322" => {
             let acc = conn.list_acc.get_or_insert_with(Vec::new);
             acc.push(ChannelInfo { name: at(1).into(), users: at(2).parse().unwrap_or(0), topic: trailing });
             // Publish progress in steps; a big network lists tens of thousands.
             if acc.len().is_multiple_of(1000) {
-                conn.channel_list = Some(ChannelList { loading: true, items: acc.clone(), at: app.now() });
+                conn.channel_list = Some(ChannelList::new(true, acc.clone(), app.now()));
             }
         }
         "323" => {
-            conn.channel_list = Some(ChannelList { loading: false, items: conn.list_acc.take().unwrap_or_default(), at: app.now() });
+            conn.channel_list = Some(ChannelList::new(false, conn.list_acc.take().unwrap_or_default(), app.now()));
         }
 
         // MONITOR

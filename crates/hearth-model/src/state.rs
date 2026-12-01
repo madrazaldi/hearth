@@ -182,6 +182,7 @@ pub struct App {
     pub(crate) searches: HashMap<u64, crate::search::Job>,
     pub(crate) search_pages: HashMap<u64, crate::search::SearchPage>,
     pub(crate) timeline_cache: std::cell::RefCell<HashMap<BufId, (crate::timeline::TimelineKey, Arc<crate::timeline::Timeline>)>>,
+    pub(crate) browser_cache: crate::panels::BrowserCache,
     /// The line to flash after a jump (its id).
     pub(crate) flash: Option<u64>,
     previews: HashSet<String>,
@@ -243,6 +244,7 @@ impl App {
             searches: HashMap::new(),
             search_pages: HashMap::new(),
             timeline_cache: std::cell::RefCell::new(HashMap::new()),
+            browser_cache: Default::default(),
             flash: None,
             previews: HashSet::new(),
             preview_cache: ByteLru::new(500, 48 * 1024 * 1024),
@@ -1178,7 +1180,7 @@ impl App {
         };
         if stale && conn.status == ConnStatus::Connected {
             let items = conn.channel_list.take().map(|l| l.items).unwrap_or_default();
-            conn.channel_list = Some(crate::conn::ChannelList { loading: true, items, at: now });
+            conn.channel_list = Some(crate::conn::ChannelList::new(true, items, now));
             conn.send("LIST");
         }
         self.env.touch();
