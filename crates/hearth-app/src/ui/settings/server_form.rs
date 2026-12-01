@@ -9,7 +9,8 @@ use crate::ui::prelude::*;
 use crate::ui::theme::{HearthTheme as _, MONO};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use hearth_core::config::ProxyKind;
+use hearth_core::config::{ProxyKind, normalize_fingerprint};
+use hearth_core::irc::transport::offered_fingerprint;
 use hearth_model::onboarding::parse_channels;
 use hearth_model::types::{SaslMechanism, ServerConfig};
 use hearth_model::{Reply, ReqId};
@@ -50,6 +51,7 @@ pub struct ServerForm {
     proxy_port: Entity<InputState>,
     proxy_user: Entity<InputState>,
     proxy_pass: Entity<InputState>,
+    pin: Entity<InputState>,
     advanced: bool,
     confirm_delete: bool,
     saving: bool,
@@ -85,6 +87,7 @@ impl ServerForm {
         let proxy_port = new_input(window, cx, &if cfg.proxy.port == 0 { String::new() } else { cfg.proxy.port.to_string() }, "9050");
         let proxy_user = new_input(window, cx, &cfg.proxy.username, "optional");
         let proxy_pass = new_password(window, cx, &cfg.proxy.password, "optional");
+        let pin = new_input(window, cx, &cfg.pinned_cert_sha256, "SHA-256 fingerprint");
         let subs = vec![
             cx.subscribe_in(&cert, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -114,6 +117,7 @@ impl ServerForm {
             proxy_port,
             proxy_user,
             proxy_pass,
+            pin,
             advanced: false,
             confirm_delete: false,
             saving: false,
@@ -256,7 +260,7 @@ impl ServerForm {
     }
 }
 
-/// The proxy.
+/// The proxy and the pinned certificate.
 impl ServerForm {
     fn read_connection_options(&self, c: &mut ServerConfig, cx: &App) -> Result<(), &'static str> {
         if c.proxy.kind != ProxyKind::None {
@@ -268,7 +272,19 @@ impl ServerForm {
                 return Err("The proxy needs a host and a port.");
             }
         }
+        let pin = text(&self.pin, cx);
+        c.pinned_cert_sha256 = match pin.trim() {
+            "" => String::new(),
+            pin => normalize_fingerprint(pin).ok_or("The pinned certificate is a SHA-256 fingerprint: 64 hex digits.")?,
+        };
         Ok(())
+    }
+
+    /// The certificate the last failed connection was offered, unless it is the pinned one already.
+    fn offered_certificate(&self, cx: &App) -> Option<String> {
+        let app = &hearth(cx).read(cx).app;
+        let offered = offered_fingerprint(app.conn(&self.cfg.id)?.error.as_deref()?)?.to_string();
+        (normalize_fingerprint(&text(&self.pin, cx)).as_deref() != Some(offered.as_str())).then_some(offered)
     }
 
     fn connection_options(&self, p: &crate::ui::theme::Palette, cx: &mut Context<Self>) -> Div {
@@ -290,6 +306,8 @@ impl ServerForm {
                 cx,
             )
         };
+        let offered = self.offered_certificate(cx);
+        let pinned = !text(&self.pin, cx).trim().is_empty();
         v_flex()
             .gap(px(16.))
             .child(
@@ -310,6 +328,28 @@ impl ServerForm {
                             p,
                         ))
                 }),
+            )
+            .child(
+                v_flex()
+                    .gap(px(7.))
+                    .child(label("Pinned certificate"))
+                    .child(mono_input(&self.pin))
+                    .children(offered.map(|fingerprint| {
+                        let (t, value) = (this.clone(), fingerprint.clone());
+                        v_flex()
+                            .gap(px(6.))
+                            .child(error_text(if pinned { "The server now presents a different certificate:" } else { "The server's certificate could not be verified:" }, p))
+                            .child(div().font_family(MONO).text_size(px(11.5)).child(fingerprint))
+                            .child(Button::new("trust-cert").outline().label("Trust this certificate").on_click(move |_, w, cx| {
+                                let value = value.clone();
+                                t.update(cx, |f, cx| {
+                                    f.pin.update(cx, |s, cx| s.set_value(value, w, cx));
+                                    cx.notify()
+                                })
+                            }))
+                            .child(hint("Compare it with the fingerprint the server's operator gives you before trusting it, then save.", p))
+                    }))
+                    .child(hint("For self-signed servers and bouncers: only this exact certificate (its SHA-256 fingerprint) is accepted, and a different one is refused.", p)),
             )
     }
 }
@@ -465,7 +505,7 @@ impl Render for ServerForm {
                             .child(switch_inline(
                                 "form-invalid",
                                 "Accept invalid certificates",
-                                Some("Only for servers you trust with self-signed certificates."),
+                                Some("Turns off all verification. Prefer pinning the certificate below."),
                                 self.cfg.accept_invalid_certs,
                                 move |v, _, cx| {
                                     t2.update(cx, |f, cx| {

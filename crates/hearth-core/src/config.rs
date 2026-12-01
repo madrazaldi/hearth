@@ -72,6 +72,13 @@ impl std::fmt::Debug for ProxyConfig {
     }
 }
 
+/// A SHA-256 certificate fingerprint as lowercase hex, however it was typed
+/// (`AB:CD:…`, spaces, upper case). `None` when it is not one.
+pub fn normalize_fingerprint(text: &str) -> Option<String> {
+    let hex: String = text.chars().filter(|c| !c.is_whitespace() && *c != ':').map(|c| c.to_ascii_lowercase()).collect();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ServerConfig {
@@ -97,10 +104,14 @@ pub struct ServerConfig {
     pub perform: Vec<String>,
     /// PEM file holding a client certificate and its private key.
     pub client_cert: String,
-    /// Left out of the file while unset, so a config that uses none of it
-    /// reads the same in older builds.
+    /// Left out of the file while unset, as are the two below, so a config
+    /// that uses none of them reads the same in older builds.
     #[serde(skip_serializing_if = "ProxyConfig::is_none")]
     pub proxy: ProxyConfig,
+    /// SHA-256 of the server's own certificate, in hex. When set the server
+    /// must present exactly this certificate, and nothing else about it is checked.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pinned_cert_sha256: String,
     /// Secrets are held in the OS keychain rather than this file.
     #[serde(skip)]
     pub in_keychain: bool,
@@ -129,6 +140,7 @@ impl Default for ServerConfig {
             perform: Vec::new(),
             client_cert: String::new(),
             proxy: ProxyConfig::default(),
+            pinned_cert_sha256: String::new(),
             in_keychain: false,
         }
     }
@@ -358,11 +370,12 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_round_trips_and_its_password_goes_to_the_keychain() {
+    fn connection_options_round_trip_and_the_proxy_password_goes_to_the_keychain() {
         let dir = TempDir::new();
         let (store, vault) = store(&dir);
         let mut s = ServerConfig { id: "a".into(), host: "h".into(), nick: "n".into(), ..Default::default() };
         s.proxy = ProxyConfig { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: 9050, username: "u".into(), password: "proxypw".into() };
+        s.pinned_cert_sha256 = "ab".repeat(32);
         secrets::store(vault.as_ref(), &mut s);
         store.save(&Config { servers: vec![s], settings: json!({}) }).unwrap();
         let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
@@ -371,6 +384,7 @@ mod tests {
         assert_eq!(vault.get(secrets::SERVICE, "a:proxy").unwrap().as_deref(), Some("proxypw"));
         let back = store.load().unwrap().servers.remove(0);
         assert_eq!((back.proxy.kind, back.proxy.port, back.proxy.password.as_str()), (ProxyKind::Socks5, 9050, "proxypw"));
+        assert_eq!(back.pinned_cert_sha256, "ab".repeat(32));
         assert!(!format!("{back:?}").contains("proxypw"));
     }
 
@@ -382,6 +396,15 @@ mod tests {
         assert_eq!(store.load().unwrap().servers[0].proxy.password, "pp");
         assert_eq!(vault.get(secrets::SERVICE, "a:proxy").unwrap().as_deref(), Some("pp"));
         assert_eq!(file(&dir)["servers"][0]["proxy"]["password"], "");
+    }
+
+    #[test]
+    fn fingerprints_are_normalized() {
+        let hex = "0123456789abcdef".repeat(4);
+        let colons: Vec<String> = hex.as_bytes().chunks(2).map(|c| String::from_utf8_lossy(c).to_uppercase()).collect();
+        assert_eq!(normalize_fingerprint(&format!(" {} ", colons.join(":"))), Some(hex.clone()));
+        assert_eq!(normalize_fingerprint(&hex[1..]), None);
+        assert_eq!(normalize_fingerprint(&format!("{}zz", &hex[2..])), None);
     }
 
     #[test]

@@ -55,7 +55,9 @@ where
     pending(runtime::spawn(fut))
 }
 
-/// The proxy of a server about to be saved, tidied; or what is wrong with it.
+/// The proxy and pin of a server about to be saved, tidied; or what is
+/// wrong with them. A pin that only failed later, at connect time, would
+/// leave the user guessing.
 fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static str> {
     if server.proxy.is_none() {
         server.proxy = Default::default();
@@ -64,6 +66,12 @@ fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static st
         if server.proxy.host.is_empty() || server.proxy.port == 0 {
             return Err("the proxy needs a host and a port");
         }
+    }
+    let pin = server.pinned_cert_sha256.trim();
+    if !pin.is_empty() {
+        server.pinned_cert_sha256 = crate::config::normalize_fingerprint(pin).ok_or("the pinned certificate is not a SHA-256 fingerprint (64 hex digits)")?;
+    } else {
+        server.pinned_cert_sha256.clear();
     }
     Ok(())
 }
@@ -608,8 +616,13 @@ mod tests {
         let mut fx = Fixture::new();
         let core = fx.open();
         let proxy = ProxyConfig { kind: ProxyKind::Socks5, host: " 127.0.0.1 ".into(), port: 9050, username: "u".into(), password: "proxypw".into() };
-        let input = ServerConfig { proxy: proxy.clone(), ..server("irc.example", "me", "") };
+        let input = ServerConfig {
+            proxy: proxy.clone(),
+            pinned_cert_sha256: format!(" {} ", "AB:".repeat(32).trim_end_matches(':')),
+            ..server("irc.example", "me", "")
+        };
         let saved = core.save_server(input).await.unwrap();
+        assert_eq!(saved.pinned_cert_sha256, "ab".repeat(32));
         assert_eq!(saved.proxy.host, "127.0.0.1");
         assert_eq!(fx.secret(&format!("{}:proxy", saved.id)).as_deref(), Some("proxypw"));
         let on_disk = std::fs::read_to_string(fx.dir.path().join("config.json")).unwrap();
@@ -627,6 +640,7 @@ mod tests {
         };
         assert_eq!(bad(|s| s.proxy.host.clear()).await.unwrap_err(), "the proxy needs a host and a port");
         assert_eq!(bad(|s| s.proxy.port = 0).await.unwrap_err(), "the proxy needs a host and a port");
+        assert!(bad(|s| s.pinned_cert_sha256 = "abcd".into()).await.unwrap_err().contains("not a SHA-256 fingerprint"));
     }
 
     #[tokio::test]

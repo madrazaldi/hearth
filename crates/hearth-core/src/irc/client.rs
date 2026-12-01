@@ -525,7 +525,7 @@ impl State<'_> {
                 self.sts_upgrade = Some(port);
                 return true;
             }
-        } else if !s.accept_invalid_certs {
+        } else if !s.accept_invalid_certs || !s.pinned_cert_sha256.trim().is_empty() {
             // Only persist a policy learned over a verified TLS connection.
             if let Some(duration) = attrs.get("duration").and_then(|d| parse_duration(d)) {
                 self.spec.db.set_sts_policy(s.host.trim(), self.port, duration);

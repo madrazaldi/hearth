@@ -3,17 +3,19 @@
 //! Every transport is reduced to a line reader and a line writer so the
 //! protocol layer never cares how bytes travel.
 
-use crate::config::{ProxyConfig, ProxyKind, ServerConfig};
+use crate::config::{normalize_fingerprint, ProxyConfig, ProxyKind, ServerConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
@@ -26,6 +28,9 @@ use tokio_tungstenite::WebSocketStream;
 
 const MAX_LINE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Precedes the fingerprint in the error for a certificate that was refused,
+/// which is where the server form finds the one to offer.
+const FINGERPRINT_MARK: &str = "certificate SHA-256 fingerprint: ";
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -43,14 +48,18 @@ pub struct Endpoint {
     pub client_cert: Option<String>,
     /// Reach the server through this proxy, which also resolves its name.
     pub proxy: Option<ProxyConfig>,
+    /// SHA-256 of the one certificate the server may present. It replaces
+    /// chain validation, and wins over `accept_invalid_certs`.
+    pub pinned_cert: Option<String>,
 }
 
 impl Endpoint {
     /// Where and how to reach a server. `tls` and `port` are passed in because
     /// an STS policy can override the configured ones; everything else, the
-    /// proxy included, is the same for every attempt.
+    /// proxy and the pin included, is the same for every attempt.
     pub fn for_server(s: &ServerConfig, tls: bool, port: u16) -> Endpoint {
         let client_cert = s.client_cert.trim();
+        let pin = s.pinned_cert_sha256.trim();
         Endpoint {
             host: s.host.trim().to_string(),
             port,
@@ -59,8 +68,16 @@ impl Endpoint {
             websocket_path: s.websocket.then(|| s.websocket_path.clone()),
             client_cert: (tls && !client_cert.is_empty()).then(|| client_cert.to_string()),
             proxy: (!s.proxy.is_none()).then(|| s.proxy.clone()),
+            pinned_cert: (!pin.is_empty()).then(|| pin.to_string()),
         }
     }
+}
+
+/// The fingerprint of the certificate a failed connection was offered, when
+/// the error carries one: the certificate did not validate, or is not the pinned one.
+pub fn offered_fingerprint(error: &str) -> Option<&str> {
+    let rest = &error[error.find(FINGERPRINT_MARK)? + FINGERPRINT_MARK.len()..];
+    rest.get(..64).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub enum LineReader {
@@ -82,14 +99,27 @@ pub enum LineWriter {
 pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
     // A certificate that cannot be read is the user's to fix; say so before
     // opening a connection that would only be dropped.
-    let connector = if ep.tls {
+    let tls = if ep.tls {
         let identity = match &ep.client_cert {
             Some(path) => Some(load_identity(path)?),
             None => None,
         };
-        Some(TlsConnector::from(tls_config(ep.accept_invalid_certs, identity)?))
+        let trust = match &ep.pinned_cert {
+            Some(pin) => Trust::Pin(parse_pin(pin)?),
+            None if ep.accept_invalid_certs => Trust::Anything,
+            None => Trust::Chain(Arc::new(rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()))),
+        };
+        Some((trust, identity))
     } else {
         None
+    };
+    connect_with(ep, tls).await
+}
+
+async fn connect_with(ep: &Endpoint, tls: Option<(Trust, Option<Identity>)>) -> Result<(LineReader, LineWriter)> {
+    let connector = match tls {
+        Some((trust, identity)) => Some(tls_config(trust, identity)?),
+        None => None,
     };
     let tcp = match &ep.proxy {
         Some(proxy) => through_proxy(proxy, &ep.host, ep.port).await?,
@@ -97,13 +127,17 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
     };
 
     let stream: BoxStream = match connector {
-        Some(connector) => {
+        Some((config, verifier)) => {
             let name = ServerName::try_from(ep.host.clone()).context("invalid TLS server name")?;
-            let tls = tokio::time::timeout(TIMEOUT, connector.connect(name, tcp))
-                .await
-                .map_err(|_| anyhow!("TLS handshake timed out"))?
-                .context("TLS handshake failed")?;
-            Box::new(tls)
+            let tls = tokio::time::timeout(TIMEOUT, TlsConnector::from(config).connect(name, tcp)).await.map_err(|_| anyhow!("TLS handshake timed out"))?;
+            // The fingerprint goes in the error so the user can decide to trust
+            // that one certificate instead of turning verification off.
+            let tls = tls.map_err(|e| match verifier.rejected.lock().unwrap().take() {
+                Some((fingerprint, true)) => anyhow!("the server's certificate changed: it is not the pinned one ({FINGERPRINT_MARK}{fingerprint})"),
+                Some((fingerprint, false)) => anyhow!("{e} ({FINGERPRINT_MARK}{fingerprint})"),
+                None => anyhow!(e),
+            });
+            Box::new(tls.context("TLS handshake failed")?)
         }
         None => Box::new(tcp),
     };
@@ -367,47 +401,97 @@ pub fn load_identity(path: &str) -> Result<Identity> {
     Ok((certs, key))
 }
 
-fn tls_config(accept_invalid: bool, identity: Option<Identity>) -> Result<Arc<rustls::ClientConfig>> {
+/// What makes a server's certificate acceptable.
+enum Trust {
+    /// A chain to one of these roots, for the name connected to.
+    Chain(Arc<rustls::RootCertStore>),
+    /// Being exactly this certificate, by SHA-256.
+    Pin([u8; 32]),
+    Anything,
+}
+
+fn parse_pin(hex: &str) -> Result<[u8; 32]> {
+    let hex = normalize_fingerprint(hex).ok_or_else(|| anyhow!("the pinned certificate fingerprint is not a SHA-256 hash"))?;
+    let mut pin = [0u8; 32];
+    for (byte, pair) in pin.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    Ok(pin)
+}
+
+fn tls_config(trust: Trust, identity: Option<Identity>) -> Result<(Arc<rustls::ClientConfig>, Arc<Verifier>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().expect("default TLS versions");
-    let builder = if accept_invalid {
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-    } else {
-        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        builder.with_root_certificates(roots)
+    let chain = match &trust {
+        Trust::Chain(roots) => {
+            Some(WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone()).build().context("no usable root certificates")?)
+        }
+        _ => None,
     };
+    let verifier = Arc::new(Verifier { trust, chain, provider: provider.clone(), rejected: Mutex::new(None) });
+    let builder = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("default TLS versions");
+    let builder = builder.dangerous().with_custom_certificate_verifier(verifier.clone());
     let config = match identity {
         Some((certs, key)) => builder.with_client_auth_cert(certs, key).context("unusable client certificate")?,
         None => builder.with_no_client_auth(),
     };
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), verifier))
 }
 
 #[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+struct Verifier {
+    trust: Trust,
+    chain: Option<Arc<WebPkiServerVerifier>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    /// The fingerprint of a certificate that was refused, and whether it was
+    /// refused for not being the pinned one.
+    rejected: Mutex<Option<(String, bool)>>,
+}
 
-impl ServerCertVerifier for NoVerify {
+impl std::fmt::Debug for Trust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Trust::Chain(_) => "Chain",
+            Trust::Pin(_) => "Pin",
+            Trust::Anything => "Anything",
+        })
+    }
+}
+
+impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
+        cert: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let seen = Sha256::digest(cert);
+        let refuse = |changed, e| {
+            let hex = seen.iter().map(|b| format!("{b:02x}")).collect();
+            *self.rejected.lock().unwrap() = Some((hex, changed));
+            Err(e)
+        };
+        match (&self.trust, &self.chain) {
+            (Trust::Anything, _) => Ok(ServerCertVerified::assertion()),
+            // The handshake signature still proves the server holds this certificate's key.
+            (Trust::Pin(pin), _) if seen.as_slice() == pin => Ok(ServerCertVerified::assertion()),
+            (Trust::Pin(_), _) => refuse(true, rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)),
+            (Trust::Chain(_), Some(chain)) => chain.verify_server_cert(cert, intermediates, name, ocsp, now).or_else(|e| refuse(false, e)),
+            (Trust::Chain(_), None) => refuse(false, rustls::Error::General("no verifier".into())),
+        }
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -427,6 +511,7 @@ mod tests {
             websocket_path: None,
             client_cert: None,
             proxy: None,
+            pinned_cert: None,
         };
         (listener, ep)
     }
@@ -719,13 +804,45 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_pinned_certificate_is_trusted_without_a_chain_and_only_that_one() {
+            let (listener, mut ep) = tls_listen().await;
+            let (acceptor, cert) = acceptor_and_cert(false);
+            greet(listener, acceptor);
+            let fingerprint = crate::certs::fingerprints_of(&cert).sha256;
+
+            // Unpinned, the refusal names the certificate so it can be trusted.
+            let err = format!("{:#}", connect(&ep).await.err().expect("self-signed"));
+            assert!(err.starts_with("TLS handshake failed"), "{err}");
+            assert_eq!(offered_fingerprint(&err), Some(fingerprint.as_str()), "{err}");
+            assert!(!err.contains("changed"), "{err}");
+
+            // Pinned, typed the way such fingerprints are usually shown.
+            let shown: Vec<String> = fingerprint.as_bytes().chunks(2).map(|c| String::from_utf8_lossy(c).to_uppercase()).collect();
+            ep.pinned_cert = Some(shown.join(":"));
+            let (mut reader, _writer) = connect(&ep).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some(":srv NOTICE * :hello"));
+
+            // Another certificate is refused, even with verification off.
+            ep.pinned_cert = Some("00".repeat(32));
+            ep.accept_invalid_certs = true;
+            let err = format!("{:#}", connect(&ep).await.err().expect("not the pinned certificate"));
+            assert!(err.contains("the server's certificate changed"), "{err}");
+            assert_eq!(offered_fingerprint(&err), Some(fingerprint.as_str()), "{err}");
+
+            // A pin that is no fingerprint trusts nothing.
+            ep.pinned_cert = Some("abc".into());
+            let err = format!("{:#}", connect(&ep).await.err().expect("no usable pin"));
+            assert!(err.contains("not a SHA-256 hash"), "{err}");
+        }
+
+        #[tokio::test]
         async fn tls_runs_through_a_socks5_proxy_to_a_name_only_the_proxy_can_resolve() {
             let (proxy, mut ep) = tls_listen().await;
-            let acceptor = acceptor(false);
+            let (acceptor, cert) = acceptor_and_cert(false);
             ep.proxy = Some(ProxyConfig { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: ep.port, ..Default::default() });
             ep.host = "hearthexamplehiddenservice.onion".into();
             ep.port = 6697;
-            ep.accept_invalid_certs = true;
+            ep.pinned_cert = Some(crate::certs::fingerprints_of(&cert).sha256);
             let server = tokio::spawn(async move {
                 let (sock, target, _) = proxy::socks5_accept(&proxy, 0).await;
                 let mut tls = acceptor.accept(sock).await.unwrap();
