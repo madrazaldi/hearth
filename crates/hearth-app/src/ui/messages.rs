@@ -1130,6 +1130,7 @@ fn tools(l: &Line, can_reply: bool, can_delete: bool, c: &RowCtx, p: &Palette, g
             .h(px(24.))
             .rounded(px(6.75))
             .icon(icon("smile", 14., muted))
+            .accessibility_label("React")
             .tooltip("React");
         // One row of emoji under the toolbar, right-aligned with it, as before.
         Popover::new(SharedString::from(format!("react-{id}"))).anchor(Anchor::TopRight).p(px(4.)).trigger(trigger).content(move |_, _, cx| {
