@@ -68,7 +68,7 @@ The macOS app, the Windows installer and the AppImage update themselves: new ver
 
 ## Features
 
-- **Transports:** plain TCP, TLS and IRC-over-WebSocket (`text.ircv3.net`). Self-signed certificates can be allowed per server.
+- **Transports:** plain TCP, TLS and IRC-over-WebSocket (`text.ircv3.net`). Self-signed certificates can be allowed per server, or a server's certificate pinned by its SHA-256 fingerprint; the system's root certificates are trusted alongside the bundled ones. A server can be reached through a SOCKS5 or HTTP CONNECT proxy, and given a fallback encoding (for example windows-1252 or KOI8-R) for lines that are not UTF-8.
 - **IRCv3:** CAP 302 with `cap-notify`, SASL PLAIN, SCRAM-SHA-256 (falls back to PLAIN) and EXTERNAL, STS (upgrades to TLS and remembers the policy), `labeled-response`, `server-time`, `message-tags`, `batch`, `echo-message`, `away-notify`, `account-notify`, `extended-join`, `chghost`, `setname`, `multi-prefix`, `userhost-in-names`, `invite-notify`, `draft/chathistory`, `draft/event-playback`, `draft/read-marker`, `draft/message-redaction` (receive and delete your own messages), `draft/multiline` (messages with line breaks are sent and shown as one), `standard-replies` (FAIL/WARN/NOTE shown next to the command that caused them), `draft/channel-rename`, `draft/account-registration`, `draft/metadata-2` (display names, and avatars in the member list when enabled under Privacy), `+typing`, `+draft/reply`, `+draft/react` and `MONITOR` / `extended-monitor`.
 - **soju bouncer support:** one server entry expands into every bouncer network (`soju.im/bouncer-networks`), and networks added or removed on the bouncer show up live. Networks can be added, edited and removed from the server's settings page. Message search uses `soju.im/search` when available. File uploads go through `soju.im/FILEHOST`, by drag and drop, paste or the paperclip button.
 - **History:** backlog loads when you join a channel and older pages load as you scroll up. Private conversations from the last 14 days are rediscovered with `CHATHISTORY TARGETS`.
@@ -77,14 +77,16 @@ The macOS app, the Windows installer and the AppImage update themselves: new ver
 - **Replies and reactions:** hover a message to reply, react, copy it or delete your own. Right-click a message for the same plus quote, copy link, and message, whois or ignore its sender; right-click a nick for its menu. The smile button in the composer opens a searchable emoji picker and the palette button inserts mIRC colour codes (around the selection, or from the caret); "More reactions" opens the same picker to react with any emoji.
 - **Mentions:** ⌘⇧A (or the @ button in the header) lists the messages that mentioned you in any buffer, newest first; choose one to jump to it.
 - **Link previews** (opt-in): pages and images are fetched by the engine, never by the interface, and it refuses local and private addresses at every redirect.
-- **Inline images**: with link previews on, image links (including soju FILEHOST uploads) show as thumbnails you can open full size. Images are checked by their bytes (PNG, JPEG, GIF, WebP; at most 8 MB), animations play on hover unless autoplay is on, and images in messages that mention NSFW stay blurred until clicked. Video and audio links get a compact card that opens in your browser; nothing is streamed into the app.
-- **Channel browser** for `/list`, with filtering and sorting.
-- **Saved buffers:** open channels and private conversations are remembered per network, including channel keys, and restored on launch.
+- **Inline images**: with link previews on, image links (including soju FILEHOST uploads) show as thumbnails you can open full size. The viewer zooms (scroll wheel, +, -, 0 to fit, 1 for actual size, or double-click), pans by dragging, and can copy the picture or save it to a file. Images are checked by their bytes (PNG, JPEG, GIF, WebP; at most 8 MB), animations play on hover unless autoplay is on, and images in messages that mention NSFW stay blurred until clicked. Video and audio links get a compact card that opens in your browser; nothing is streamed into the app.
+- **Channel browser** for `/list`, with filtering, sorting and keyboard navigation (↑/↓, ↵ to join).
+- **Channel info:** the info button in the header shows the topic with who set it and when, the channel modes, the member count, the ban list (operators can unban from it) and the channel's `irc://` link.
+- **Saved buffers:** open channels and private conversations are remembered per network, including channel keys, and restored on launch. Pinned buffers sort first in the sidebar, folded networks stay folded, and each buffer keeps its unsent draft (marked with a pencil in the sidebar) across switches and restarts. A buffer's … menu can pin it, mark it unread, or mark its network or everything read.
 - **Ignore list** with nick or `nick!user@host` wildcard masks. **Per-buffer notifications:** all messages, mentions only, or muted.
 - **Watch list:** MONITOR shows online presence for private conversations and announces watched nicks.
-- **Tray:** optionally keep running in the menu bar or system tray when the window closes, and mark yourself away after a period in the background.
+- **Tray:** optionally keep running in the menu bar or system tray when the window closes, and mark yourself away after a period in the background. The tray menu has Show, Mark All Read and Quit, and the icon gets a dot while mentions are waiting.
+- **Desktop integration:** the window's size, position and maximized state are restored on launch. Only one Hearth runs per data directory, and `irc://` / `ircs://` links open in it. The window title names the open buffer and the mentions waiting. "Open at login" (off by default) is under Settings → General.
 - **Unread state:** read markers sync between devices, the sidebar shows unread counts and mention badges, a "New" divider marks where you left off, and the dock badge (the tray tooltip on Windows and Linux) counts mentions.
-- **Desktop notifications** for mentions, highlight words and private messages.
+- **Desktop notifications** for mentions, highlight words and private messages; clicking one opens the buffer at that message.
 - **Highlight rules:** global highlight words, plus per-server words and `/regex/flags` patterns with a live test field, and "never highlight" nicks or masks for bots and relays.
 - **Aliases:** your own slash commands, set up under Settings → Aliases. For example `/ns` → `/msg NickServ $*`. They support `$1`…`$9`, `$2-`, `$*`, `$nick`, `$channel` and `$network`, and several commands separated by `;`. An alias can replace a built-in command and still call it.
 - **Commands on connect:** raw lines to send after each connection, per server (Advanced section of the server form).
@@ -95,7 +97,7 @@ The macOS app, the Windows installer and the AppImage update themselves: new ver
   - No spellcheck yet: GPUI has no spellchecker hook, so the native app cannot underline words.
   - Input history.
   - Multi-line sends.
-  - Long messages split on word boundaries.
+  - Long messages split on word boundaries, with a warning before you send a line that will be split.
 - **Rendering:**
   - mIRC formatting, including the extended 99-colour palette and hex colours.
   - Clickable links and `#channels`.
@@ -103,6 +105,7 @@ The macOS app, the Windows installer and the AppImage update themselves: new ver
   - Collapsed join/part/quit runs.
   - WHOIS results shown as cards.
   - Collapsible MOTD.
+  - Channel modes and ban, exception, invite-exception and quiet lists kept up to date live; members' realnames and accounts filled in with WHO (WHOX where supported) after joining.
 - **Layouts:** "modern", with avatars and each sender's messages grouped; "columns", with nicks aligned in a gutter; or "compact", with nicks above grouped messages. Light, dark and system themes. Adjustable text size.
 - **Reliability:**
   - Automatic reconnect with exponential backoff and keepalive pings.
@@ -115,7 +118,7 @@ The macOS app, the Windows installer and the AppImage update themselves: new ver
 
 ## Commands
 
-Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nick`, `/topic`, `/whois`, `/away`, `/back`, `/invite`, `/kick`, `/ban`, `/unban`, `/op`, `/deop`, `/voice`, `/devoice`, `/mode`, `/names`, `/ctcp`, `/raw`, `/clear`, `/close`, `/reconnect`, `/quit` and `/list` (opens the channel browser). Also: `/search`, `/export [text|json] [file]` (saves the open buffer's stored messages to a file, in your Downloads folder unless you name one), `/ignore` and `/unignore` (no argument lists the ignores), `/watch` and `/unwatch` (alias `/monitor`), `/notify all|mentions|none` (with `/mute` and `/unmute` as shortcuts), `/rename [#channel] <#new> [reason]` on servers with `draft/channel-rename`, and `/register <email|*> <password>` and `/verify <account> <code>` on servers with `draft/account-registration` (a successful registration offers to save the login for SASL). Aliases you define in Settings → Aliases work like commands and are listed in `/help`. Anything else is sent to the server verbatim.
+Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `/msg`, `/query`, `/me`, `/notice`, `/nick`, `/topic`, `/whois`, `/away`, `/back`, `/invite`, `/kick`, `/ban`, `/unban`, `/op`, `/deop`, `/voice`, `/devoice`, `/mode`, `/names`, `/ctcp`, `/raw`, `/clear`, `/close`, `/reconnect`, `/quit` and `/list` (opens the channel browser). Also: `/search`, `/export [text|json] [file]` (saves the open buffer's stored messages to a file, in your Downloads folder unless you name one), `/ignore` and `/unignore` (no argument lists the ignores), `/watch` and `/unwatch` (alias `/monitor`), `/notify all|mentions|none` (with `/mute` and `/unmute` as shortcuts), `/kickban`, `/cycle`, `/who`, `/whowas`, `/banlist` (or `/mode #channel +b`, `+e`, `+I`, `+q` for the other lists), `/markread [network|all]`, `/markunread`, `/pin` and `/unpin`, `/setname` on servers with `setname`, `/metadata` on servers with `draft/metadata-2`, `/rename [#channel] <#new> [reason]` on servers with `draft/channel-rename`, and `/register <email|*> <password>` and `/verify <account> <code>` on servers with `draft/account-registration` (a successful registration offers to save the login for SASL). Aliases you define in Settings → Aliases work like commands and are listed in `/help`. Anything else is sent to the server verbatim.
 
 ## Shortcuts
 
@@ -158,7 +161,7 @@ cargo fmt --all                    # rustfmt.toml sets the line width
 cargo xtask screenshots            # regenerate docs/screenshots offscreen (no window opens)
 ```
 
-`HEARTH_MOCK=1` (or `--mock`) replays a scripted session from `crates/hearth-model/src/mock.rs` (Libera.Chat, OFTC and Rizon behind a soju bouncer), so UI work needs no server. Environment variables shape it: `HEARTH_THEME=light|dark|system`, `HEARTH_LAYOUT=columns|compact`, `HEARTH_VIEW=settings|switcher|search|channels|shortcuts|mentions|info`, `HEARTH_TAB=<settings tab>` and `HEARTH_SERVER=<id>` (edit a server), `HEARTH_BUFFER=<buffer>`, `HEARTH_QUERY=<search>`, `HEARTH_UPDATE=available|error` (the scripted updater's answer; by default there is no update), `HEARTH_EMPTY=1` (first-run screen), `HEARTH_NOAVATARS=1`, and `HEARTH_STRESS=1` (a `#stress` channel with about 10k lines of scrollback and 5k members, for performance work; `HEARTH_STRESS=live` adds a new line every 3 seconds). `HEARTH_BACKGROUND=1` opens the window without taking focus.
+`HEARTH_MOCK=1` (or `--mock`) replays a scripted session from `crates/hearth-model/src/mock.rs` (Libera.Chat, OFTC and Rizon behind a soju bouncer), so UI work needs no server. Environment variables shape it: `HEARTH_THEME=light|dark|system`, `HEARTH_LAYOUT=columns|compact`, `HEARTH_VIEW=settings|switcher|search|channels|shortcuts|mentions|info|nickmenu` (`nickmenu` opens the menu on `HEARTH_NICK`, default `mira`), `HEARTH_TAB=<settings tab>` and `HEARTH_SERVER=<id>` (edit a server), `HEARTH_BUFFER=<buffer>`, `HEARTH_QUERY=<search>`, `HEARTH_UPDATE=available|error` (the scripted updater's answer; by default there is no update), `HEARTH_EMPTY=1` (first-run screen), `HEARTH_NOAVATARS=1`, and `HEARTH_STRESS=1` (a `#stress` channel with about 10k lines of scrollback and 5k members, for performance work; `HEARTH_STRESS=live` adds a new line every 3 seconds). `HEARTH_BACKGROUND=1` opens the window without taking focus, and `HEARTH_BACKGROUND=hidden` starts with no window shown. Mock and background runs neither save nor restore the window's position, and mock runs never touch the launch-at-login entry.
 
 A development run uses the same config and log directories as an installed Hearth (the identifier is still `app.hearth.irc`, and the keychain entries are the ones earlier versions wrote, so existing installs carry over). Set `HEARTH_CONFIG_DIR` and `HEARTH_DATA_DIR` to point it at throwaway data instead.
 
