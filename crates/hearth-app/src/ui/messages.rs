@@ -37,7 +37,7 @@ use std::rc::Rc;
 const OVERDRAW: f32 = 1000.;
 const THUMB_W: f32 = 360.;
 const THUMB_H: f32 = 280.;
-const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "🎉", "😮", "😢", "👀", "✅"];
+use super::nick_menu::REACTIONS;
 /// Rows from the top at which older history is requested.
 const NEAR_TOP: usize = 6;
 /// Rows either side of the scroll top whose content is watched for changes in height.
@@ -750,7 +750,15 @@ fn nick_el(nick: &str, line_id: u64, bold: bool, c: &RowCtx, p: &Palette) -> Sta
         .text_color(color)
         .font_weight(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .hover(|s| s.underline())
-        .on_click(move |_, w, cx| d(UiAction::OpenNick(n.clone()), w, cx))
+        .on_click({
+            let (d, n) = (d.clone(), n.clone());
+            move |_, w, cx| d(UiAction::OpenNick(n.clone()), w, cx)
+        })
+        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+            // The row under it would open the message menu instead.
+            cx.stop_propagation();
+            d(UiAction::OpenNick(n.clone()), w, cx)
+        })
         .child(nick.to_string())
 }
 
@@ -904,7 +912,11 @@ fn message_row(data: RowData, order: u64, cont: bool, c: &RowCtx, p: &Palette, w
 
     let flash = c.view.flash == Some(l.id);
     let tip = SharedString::from(full_time);
-    let row = shell(("line", l.id), &group, l.highlight, flash, p, c).tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+    let (d, id) = (c.dispatch.clone(), l.id);
+    let row = shell(("line", l.id), &group, l.highlight, flash, p, c)
+        .debug_selector(move || format!("line-{id}"))
+        .on_mouse_down(MouseButton::Right, move |_, w, cx| d(UiAction::MessageMenu(id), w, cx))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
     let row = match layout {
         Layout::Cozy => row.pl(px(16.)).pr(px(20.)).pt(px(if cont { 1. } else { 10. })).pb(px(if cont { 1. } else { 2. })).child(
             h_flex()
@@ -918,7 +930,14 @@ fn message_row(data: RowData, order: u64, cont: bool, c: &RowCtx, p: &Palette, w
                     div()
                         .id(SharedString::from(format!("av-{}", l.id)))
                         .cursor_pointer()
-                        .on_click(move |_, w, cx| d(UiAction::OpenNick(n.clone()), w, cx))
+                        .on_click({
+                            let (d, n) = (d.clone(), n.clone());
+                            move |_, w, cx| d(UiAction::OpenNick(n.clone()), w, cx)
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
+                            cx.stop_propagation();
+                            d(UiAction::OpenNick(n.clone()), w, cx)
+                        })
                         .child(Avatar::new(l.nick.clone(), 36.).picture(&picture))
                         .into_any_element()
                 }))

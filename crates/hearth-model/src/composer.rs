@@ -7,7 +7,7 @@ use crate::commands::{command_infos, CommandInfo};
 use crate::effect::Effect;
 use crate::emoji::{emoji_query, search_emoji, typed_shortcode, Emoji};
 use crate::state::{App, ToastKind, TypingState};
-use crate::types::Line;
+use crate::types::{Line, LineType};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -395,6 +395,27 @@ impl App {
                 b.touch();
             }
         }
+    }
+
+    /// Put a message into the composer as a quote (`> <nick> text`), ahead of what was already typed.
+    pub fn composer_quote(&mut self, id: &BufId, line: &Line) {
+        let text: String = crate::format::strip_formatting(&line.text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote = match line.kind {
+            LineType::Action => format!("> * {} {text}", line.nick),
+            _ => format!("> <{}> {text}", line.nick),
+        };
+        self.with_composer(id, |c, _| {
+            let rest = c.text.trim();
+            let t = if rest.is_empty() { format!("{quote} ") } else { format!("{quote} {rest}") };
+            let caret = t.len();
+            c.set_text(t, caret);
+        });
+    }
+
+    /// Copy any text (a link from a message) to the clipboard.
+    pub fn copy_text(&mut self, text: &str) {
+        self.env.emit(Effect::CopyText { text: text.to_string() });
+        self.toast("Copied", ToastKind::Info);
     }
 
     /// Copy a message's text (without formatting codes) to the clipboard.

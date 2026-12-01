@@ -870,3 +870,53 @@ fn typing_does_not_notify_the_message_list() {
     advance(&mut cx, window, 300);
     assert!(notified.get() > 0, "a sent line changes it");
 }
+
+fn right_click(cx: &mut TestAppContext, window: AnyWindowHandle, position: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+    vcx.simulate_event(MouseDownEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+    vcx.simulate_event(MouseUpEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1 });
+    advance(cx, window, 100);
+}
+
+#[test]
+fn right_clicking_a_message_opens_its_menu_and_quote_fills_the_composer() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let (line, nick) = cx
+        .update(|app| {
+            let b = host(app).app.buffer(&id)?;
+            b.lines().iter().rev().find(|l| l.kind == hearth_model::LineType::Privmsg && !l.is_self && !l.redacted).map(|l| (l.id, l.nick.clone()))
+        })
+        .expect("the mock has someone else's message");
+    let list = cx.update(|app| chat.read(app).message_list());
+    let ix = cx.update(|app| list.read(app).item_of(line, app)).unwrap();
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(list.read(cx).row_count() - ix, cx)));
+    draw(&mut cx, window);
+    let bounds = gpui_kit::VisualTestContext::from_window(window, &cx).debug_bounds(format!("line-{line}").leak()).expect("the message is on screen");
+    // Right of the text, away from the nick (which has its own menu).
+    right_click(&mut cx, window, point(bounds.right() - px(60.), bounds.bottom() - px(4.)));
+    assert!(cx.update(|app| chat.read(app).popup_open()), "the message menu opened");
+
+    cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(hearth_app::ui::data::UiAction::Quote(line), w, cx))).unwrap();
+    advance(&mut cx, window, 100);
+    assert!(draft(&cx, &id).starts_with(&format!("> <{nick}> ")), "got {:?}", draft(&cx, &id));
+}
+
+#[test]
+fn right_clicking_a_member_opens_the_nick_menu() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    assert!(cx.update(|app| host(app).app.settings.show_members), "the mock shows the member list");
+    let nick = cx
+        .update(|app| {
+            let a = &host(app).app;
+            a.member_rows(a.active()?, "").into_iter().find_map(|r| match r {
+                hearth_model::panels::MemberRow::Member { member, .. } => Some(member.nick),
+                _ => None,
+            })
+        })
+        .expect("members");
+    let bounds = gpui_kit::VisualTestContext::from_window(window, &cx).debug_bounds(format!("member-{nick}").leak());
+    let bounds = bounds.expect("the member row is tagged and on screen");
+    right_click(&mut cx, window, bounds.center());
+    assert!(cx.update(|app| chat.read(app).popup_open()), "the nick menu opened");
+}

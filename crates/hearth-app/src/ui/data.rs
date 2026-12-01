@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub use hearth_core::certs::CertInfo as CertView;
 pub use hearth_model::BufferKind;
+pub use hearth_model::panels::MessageMenu;
 
 /// The model's buffer identity.
 pub type BufferId = hearth_model::BufId;
@@ -222,6 +223,11 @@ pub enum UiAction {
     React(u64, String),
     CopyLine(u64),
     DeleteLine(u64),
+    /// Right-click on a message: its menu.
+    MessageMenu(u64),
+    /// Put the message into the composer as a quote.
+    Quote(u64),
+    CopyText(String),
     ToggleMembers,
     /// Page Up/Down, Home and End from the composer.
     ScrollMessages(Scroll),
@@ -251,6 +257,8 @@ pub enum UiAction {
         on: bool,
     },
     Kick(String),
+    /// Set this ban mask in the open channel.
+    Ban(String),
 
     /// The dialog on screen was dismissed (Escape, the backdrop, its close button).
     DialogClosed(u64),
@@ -364,6 +372,7 @@ pub struct NickMenuView {
     pub can_moderate: bool,
     pub is_op: bool,
     pub is_voice: bool,
+    pub ban_mask: String,
     /// Show the avatar tile (profile pictures are on and the person has one).
     pub show_avatar: bool,
     pub picture: Pic,

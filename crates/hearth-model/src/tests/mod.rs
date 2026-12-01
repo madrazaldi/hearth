@@ -11,3 +11,4 @@ mod jump;
 mod modules;
 mod perf;
 mod state;
+mod views;

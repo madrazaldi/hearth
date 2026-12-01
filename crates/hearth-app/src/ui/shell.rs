@@ -14,7 +14,7 @@ use super::keys::ShellHandle;
 use super::lightbox::Lightbox;
 use super::members::MemberList;
 use super::messages::{MessageList, MessageSettings};
-use super::nick_menu::nick_menu;
+use super::nick_menu::{message_menu, nick_menu};
 use super::overlay::{self, Spec};
 use super::prelude::*;
 use super::search::SearchPanel;
@@ -107,8 +107,9 @@ pub struct ChatWindow {
     topic_open: bool,
     last_active: Option<BufId>,
     theme: Theme,
-    nick_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
-    /// Where the pointer last was: the nick menu opens there.
+    /// The menu on a nick or a message, where it opened.
+    popup: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    /// Where the pointer last was: the nick and message menus open there.
     pointer: Point<Pixels>,
     _subs: Vec<Subscription>,
 }
@@ -198,7 +199,7 @@ impl ChatWindow {
             topic_open: false,
             last_active: None,
             theme,
-            nick_menu: None,
+            popup: None,
             pointer: point(px(0.), px(0.)),
             _subs: subs,
         };
@@ -347,7 +348,7 @@ impl ChatWindow {
         }
         self.reconcile(window, cx);
         // Opening a buffer from the sidebar or the switcher leaves typing where it belongs.
-        if switched && self.shown.is_none() && self.welcome.is_none() && self.nick_menu.is_none() && window.is_window_active() {
+        if switched && self.shown.is_none() && self.welcome.is_none() && self.popup.is_none() && window.is_window_active() {
             self.composer.update(cx, |c, cx| c.focus(window, cx));
         }
         cx.notify();
@@ -511,14 +512,35 @@ impl ChatWindow {
         let Some(view) = bind::nick_menu(self.hearth.read(cx), nick) else { return };
         let d = self.dispatch.clone();
         let menu = PopupMenu::build(window, cx, move |m, _, cx| nick_menu(m, &view, &d, cx));
+        self.show_popup(menu, window, cx);
+    }
+
+    fn open_message_menu(&mut self, line_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = bind::message_menu(self.hearth.read(cx), line_id) else { return };
+        let d = self.dispatch.clone();
+        let menu = PopupMenu::build(window, cx, move |m, window, cx| message_menu(m, &view, &d, window, cx));
+        self.show_popup(menu, window, cx);
+    }
+
+    fn show_popup(&mut self, menu: Entity<PopupMenu>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe(&menu, |this: &mut Self, _, _: &DismissEvent, cx| {
-            this.nick_menu = None;
+            this.popup = None;
             cx.notify();
         });
         window.focus(&menu.focus_handle(cx), cx);
-        self.nick_menu = Some((menu, self.pointer, sub));
+        self.popup = Some((menu, self.pointer, sub));
         cx.notify();
         request_flush(cx);
+    }
+
+    /// Whether a nick or message menu is open (tests).
+    pub fn popup_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
+    /// Act as if a view had reported `action` (tests).
+    pub fn perform(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle(action, window, cx);
     }
 
     /// `HEARTH_VIEW=nickmenu` opens the menu on a nick at launch; the other views are the model's own
@@ -601,7 +623,7 @@ impl ChatWindow {
     /// `typed` was pressed while nothing had the keyboard: the composer takes the focus and the
     /// character (the key is consumed, as the field was not there to receive it). True when it did.
     fn type_to_compose(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if typed.is_empty() || self.locked() || overlay::is_open(window, cx) || self.nick_menu.is_some() || window.focused(cx).is_some() {
+        if typed.is_empty() || self.locked() || overlay::is_open(window, cx) || self.popup.is_some() || window.focused(cx).is_some() {
             return false;
         }
         let Some(id) = self.active(cx) else { return false };
@@ -769,6 +791,14 @@ impl ChatWindow {
                     self.act(cx, |app| app.copy_line(&line));
                 }
             }
+            UiAction::MessageMenu(id) => self.open_message_menu(id, window, cx),
+            UiAction::Quote(id) => {
+                if let Some((buf, line)) = self.line(id, cx) {
+                    self.act(cx, |app| app.composer_quote(&buf, &line));
+                    self.composer.update(cx, |c, cx| c.focus(window, cx));
+                }
+            }
+            UiAction::CopyText(text) => self.act(cx, |app| app.copy_text(&text)),
             UiAction::DeleteLine(id) => {
                 if let Some((buf, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.redact(&buf, &line));
@@ -834,6 +864,7 @@ impl ChatWindow {
                 self.run(&format!("/{cmd} {nick}"), cx);
             }
             UiAction::Kick(nick) => self.run(&format!("/kick {nick}"), cx),
+            UiAction::Ban(mask) => self.run(&format!("/ban {mask}"), cx),
         }
     }
 
@@ -913,7 +944,7 @@ impl Render for ChatWindow {
         let dispatch = d.clone();
         let drop_label = self.drop_label(cx);
         let menu =
-            self.nick_menu.as_ref().map(|(m, at, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(m.clone())).with_priority(1));
+            self.popup.as_ref().map(|(m, at, _)| deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(m.clone())).with_priority(1));
         let _ = window;
         // The conversation is a panel inset into the window, which is the sidebar's colour.
         let conversation = div().size_full().pt(px(8.)).pr(px(8.)).pb(px(8.)).child(
