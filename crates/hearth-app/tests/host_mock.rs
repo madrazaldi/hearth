@@ -452,3 +452,36 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     let after = cx.update_window(window, |_, w, cx| TextSelection::selected_text(w, cx)).unwrap();
     assert_eq!(after, "", "a click clears the selection without starting one");
 }
+
+/// A row measured below the viewport (in the overdraw band) that grows, here by a reaction, is
+/// measured again: the list's layout follows the new height instead of keeping the old one.
+#[test]
+fn a_measured_row_that_grows_off_screen_is_measured_again() {
+    use hearth_model::types::{IrcEvent, LineType};
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(60, cx)));
+    draw(&mut cx, window);
+    draw(&mut cx, window);
+    // A message with a msgid that the list measured but does not show.
+    let found = cx.update(|app| {
+        let b = host(app).app.buffer(&id).unwrap();
+        b.lines().iter().rev().filter(|l| l.kind == LineType::Privmsg && l.reactions.is_empty()).find_map(|l| {
+            let msgid = l.msgid.clone()?;
+            let ix = list.read(app).item_of(l.id, app)?;
+            let bounds = list.read(app).item_bounds(ix)?;
+            (bounds.top() > px(800.) && ix + 2 < list.read(app).row_count()).then_some((msgid, ix, bounds.size.height))
+        })
+    });
+    let (msgid, ix, before) = found.expect("a measured message below the viewport");
+    let (conn, line) = (id.conn.clone(), format!("@+draft/react=\u{1f44d};+draft/reply={msgid} :mira!m@h TAGMSG #hearth"));
+    cx.update(|app| {
+        hearth(app).update(app, |h, cx| {
+            let msg = hearth_model::testing::parse(&line);
+            h.act(cx, |a| a.handle_events(&[IrcEvent::Message { conn, msg }]));
+        })
+    });
+    advance(&mut cx, window, 100);
+    let after = cx.update(|app| list.read(app).item_bounds(ix)).map(|b| b.size.height);
+    assert!(after.is_some_and(|h| h > before), "the row grew from {before:?} to {after:?}");
+}

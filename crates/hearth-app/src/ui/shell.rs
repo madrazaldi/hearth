@@ -199,6 +199,11 @@ impl ChatWindow {
         self.sync(window, cx);
     }
 
+    /// The message list (tests).
+    pub fn message_list(&self) -> Entity<MessageList> {
+        self.messages.clone()
+    }
+
     /// How many rows the message list shows (after the filter).
     pub fn visible_rows(&self, cx: &App) -> usize {
         self.messages.read(cx).row_count()

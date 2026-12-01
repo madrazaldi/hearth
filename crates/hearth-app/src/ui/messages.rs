@@ -29,7 +29,9 @@ use hearth_model::rows::{EventPart, RowKind, event_glyph, event_parts, row_kind,
 use hearth_model::state::PreviewState;
 use hearth_model::timeline::Item;
 use hearth_model::types::{Layout, Line, LineType, Settings};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 const OVERDRAW: f32 = 1000.;
@@ -38,6 +40,10 @@ const THUMB_H: f32 = 280.;
 const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "🎉", "😮", "😢", "👀", "✅"];
 /// Rows from the top at which older history is requested.
 const NEAR_TOP: usize = 6;
+/// Rows either side of the scroll top whose content is watched for changes in height.
+/// GPUI measures the rows on screen again every frame, but keeps the heights of the
+/// overdraw band and of rows scrolled past; beyond this they are re-measured when shown.
+const WATCHED: usize = 200;
 
 /// The slice of `Settings` the list reads.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +85,9 @@ pub struct MessageList {
     revealed: HashSet<u64>,
     /// The line whose animated image is under the pointer, so it plays.
     playing: Option<u64>,
+    /// What each painted row was drawn from (`row_sig`), by item key, to know which
+    /// measured rows to measure again when a line, a preview or a picture changes.
+    sigs: Rc<RefCell<HashMap<String, u64>>>,
     dispatch: Dispatch,
 }
 
@@ -110,6 +119,7 @@ impl MessageList {
             flipped: HashSet::new(),
             revealed: HashSet::new(),
             playing: None,
+            sigs: Rc::default(),
             dispatch,
         }
     }
@@ -124,6 +134,7 @@ impl MessageList {
             self.state.reset(view.timeline.items.len());
             self.state.set_follow_mode(FollowMode::Tail);
             self.state.scroll_to_end();
+            self.sigs.borrow_mut().clear();
             if !same_buffer {
                 self.expanded.clear();
                 self.flipped.clear();
@@ -147,7 +158,46 @@ impl MessageList {
         }
         self.view = Some(Rc::new(view));
         self.settings = settings;
+        if same_list {
+            self.remeasure_changed(cx);
+        }
         cx.notify();
+    }
+
+    /// Measure again the watched rows whose content changed since they were painted:
+    /// a preview or picture that loaded, a reaction, a redaction, a row that became a
+    /// continuation. Rows that were not painted keep their estimate and need nothing.
+    fn remeasure_changed(&mut self, cx: &App) -> bool {
+        let Some(view) = self.view.clone() else { return false };
+        let items = &view.timeline.items;
+        let top = self.state.logical_scroll_top().item_ix.min(items.len());
+        let mut sigs = self.sigs.borrow_mut();
+        if sigs.is_empty() {
+            return false;
+        }
+        let mut kept = HashMap::with_capacity(sigs.len());
+        let mut changed = false;
+        for (ix, item) in items.iter().enumerate().take((top + WATCHED).min(items.len())).skip(top.saturating_sub(WATCHED)) {
+            let Some(old) = sigs.remove(item.key()) else { continue };
+            let new = row_sig(item, &view.buffer, &self.settings, cx);
+            if new != old {
+                self.state.remeasure_items(ix..ix + 1);
+                changed = true;
+            }
+            kept.insert(item.key().to_string(), new);
+        }
+        *sigs = kept;
+        changed
+    }
+
+    /// The list's idea of where row `ix` is, from its last layout (tests).
+    pub fn item_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.state.bounds_for_item(ix)
+    }
+
+    /// The row showing line `id` (tests).
+    pub fn item_of(&self, id: u64, cx: &App) -> Option<usize> {
+        self.item_of_line(id, cx)
     }
 
     /// How many rows the list has, after the filter.
@@ -238,6 +288,7 @@ impl Render for MessageList {
             playing: self.playing,
             state: self.state.clone(),
             this: cx.weak_entity(),
+            sigs: self.sigs.clone(),
         });
         let list = list(self.state.clone(), move |ix, window, cx| render_item(ix, &ctx, window, cx)).size_full().min_h_0().pb(px(6.));
         let show_latest = self.scrolled_up();
@@ -307,6 +358,54 @@ struct RowCtx {
     playing: Option<u64>,
     state: ListState,
     this: WeakEntity<MessageList>,
+    sigs: Rc<RefCell<HashMap<String, u64>>>,
+}
+
+/// A digest of everything a row is drawn from beyond the view and the list's own
+/// toggles (which re-measure themselves), so a change in it means the row may have
+/// changed height.
+fn row_sig(item: &Item, buf: &BufferId, st: &MessageSettings, cx: &App) -> u64 {
+    let h = host(cx);
+    let mut s = std::hash::DefaultHasher::new();
+    std::mem::discriminant(item).hash(&mut s);
+    let lines = h.app.buffer(buf).map(|b| b.lines()).unwrap_or_default();
+    let line = |li: usize, s: &mut std::hash::DefaultHasher| {
+        let Some(l) = lines.get(li) else { return };
+        (l.id, l.kind, &l.nick, &l.text, l.redacted, &l.reactions, &l.reply_to, &l.prefix, l.highlight).hash(s);
+    };
+    match item {
+        Item::Day { label, .. } => label.hash(&mut s),
+        Item::Unread { .. } => {}
+        Item::Gap { .. } => h.app.can_fill_gap(buf).hash(&mut s),
+        Item::Run { lines: run, .. } => run.iter().for_each(|&li| line(li, &mut s)),
+        Item::Line { line: li, cont, .. } => {
+            cont.hash(&mut s);
+            line(*li, &mut s);
+            let Some(l) = lines.get(*li) else { return s.finish() };
+            match row_kind(l) {
+                RowKind::Whois => h.app.whois_card(l).is_some().hash(&mut s),
+                RowKind::Block => lines.len().hash(&mut s),
+                RowKind::Event => {}
+                RowKind::Talk => {
+                    let info = h.app.row_info(buf, l);
+                    (&info.display_name, &info.reply_to, &info.clock).hash(&mut s);
+                    avatar_pic(h, info.avatar).0.is_some().hash(&mut s);
+                    if let Some(url) = info.preview_url.filter(|_| st.link_previews && !l.redacted) {
+                        match h.app.preview(&url) {
+                            PreviewState::Ready(p) => {
+                                let key = format!("p:{url}");
+                                let ready = p.image.as_deref().is_some_and(|d| h.images.get(&key, d).is_some());
+                                (1u8, &p.kind, p.image.is_some(), ready, p.width, p.height, p.animated, &p.title, &p.description, &p.site).hash(&mut s);
+                            }
+                            PreviewState::Loading | PreviewState::NotLoaded => 2u8.hash(&mut s),
+                            PreviewState::Unavailable => 3u8.hash(&mut s),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.finish()
 }
 
 /// What a message row needs beyond the line, read from the model while painting.
@@ -387,6 +486,7 @@ fn row_data(c: &RowCtx, line: &Line, cx: &App) -> RowData {
 fn render_item(ix: usize, c: &RowCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let p = cx.hearth().clone();
     let Some(item) = c.view.timeline.items.get(ix) else { return div().into_any_element() };
+    c.sigs.borrow_mut().insert(item.key().to_string(), row_sig(item, &c.view.buffer, &c.st, cx));
     let el = match item {
         Item::Day { label, .. } => day_divider(label, &p).into_any_element(),
         Item::Unread { .. } => unread_divider(&p).into_any_element(),
