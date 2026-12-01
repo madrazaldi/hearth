@@ -72,6 +72,13 @@ impl From<&Settings> for MessageSettings {
     }
 }
 
+/// Animations start on their own only when asked to and the system does not ask for reduced motion
+/// (GPUI Base reads the preference into `App::reduce_motion`). Hovering one still plays it: that is
+/// the reader's own request.
+fn autoplays(setting: bool, reduce_motion: bool) -> bool {
+    setting && !reduce_motion
+}
+
 // ── The list view ───────────────────────────────────────────
 
 pub struct MessageList {
@@ -127,6 +134,7 @@ impl MessageList {
     /// Bind new data. The rows that did not change keep their measured heights and the
     /// scroll position; a different buffer resets and jumps to the newest line.
     pub fn set_view(&mut self, view: MessagesView, settings: MessageSettings, cx: &mut Context<Self>) {
+        let settings = MessageSettings { autoplay: autoplays(settings.autoplay, cx.reduce_motion()), ..settings };
         let unchanged = self.settings == settings && self.view.as_ref().is_some_and(|v| same_view(v, &view));
         // A new filter is a different list: start again from its end.
         let same_buffer = self.view.as_ref().is_some_and(|v| v.buffer == view.buffer);
@@ -191,6 +199,11 @@ impl MessageList {
         }
         *sigs = kept;
         changed
+    }
+
+    /// Whether animations play without being hovered (tests).
+    pub fn autoplay(&self) -> bool {
+        self.settings.autoplay
     }
 
     /// The list's idea of where row `ix` is, from its last layout (tests).
@@ -1338,4 +1351,16 @@ fn tools(l: &Line, can_reply: bool, can_delete: bool, c: &RowCtx, p: &Palette, g
 fn plain_message(text: &str, base: Hsla, id: impl Into<ElementId>, order: u64, dispatch: Dispatch, cx: &App) -> AnyElement {
     let _ = (HistMode::Before, strip_formatting(text));
     message_text(text, base, id, order, dispatch, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autoplays;
+
+    #[test]
+    fn reduced_motion_keeps_animations_still() {
+        assert!(autoplays(true, false));
+        assert!(!autoplays(true, true), "the system's request wins over the setting");
+        assert!(!autoplays(false, false));
+    }
 }

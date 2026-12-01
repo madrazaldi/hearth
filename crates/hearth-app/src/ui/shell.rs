@@ -142,6 +142,8 @@ impl ChatWindow {
             // Auto-away and read markers follow whether the window is in front.
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 let active = window.is_window_active();
+                // macOS and Windows announce no change to reduced motion; read it again on coming back.
+                gpui_kit::base::apply_system_reduce_motion(cx);
                 this.act(cx, move |app| app.set_focused(active));
             }),
         ];

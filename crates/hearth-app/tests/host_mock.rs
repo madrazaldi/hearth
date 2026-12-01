@@ -485,6 +485,19 @@ fn a_measured_row_that_grows_off_screen_is_measured_again() {
     let after = cx.update(|app| list.read(app).item_bounds(ix)).map(|b| b.size.height);
     assert!(after.is_some_and(|h| h > before), "the row grew from {before:?} to {after:?}");
 }
+
+#[test]
+fn animations_do_not_autoplay_when_the_system_asks_for_reduced_motion() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.update_settings(|s| s.autoplay_animations = true))));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| list.read(app).autoplay()), "the setting plays them");
+    cx.update(|app| app.set_reduce_motion(true));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.update_settings(|s| s.nick_colors = !s.nick_colors))));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| !list.read(app).autoplay()), "the system's reduced motion wins");
+}
 #[test]
 fn typing_does_not_notify_the_message_list() {
     let (mut cx, window, _, chat) = open_with(MockOptions::default());
