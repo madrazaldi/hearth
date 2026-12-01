@@ -171,6 +171,8 @@ pub struct App {
     pub browser_conn: Option<String>,
     pub settings_open: Option<SettingsView>,
     pub shortcuts_open: bool,
+    /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
+    pub server_draft: Option<ServerConfig>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
     pub onboarding: bool,
     pub welcome: WelcomeFlow,
@@ -232,6 +234,7 @@ impl App {
             browser_conn: None,
             settings_open: None,
             shortcuts_open: false,
+            server_draft: None,
             onboarding: false,
             welcome: WelcomeFlow::default(),
             toasts: Vec::new(),

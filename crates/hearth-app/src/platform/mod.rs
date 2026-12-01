@@ -8,6 +8,7 @@
 // Much of this is API for the code that wires the model into the shell to call.
 #![allow(dead_code)]
 
+pub mod instance;
 mod menus;
 mod notify;
 mod open;
@@ -46,6 +47,8 @@ pub type ShutdownHook = Arc<dyn Fn(Duration) -> ShutdownFuture + Send + Sync>;
 
 /// Called with a clicked notification's tag.
 pub type NotificationClick = Rc<dyn Fn(u64, &mut App)>;
+/// Called with an `irc://` or `ircs://` link from the OS or a second launch.
+pub type OpenLink = Rc<dyn Fn(String, &mut App)>;
 
 pub struct Config {
     /// Opens the main window (and calls `attach_window` on it). Used when the
@@ -57,22 +60,34 @@ pub struct Config {
     pub close_to_tray: bool,
     /// A notification posted with this tag (see `notify`) was clicked; the window is already shown.
     pub on_notification_click: NotificationClick,
+    /// An `irc:`/`ircs:` link to open; the window is already shown.
+    pub on_open_link: OpenLink,
 }
 
 /// What the tray menu and notification clicks ask of the app. They come from
 /// other threads (or native callbacks), so they travel over a channel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum Command {
     Show,
+    /// An `irc:`/`ircs:` link.
+    Open(String),
     /// A notification was clicked; carries the tag it was posted with.
     Clicked(u64),
     Quit,
 }
 pub(crate) type Commands = async_channel::Sender<Command>;
 
+/// Made before `init` so links handed over at launch (macOS's open-URLs event, a second launch)
+/// wait in it until the app can take them.
+fn channel() -> &'static (Commands, async_channel::Receiver<Command>) {
+    static CHANNEL: std::sync::OnceLock<(Commands, async_channel::Receiver<Command>)> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(async_channel::unbounded)
+}
+
 struct State {
     open_main_window: Rc<dyn Fn(&mut App)>,
     on_notification_click: NotificationClick,
+    on_open_link: OpenLink,
     shutdown: ShutdownHook,
     close_to_tray: bool,
     /// Windows and Linux cannot hide a GPUI window, so closing to the tray
@@ -91,13 +106,14 @@ pub fn init(cx: &mut App, config: Config) {
     // Quitting is decided here (last window closed, tray Quit, menu), never by GPUI on its own.
     cx.set_quit_mode(QuitMode::Explicit);
 
-    let (tx, rx) = async_channel::unbounded();
+    let (tx, rx) = channel().clone();
     notify::set_commands(tx.clone());
     menus::init(cx);
 
     cx.set_global(State {
         open_main_window: config.open_main_window,
         on_notification_click: config.on_notification_click,
+        on_open_link: config.on_open_link,
         shutdown: config.shutdown,
         close_to_tray: config.close_to_tray,
         in_tray: false,
@@ -133,6 +149,11 @@ pub fn init(cx: &mut App, config: Config) {
         while let Ok(command) = rx.recv().await {
             cx.update(|cx| match command {
                 Command::Show => show_main_window(cx),
+                Command::Open(url) => {
+                    show_main_window(cx);
+                    let hook = cx.global::<State>().on_open_link.clone();
+                    hook(url, cx);
+                }
                 Command::Clicked(tag) => {
                     show_main_window(cx);
                     let hook = cx.global::<State>().on_notification_click.clone();
@@ -149,6 +170,30 @@ pub fn init(cx: &mut App, config: Config) {
 /// `Application`, before `run`.
 pub fn on_reopen(app: &Application) {
     app.on_reopen(show_main_window);
+}
+
+/// `irc://` links the OS hands over (macOS: a click in a browser, or opening one while Hearth
+/// is not running). GPUI only offers this on the `Application`, before `run`.
+pub fn on_open_urls(app: &Application) {
+    let tx = channel().0.clone();
+    app.on_open_urls(move |urls| {
+        for url in urls.into_iter().filter(|u| hearth_model::irc_url::is_irc_url(u)) {
+            let _ = tx.try_send(Command::Open(url));
+        }
+    });
+}
+
+/// Takes the launch's own requests and those of later launches (see `instance`).
+pub fn serve_instance(primary: instance::Primary, at_launch: Vec<instance::Request>) {
+    let tx = channel().0.clone();
+    let send = move |request| {
+        let _ = tx.try_send(match request {
+            instance::Request::Show => Command::Show,
+            instance::Request::Open(url) => Command::Open(url),
+        });
+    };
+    at_launch.into_iter().for_each(&send);
+    primary.serve(send);
 }
 
 /// Call on the main window as it opens, so closing it can hide to the tray.

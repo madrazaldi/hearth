@@ -70,6 +70,9 @@ copyright = "Copyright (c) the Hearth contributors"
 before-packaging-command = "cargo build --release -p hearth-app"
 # Paths are relative to this crate. macOS uses the .icns, Windows the .ico, Linux the PNGs.
 icons = ["assets/icons/icon.icns", "assets/icons/icon.ico", "assets/icons/*.png"]
+# irc:// and ircs:// links open in Hearth: CFBundleURLTypes on macOS, x-scheme-handler in the
+# generated .desktop file on Linux, and the URL protocol registry keys from the Windows installers.
+deep-link-protocols = [{ schemes = ["irc", "ircs"], name = "IRC link", role = "viewer" }]
 
 [package.metadata.packager.macos]
 minimum-system-version = "12.0"

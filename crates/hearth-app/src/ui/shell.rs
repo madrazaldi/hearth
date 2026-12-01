@@ -625,6 +625,10 @@ impl ChatWindow {
     fn handle(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             UiAction::DialogClosed(serial) => self.dialog_closed(serial, cx),
+            // irc:// links open here, never in the OS.
+            UiAction::OpenUrl(url) if hearth_model::irc_url::is_irc_url(&url) => {
+                self.act(cx, |app| app.open_irc_url(&url));
+            }
             UiAction::OpenUrl(url) => {
                 if let Err(e) = crate::platform::open_url(cx, &url) {
                     self.act(cx, |app| app.toast_error(e));

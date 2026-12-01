@@ -59,7 +59,10 @@ pub fn init_ui(cx: &mut App) {
 }
 
 pub fn run() {
-    let boot = match host::mock_from_env() {
+    let mock = host::mock_from_env();
+    // Before the engine opens the database, which only one process may use.
+    let instance = if mock.is_none() { claim_instance() } else { None };
+    let boot = match mock {
         Some(options) => Boot::Mock(options),
         None => match host::open_core() {
             Ok(boot) => boot,
@@ -80,14 +83,23 @@ pub fn run() {
 
     let app = gpui_kit::application().with_assets(Assets);
     platform::on_reopen(&app); // Dock click with no window open
+    platform::on_open_urls(&app); // irc:// links from the OS (macOS)
     let mut boot = Some(boot);
+    let mut instance = instance;
     app.run(move |cx| {
         init_ui(cx);
         let on_notification_click = Rc::new(|tag, cx: &mut App| {
             let hearth = host::hearth(cx);
             hearth.update(cx, |h, cx| h.notification_clicked(tag, cx));
         });
-        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray, on_notification_click });
+        let on_open_link = Rc::new(|url: String, cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.act(cx, |app| app.open_irc_url(&url)));
+        });
+        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray, on_notification_click, on_open_link });
+        if let Some((primary, at_launch)) = instance.take() {
+            platform::serve_instance(primary, at_launch);
+        }
         ui::keys::init(cx);
         if let Some(boot) = boot.take() {
             Hearth::install(boot, true, cx);
@@ -105,6 +117,26 @@ pub fn run() {
             cx.activate(true);
         }
     });
+}
+
+/// Makes this the only Hearth on its data directory, or hands this launch's links to the one
+/// that is running and exits.
+fn claim_instance() -> Option<(platform::instance::Primary, Vec<platform::instance::Request>)> {
+    use platform::instance::{self, Claim};
+    let requests = instance::requests_from_args(std::env::args().skip(1));
+    match instance::claim(&hearth_core::paths::app_dirs().data, &requests) {
+        Ok(Claim::Primary(primary)) => Some((primary, requests)),
+        Ok(Claim::Forwarded) => std::process::exit(0),
+        Ok(Claim::Unreachable(e)) => {
+            eprintln!("hearth: Hearth is already running but did not answer: {e}");
+            std::process::exit(1);
+        }
+        // No lock (a read-only or odd filesystem): run anyway, as before there was one.
+        Err(e) => {
+            log::warn!("could not take the single-instance lock: {e}");
+            None
+        }
+    }
 }
 
 /// A function of its own because the platform layer reopens the window after

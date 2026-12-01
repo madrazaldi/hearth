@@ -138,7 +138,8 @@ impl SettingsView {
         let is_new = id == "new";
         let row = self.data.servers.iter().find(|r| r.config.id == id).cloned();
         let cfg: ServerConfig = if is_new {
-            ServerConfig::default()
+            // Filled in by an irc:// link to a server we do not know yet.
+            hearth(cx).update(cx, |h, _| h.app.server_draft.take()).unwrap_or_default()
         } else if let Some(r) = &row {
             r.config.clone()
         } else {
