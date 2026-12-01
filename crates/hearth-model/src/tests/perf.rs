@@ -1,10 +1,10 @@
 //! The hot paths on a busy channel (5k members, 10k lines): what they
 //! return, and that the caches hold.
 
-use crate::buffer::collate;
+use crate::buffer::{collate, MAX_LINES, TRIM_TO};
 use crate::irc::iso_time;
 use crate::testing::*;
-use crate::types::{ConnStatus, IrcEvent, ServerConfig};
+use crate::types::{ConnStatus, IrcEvent, Line, LineType, ServerConfig};
 use crate::App;
 
 fn nick(i: usize) -> String {
@@ -138,4 +138,84 @@ fn members_follow_a_change_of_casemapping_and_prefixes() {
     let roster = app.conn(CONN).unwrap().roster_rev();
     feed(&mut app, &[":srv METADATA amy display-name * :Amy A."]);
     assert!(app.conn(CONN).unwrap().roster_rev() > roster, "so is one from before a display name changed");
+}
+
+// ── The msgid index ───────────────────────────────────────────
+
+fn msg(id: u64, time: i64, msgid: &str) -> Line {
+    let mut l = Line::new(id, time, LineType::Privmsg, "a", msgid);
+    l.msgid = Some(msgid.to_string());
+    l
+}
+
+#[test]
+fn the_msgid_index_grows_with_live_lines_instead_of_being_rebuilt() {
+    let mut app = big(3, 50);
+    assert_eq!(buf(&app, "#big").find_msgid("m7").map(|l| l.text.as_str()), Some("line 7 about the deploy"));
+    let builds = buf(&app, "#big").msgid_index_builds();
+    for i in 50..150 {
+        feed(&mut app, &[&format!("@msgid=m{i};time={} :User0!u@h PRIVMSG #big :line {i}", iso_time(NOW + i))]);
+        assert_eq!(buf(&app, "#big").find_msgid(&format!("m{i}")).map(|l| l.text.clone()), Some(format!("line {i}")));
+        assert!(buf(&app, "#big").find_msgid("m7").is_some());
+    }
+    assert_eq!(buf(&app, "#big").msgid_index_builds(), builds, "100 lines in, the index was never built again");
+    assert!(buf(&app, "#big").find_msgid("nope").is_none());
+}
+
+#[test]
+fn the_msgid_index_stays_right_when_lines_move() {
+    let mut app = big(3, 0);
+    let b = app.conn_mut(CONN).unwrap().buffer_mut("#big").unwrap();
+    let find = |b: &crate::Buffer, m: &str| b.find_msgid(m).map(|l| (l.id, l.redacted));
+    for i in 0..10 {
+        b.push(msg(i + 1, 1000 + i as i64 * 10, &format!("a{i}")));
+    }
+    assert_eq!(find(b, "a4"), Some((5, false)));
+
+    // A line with an older server time slots in before the end.
+    b.push(msg(50, 1015, "late"));
+    assert_eq!(b.lines()[2].msgid.as_deref(), Some("late"));
+    for (m, id) in [("late", 50), ("a1", 2), ("a2", 3), ("a9", 10)] {
+        assert_eq!(find(b, m), Some((id, false)), "{m} after an insert");
+    }
+
+    // History merged in ahead of everything.
+    b.merge(vec![msg(60, 500, "old1"), msg(61, 600, "old2"), msg(62, 1000, "a0")]);
+    assert_eq!(b.lines().len(), 13, "a0 was already here");
+    for (m, id) in [("old1", 60), ("old2", 61), ("a0", 1), ("late", 50), ("a9", 10)] {
+        assert_eq!(find(b, m), Some((id, false)), "{m} after a merge");
+    }
+
+    b.redact("a4");
+    assert_eq!(find(b, "a4"), Some((5, true)), "a deleted message is still found, as deleted");
+    b.react("a5", "+1", "bob");
+    assert_eq!(b.find_msgid("a5").map(|l| l.reactions.len()), Some(1));
+
+    b.set_lines(vec![msg(70, 10, "x"), msg(71, 20, "y")]);
+    assert_eq!((find(b, "y"), find(b, "a4")), (Some((71, false)), None));
+    b.push(msg(72, 30, "z"));
+    assert_eq!(find(b, "z"), Some((72, false)));
+    b.clear();
+    assert_eq!((find(b, "x"), find(b, "z")), (None, None));
+    b.push(msg(73, 40, "again"));
+    assert_eq!(find(b, "again"), Some((73, false)));
+}
+
+#[test]
+fn the_msgid_index_follows_the_trim_at_the_line_cap() {
+    let mut app = big(3, 0);
+    let b = app.conn_mut(CONN).unwrap().buffer_mut("#big").unwrap();
+    b.set_lines((0..MAX_LINES as u64).map(|i| msg(i + 1, i as i64, &format!("m{i}"))).collect());
+    assert!(b.find_msgid("m0").is_some());
+    let builds = b.msgid_index_builds();
+    for i in MAX_LINES as u64..MAX_LINES as u64 + 5 {
+        b.push(msg(i + 1, i as i64, &format!("m{i}")));
+    }
+    assert_eq!(b.lines().len(), TRIM_TO + 4, "the first push past the cap trimmed");
+    let cut = MAX_LINES + 1 - TRIM_TO;
+    assert!(b.find_msgid(&format!("m{}", cut - 1)).is_none(), "trimmed lines are gone from the index");
+    for i in [cut, cut + 1, MAX_LINES - 1, MAX_LINES, MAX_LINES + 4] {
+        assert_eq!(b.find_msgid(&format!("m{i}")).map(|l| l.id), Some(i as u64 + 1), "m{i}");
+    }
+    assert_eq!(b.msgid_index_builds(), builds, "and trimming did not rebuild it");
 }

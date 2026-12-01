@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 /// Rows are windowed by the UI, so the cap is about memory and the O(n)
-/// derivations per new line (unread counts, msgid index, timeline).
+/// derivations per new line (unread counts, timeline).
 pub const MAX_LINES: usize = 20_000;
 /// Trimmed in chunks so a busy channel doesn't shift the array on every line.
 pub const TRIM_TO: usize = 18_000;
@@ -115,6 +115,17 @@ pub(crate) fn collate(a: &str, b: &str) -> Ordering {
     a.chars().map(key).cmp(b.chars().map(key))
 }
 
+/// Where each msgid is in `lines`, kept up as lines arrive at the end.
+#[derive(Default)]
+struct MsgidIndex {
+    /// False until built, and after lines moved (history merged, a late line slotted in).
+    valid: bool,
+    /// Lines trimmed off the front since the positions were recorded.
+    base: usize,
+    at: HashMap<String, usize>,
+    builds: u32,
+}
+
 /// The order of `members` by rank then name, as positions in the map.
 struct SortedMembers {
     rev: u64,
@@ -164,7 +175,7 @@ pub struct Buffer {
     lines_rev: u64,
     members_rev: u64,
     counts: Cell<Option<(u64, i64, Counts)>>,
-    msgid_index: RefCell<(u64, HashMap<String, usize>)>,
+    msgid_index: RefCell<MsgidIndex>,
     sorted: RefCell<Option<SortedMembers>>,
     sorts: Cell<u32>,
 }
@@ -206,7 +217,7 @@ impl Buffer {
             lines_rev: 1,
             members_rev: 1,
             counts: Cell::new(None),
-            msgid_index: RefCell::new((0, HashMap::new())),
+            msgid_index: RefCell::new(MsgidIndex::default()),
             sorted: RefCell::new(None),
             sorts: Cell::new(0),
         }
@@ -279,6 +290,7 @@ impl Buffer {
     /// Replaces every line (tests, `/clear`).
     pub fn set_lines(&mut self, lines: Vec<Line>) {
         self.lines = lines;
+        self.msgid_index.get_mut().valid = false;
         self.touch_lines();
     }
 
@@ -299,16 +311,23 @@ impl Buffer {
 
     pub fn find_msgid(&self, msgid: &str) -> Option<&Line> {
         let mut idx = self.msgid_index.borrow_mut();
-        if idx.0 != self.lines_rev {
-            idx.1.clear();
+        if !idx.valid {
+            idx.at.clear();
             for (i, l) in self.lines.iter().enumerate() {
                 if let Some(m) = &l.msgid {
-                    idx.1.insert(m.clone(), i);
+                    idx.at.insert(m.clone(), i);
                 }
             }
-            idx.0 = self.lines_rev;
+            idx.base = 0;
+            idx.valid = true;
+            idx.builds += 1;
         }
-        idx.1.get(msgid).and_then(|i| self.lines.get(*i))
+        idx.at.get(msgid).and_then(|i| self.lines.get(*i - idx.base))
+    }
+
+    /// How often the msgid index was built from scratch (tests).
+    pub fn msgid_index_builds(&self) -> u32 {
+        self.msgid_index.borrow().builds
     }
 
     pub fn line_by_id(&self, id: u64) -> Option<&Line> {
@@ -362,9 +381,24 @@ impl Buffer {
             Some(last) if last.time > line.time => self.lines.partition_point(|l| l.time <= line.time),
             _ => self.lines.len(),
         };
+        let idx = self.msgid_index.get_mut();
+        if idx.valid {
+            if at < self.lines.len() {
+                // Every later line moves.
+                idx.valid = false;
+            } else if let Some(m) = &line.msgid {
+                idx.at.insert(m.clone(), idx.base + at);
+            }
+        }
         self.lines.insert(at, line);
         if self.lines.len() > MAX_LINES {
-            self.lines.drain(..self.lines.len() - TRIM_TO);
+            let cut = self.lines.len() - TRIM_TO;
+            self.lines.drain(..cut);
+            if idx.valid {
+                idx.base += cut;
+                let base = idx.base;
+                idx.at.retain(|_, i| *i >= base);
+            }
             self.history = HistoryState::Idle;
             // Paging back from the new oldest line covers a gap that was cut off.
             if let Some(first) = self.lines.first().map(|l| l.time) {
@@ -381,6 +415,7 @@ impl Buffer {
         }
         if let Some(next) = merge_lines(&self.lines, incoming) {
             self.lines = next;
+            self.msgid_index.get_mut().valid = false;
             self.touch_lines();
         }
     }
