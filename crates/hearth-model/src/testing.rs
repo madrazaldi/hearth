@@ -106,7 +106,7 @@ pub fn notifications(app: &mut App) -> Vec<(String, String)> {
     notes
         .into_iter()
         .filter_map(|e| match e {
-            Effect::Notify { title, body } => Some((title, body)),
+            Effect::Notify { title, body, .. } => Some((title, body)),
             _ => None,
         })
         .collect()

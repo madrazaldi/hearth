@@ -102,7 +102,7 @@ pub struct ChatWindow {
     members: Option<MemberCache>,
     chrome: Option<Chrome>,
     /// The `chrome_revision` and filter the message list was last given.
-    messages_at: Option<(u64, String)>,
+    messages_at: Option<(u64, u64, String)>,
     rebuilds: Rebuilds,
     topic_open: bool,
     last_active: Option<BufId>,
@@ -170,6 +170,8 @@ impl ChatWindow {
             // Auto-away and read markers follow whether the window is in front.
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 let active = window.is_window_active();
+                // macOS and Windows announce no change to reduced motion; read it again on coming back.
+                gpui_kit::base::apply_system_reduce_motion(cx);
                 this.act(cx, move |app| app.set_focused(active));
             }),
         ];
@@ -203,8 +205,12 @@ impl ChatWindow {
         let active = window.is_window_active();
         this.act(cx, move |app| app.set_focused(active));
         this.sync(window, cx);
-        // The dialog layer exists once the window is up.
-        cx.defer_in(window, |this, window, cx| this.open_from_env(window, cx));
+        // The dialog layer exists once the window is up: an overlay the model already has open
+        // (the window was re-created from the tray) is shown then.
+        cx.defer_in(window, |this, window, cx| {
+            this.sync(window, cx);
+            this.open_from_env(window, cx);
+        });
         this
     }
 
@@ -238,6 +244,11 @@ impl ChatWindow {
     /// How often each part was rebuilt so far.
     pub fn rebuilds(&self) -> Rebuilds {
         self.rebuilds
+    }
+
+    /// The message list (tests).
+    pub fn message_list(&self) -> Entity<MessageList> {
+        self.messages.clone()
     }
 
     /// How many rows the message list shows (after the filter).
@@ -274,7 +285,8 @@ impl ChatWindow {
         // Typing moves only the model's `revision`: everything but the composer goes by
         // `chrome_revision`, so a keystroke rebuilds the composer's view and nothing else.
         let rev = self.hearth.read(cx).app.chrome_revision();
-        let messages_at = Some((rev, filter.clone()));
+        // A finished image decode changes a row's height without touching the model.
+        let messages_at = Some((rev, self.hearth.read(cx).images.ready(), filter.clone()));
         let messages_stale = self.messages_at != messages_at;
         let (theme, view, composer, welcoming) = {
             let h = self.hearth.read(cx);
@@ -374,6 +386,9 @@ impl ChatWindow {
 
     /// Show the dialog the model (or an image click) asks for, and only that one.
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.root::<gpui_kit::base::Root>().flatten().is_none() {
+            return;
+        }
         let welcoming = self.welcome.is_some();
         let mut flags = self.flags_now(cx);
         let fresh = (0..6).find(|&i| flags[i] && !self.flags[i]);
@@ -694,6 +709,10 @@ impl ChatWindow {
     fn handle(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             UiAction::DialogClosed(serial) => self.dialog_closed(serial, cx),
+            // irc:// links open here, never in the OS.
+            UiAction::OpenUrl(url) if hearth_model::irc_url::is_irc_url(&url) => {
+                self.act(cx, |app| app.open_irc_url(&url));
+            }
             UiAction::OpenUrl(url) => {
                 if let Err(e) = crate::platform::open_url(cx, &url) {
                     self.act(cx, |app| app.toast_error(e));
@@ -733,6 +752,16 @@ impl ChatWindow {
             UiAction::React(id, emoji) => {
                 if let Some((buf, line)) = self.line(id, cx) {
                     self.act(cx, |app| app.react(&buf, &line, &emoji));
+                }
+            }
+            UiAction::ScrollMessages(to) => self.messages.update(cx, |m, cx| m.scroll_by_key(to, cx)),
+            UiAction::JumpToReply(id) => {
+                if let Some((buf, line)) = self.line(id, cx)
+                    && let Some(msgid) = line.reply_to
+                {
+                    // An unloaded parent is older than the reply: history loads back from there.
+                    let time = self.hearth.read(cx).app.buffer(&buf).and_then(|b| b.find_msgid(&msgid)).map_or(line.time, |p| p.time);
+                    self.act(cx, |app| app.jump_to(&buf, time, Some(&msgid)));
                 }
             }
             UiAction::CopyLine(id) => {

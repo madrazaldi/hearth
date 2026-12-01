@@ -91,6 +91,8 @@ pub fn shortcut_groups(p: Platform) -> Vec<ShortcutGroup> {
                 sc(&[&["\u{2191}"], &["\u{2193}"]], "Input history"),
                 sc(&[&["\u{21e7}", "\u{21b5}"]], "New line"),
                 sc(&[&[m, "B"], &[m, "I"], &[m, "U"]], "Bold, italic, underline"),
+                sc(&[&["PgUp"], &["PgDn"]], "Scroll messages"),
+                sc(&[&["Home"], &["End"]], "Oldest / newest messages (empty box)"),
             ],
         },
     ]
@@ -199,6 +201,12 @@ mod tests {
         assert_eq!(action_for("arrowdown", Mods { alt: true, shift: true, ..Mods::default() }), Some(Action::NextUnread));
         assert_eq!(action_for("k", Mods::default()), None);
         assert_eq!(action_for("escape", Mods::default()), Some(Action::Escape));
+    }
+
+    #[test]
+    fn the_message_scrolling_keys_are_listed() {
+        let labels: Vec<_> = shortcut_groups(Platform::Mac).into_iter().flat_map(|g| g.items).map(|i| i.label).collect();
+        assert!(labels.contains(&"Scroll messages") && labels.contains(&"Oldest / newest messages (empty box)"));
     }
 
     #[test]

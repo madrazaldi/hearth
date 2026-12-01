@@ -29,7 +29,9 @@ use hearth_model::rows::{EventPart, RowKind, event_glyph, event_parts, row_kind,
 use hearth_model::state::PreviewState;
 use hearth_model::timeline::Item;
 use hearth_model::types::{Layout, Line, LineType, Settings};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 const OVERDRAW: f32 = 1000.;
@@ -38,6 +40,10 @@ const THUMB_H: f32 = 280.;
 const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "🎉", "😮", "😢", "👀", "✅"];
 /// Rows from the top at which older history is requested.
 const NEAR_TOP: usize = 6;
+/// Rows either side of the scroll top whose content is watched for changes in height.
+/// GPUI measures the rows on screen again every frame, but keeps the heights of the
+/// overdraw band and of rows scrolled past; beyond this they are re-measured when shown.
+const WATCHED: usize = 200;
 
 /// The slice of `Settings` the list reads.
 #[derive(Clone, Copy, PartialEq)]
@@ -66,6 +72,13 @@ impl From<&Settings> for MessageSettings {
     }
 }
 
+/// Animations start on their own only when asked to and the system does not ask for reduced motion
+/// (GPUI Base reads the preference into `App::reduce_motion`). Hovering one still plays it: that is
+/// the reader's own request.
+fn autoplays(setting: bool, reduce_motion: bool) -> bool {
+    setting && !reduce_motion
+}
+
 // ── The list view ───────────────────────────────────────────
 
 pub struct MessageList {
@@ -79,6 +92,9 @@ pub struct MessageList {
     revealed: HashSet<u64>,
     /// The line whose animated image is under the pointer, so it plays.
     playing: Option<u64>,
+    /// What each painted row was drawn from (`row_sig`), by item key, to know which
+    /// measured rows to measure again when a line, a preview or a picture changes.
+    sigs: Rc<RefCell<HashMap<String, u64>>>,
     dispatch: Dispatch,
 }
 
@@ -110,6 +126,7 @@ impl MessageList {
             flipped: HashSet::new(),
             revealed: HashSet::new(),
             playing: None,
+            sigs: Rc::default(),
             dispatch,
         }
     }
@@ -117,6 +134,8 @@ impl MessageList {
     /// Bind new data. The rows that did not change keep their measured heights and the
     /// scroll position; a different buffer resets and jumps to the newest line.
     pub fn set_view(&mut self, view: MessagesView, settings: MessageSettings, cx: &mut Context<Self>) {
+        let settings = MessageSettings { autoplay: autoplays(settings.autoplay, cx.reduce_motion()), ..settings };
+        let unchanged = self.settings == settings && self.view.as_ref().is_some_and(|v| same_view(v, &view));
         // A new filter is a different list: start again from its end.
         let same_buffer = self.view.as_ref().is_some_and(|v| v.buffer == view.buffer);
         let same_list = same_buffer && self.view.as_ref().is_some_and(|v| v.filter == view.filter);
@@ -124,6 +143,7 @@ impl MessageList {
             self.state.reset(view.timeline.items.len());
             self.state.set_follow_mode(FollowMode::Tail);
             self.state.scroll_to_end();
+            self.sigs.borrow_mut().clear();
             if !same_buffer {
                 self.expanded.clear();
                 self.flipped.clear();
@@ -147,7 +167,53 @@ impl MessageList {
         }
         self.view = Some(Rc::new(view));
         self.settings = settings;
-        cx.notify();
+        let remeasured = same_list && self.remeasure_changed(cx);
+        // The host syncs on every model revision, most of which (typing, the member list) leave
+        // the list as it was.
+        if !unchanged || remeasured {
+            cx.notify();
+        }
+    }
+
+    /// Measure again the watched rows whose content changed since they were painted:
+    /// a preview or picture that loaded, a reaction, a redaction, a row that became a
+    /// continuation. Rows that were not painted keep their estimate and need nothing.
+    fn remeasure_changed(&mut self, cx: &App) -> bool {
+        let Some(view) = self.view.clone() else { return false };
+        let items = &view.timeline.items;
+        let top = self.state.logical_scroll_top().item_ix.min(items.len());
+        let mut sigs = self.sigs.borrow_mut();
+        if sigs.is_empty() {
+            return false;
+        }
+        let mut kept = HashMap::with_capacity(sigs.len());
+        let mut changed = false;
+        for (ix, item) in items.iter().enumerate().take((top + WATCHED).min(items.len())).skip(top.saturating_sub(WATCHED)) {
+            let Some(old) = sigs.remove(item.key()) else { continue };
+            let new = row_sig(item, &view.buffer, &self.settings, cx);
+            if new != old {
+                self.state.remeasure_items(ix..ix + 1);
+                changed = true;
+            }
+            kept.insert(item.key().to_string(), new);
+        }
+        *sigs = kept;
+        changed
+    }
+
+    /// Whether animations play without being hovered (tests).
+    pub fn autoplay(&self) -> bool {
+        self.settings.autoplay
+    }
+
+    /// The list's idea of where row `ix` is, from its last layout (tests).
+    pub fn item_bounds(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.state.bounds_for_item(ix)
+    }
+
+    /// The row showing line `id` (tests).
+    pub fn item_of(&self, id: u64, cx: &App) -> Option<usize> {
+        self.item_of_line(id, cx)
     }
 
     /// How many rows the list has, after the filter.
@@ -174,6 +240,29 @@ impl MessageList {
         self.state.set_follow_mode(FollowMode::Normal);
         self.state.scroll_to(ListOffset { item_ix: n, offset_in_item: px(0.) });
         cx.notify();
+    }
+
+    /// Page Up/Down by most of the visible height, so a line of context stays; Home/End to either end.
+    pub fn scroll_by_key(&mut self, to: Scroll, cx: &mut Context<Self>) {
+        let page = self.state.viewport_bounds().size.height * 0.85;
+        match to {
+            Scroll::PageUp => {
+                self.state.set_follow_mode(FollowMode::Normal);
+                self.state.scroll_by(-page);
+            }
+            Scroll::PageDown => self.state.scroll_by(page),
+            Scroll::Top => {
+                self.state.set_follow_mode(FollowMode::Normal);
+                self.state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            }
+            Scroll::Bottom => return self.scroll_to_end(cx),
+        }
+        cx.notify();
+    }
+
+    /// The first row on screen (tests).
+    pub fn first_visible(&self) -> usize {
+        self.state.logical_scroll_top().item_ix
     }
 
     fn scrolled_up(&self) -> bool {
@@ -238,6 +327,7 @@ impl Render for MessageList {
             playing: self.playing,
             state: self.state.clone(),
             this: cx.weak_entity(),
+            sigs: self.sigs.clone(),
         });
         let list = list(self.state.clone(), move |ix, window, cx| render_item(ix, &ctx, window, cx)).size_full().min_h_0().pb(px(6.));
         let show_latest = self.scrolled_up();
@@ -295,6 +385,19 @@ impl Render for MessageList {
     }
 }
 
+/// Whether two bindings would draw the same rows (the lines themselves are compared by `lines_rev`).
+fn same_view(a: &MessagesView, b: &MessagesView) -> bool {
+    a.buffer == b.buffer
+        && std::sync::Arc::ptr_eq(&a.timeline, &b.timeline)
+        && a.lines_rev == b.lines_rev
+        && a.me == b.me
+        && a.channel == b.channel
+        && a.can_react == b.can_react
+        && a.flash == b.flash
+        && a.unread == b.unread
+        && a.filter == b.filter
+}
+
 // ── Rows ────────────────────────────────────────────────────
 
 struct RowCtx {
@@ -307,6 +410,54 @@ struct RowCtx {
     playing: Option<u64>,
     state: ListState,
     this: WeakEntity<MessageList>,
+    sigs: Rc<RefCell<HashMap<String, u64>>>,
+}
+
+/// A digest of everything a row is drawn from beyond the view and the list's own
+/// toggles (which re-measure themselves), so a change in it means the row may have
+/// changed height.
+fn row_sig(item: &Item, buf: &BufferId, st: &MessageSettings, cx: &App) -> u64 {
+    let h = host(cx);
+    let mut s = std::hash::DefaultHasher::new();
+    std::mem::discriminant(item).hash(&mut s);
+    let lines = h.app.buffer(buf).map(|b| b.lines()).unwrap_or_default();
+    let line = |li: usize, s: &mut std::hash::DefaultHasher| {
+        let Some(l) = lines.get(li) else { return };
+        (l.id, l.kind, &l.nick, &l.text, l.redacted, &l.reactions, &l.reply_to, &l.prefix, l.highlight).hash(s);
+    };
+    match item {
+        Item::Day { label, .. } => label.hash(&mut s),
+        Item::Unread { .. } => {}
+        Item::Gap { .. } => h.app.can_fill_gap(buf).hash(&mut s),
+        Item::Run { lines: run, .. } => run.iter().for_each(|&li| line(li, &mut s)),
+        Item::Line { line: li, cont, .. } => {
+            cont.hash(&mut s);
+            line(*li, &mut s);
+            let Some(l) = lines.get(*li) else { return s.finish() };
+            match row_kind(l) {
+                RowKind::Whois => h.app.whois_card(l).is_some().hash(&mut s),
+                RowKind::Block => lines.len().hash(&mut s),
+                RowKind::Event => {}
+                RowKind::Talk => {
+                    let info = h.app.row_info(buf, l);
+                    (&info.display_name, &info.reply_to, &info.clock).hash(&mut s);
+                    avatar_pic(h, info.avatar).0.is_some().hash(&mut s);
+                    if let Some(url) = info.preview_url.filter(|_| st.link_previews && !l.redacted) {
+                        match h.app.preview(&url) {
+                            PreviewState::Ready(p) => {
+                                let key = format!("p:{url}");
+                                let ready = h.images.settled(&key) && (!p.animated || h.images.settled(&format!("still:{key}")));
+                                (1u8, &p.kind, p.image.is_some(), ready, p.width, p.height, p.animated, &p.title, &p.description, &p.site).hash(&mut s);
+                            }
+                            PreviewState::Loading | PreviewState::NotLoaded => 2u8.hash(&mut s),
+                            PreviewState::Unavailable => 3u8.hash(&mut s),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.finish()
 }
 
 /// What a message row needs beyond the line, read from the model while painting.
@@ -324,15 +475,45 @@ struct RowData {
 
 /// A link preview as the row draws it.
 enum PreviewView {
-    Page { url: String, site: Option<String>, title: Option<String>, description: Option<String>, image: Option<ImageView> },
-    Image { url: String, image: ImageView, nsfw: bool },
-    File { url: String, name: String, kind: String },
+    Page {
+        url: String,
+        site: Option<String>,
+        title: Option<String>,
+        description: Option<String>,
+        image: Option<Pict>,
+    },
+    Image {
+        url: String,
+        image: ImageView,
+        nsfw: bool,
+    },
+    /// An inline image still being decoded, at the size it will take.
+    Pending {
+        width: f32,
+        height: f32,
+    },
+    File {
+        url: String,
+        name: String,
+        kind: String,
+    },
 }
 
-fn image_of(h: &crate::host::Hearth, key: &str, data: &str, w: Option<u32>, hgt: Option<u32>, animated: bool) -> Option<ImageView> {
-    let src = h.images.get(key, data)?;
+/// A picture, or the box it will fill once decoded.
+enum Pict {
+    Ready(ImageView),
+    Pending,
+}
+
+/// `None` when the data does not decode.
+fn image_of(h: &crate::host::Hearth, key: &str, data: &str, w: Option<u32>, hgt: Option<u32>, animated: bool) -> Option<Pict> {
+    let Some(src) = h.images.get(key, data) else { return (!h.images.settled(key)).then_some(Pict::Pending) };
     let still = animated.then(|| h.images.still(key, data)).flatten();
-    Some(ImageView { src, animated, still, width: w.unwrap_or(0) as f32, height: hgt.unwrap_or(0) as f32 })
+    // Wait for the resting frame rather than play the animation meanwhile.
+    if animated && still.is_none() && !h.images.settled(&format!("still:{key}")) {
+        return Some(Pict::Pending);
+    }
+    Some(Pict::Ready(ImageView { src, animated, still, width: w.unwrap_or(0) as f32, height: hgt.unwrap_or(0) as f32 }))
 }
 
 fn preview_of(h: &crate::host::Hearth, url: &str, st: &MessageSettings, nsfw: bool) -> Option<PreviewView> {
@@ -346,10 +527,10 @@ fn preview_of(h: &crate::host::Hearth, url: &str, st: &MessageSettings, nsfw: bo
     };
     let key = format!("p:{url}");
     match p.kind.as_str() {
-        "image" if st.inline_images && p.image.is_some() => {
-            let image = image_of(h, &key, p.image.as_deref()?, p.width, p.height, p.animated)?;
-            Some(PreviewView::Image { url: url.to_string(), image, nsfw })
-        }
+        "image" if st.inline_images && p.image.is_some() => match image_of(h, &key, p.image.as_deref()?, p.width, p.height, p.animated)? {
+            Pict::Ready(image) => Some(PreviewView::Image { url: url.to_string(), image, nsfw }),
+            Pict::Pending => Some(PreviewView::Pending { width: p.width.unwrap_or(0) as f32, height: p.height.unwrap_or(0) as f32 }),
+        },
         "image" | "media" => Some(PreviewView::File { url: url.to_string(), name: media::file_name(url), kind: media_label(&p) }),
         "page" => Some(PreviewView::Page {
             url: url.to_string(),
@@ -387,6 +568,7 @@ fn row_data(c: &RowCtx, line: &Line, cx: &App) -> RowData {
 fn render_item(ix: usize, c: &RowCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let p = cx.hearth().clone();
     let Some(item) = c.view.timeline.items.get(ix) else { return div().into_any_element() };
+    c.sigs.borrow_mut().insert(item.key().to_string(), row_sig(item, &c.view.buffer, &c.st, cx));
     let el = match item {
         Item::Day { label, .. } => day_divider(label, &p).into_any_element(),
         Item::Unread { .. } => unread_divider(&p).into_any_element(),
@@ -607,11 +789,24 @@ fn message_row(data: RowData, order: u64, cont: bool, c: &RowCtx, p: &Palette, w
             }
             rt.segments(&segs, p);
         }
+        rt.copy_prefix(match l.kind {
+            // An action's text already starts with "* nick".
+            LineType::Action => format!("[{clock}] "),
+            LineType::Notice => format!("[{clock}] -{}- ", l.nick),
+            _ => format!("[{clock}] <{}> ", l.nick),
+        });
         rt.finish(SharedString::from(format!("body-{}", l.id)), order, c.dispatch.clone())
     };
 
     let quote = l.reply_to.as_ref().filter(|_| !l.redacted).map(|_| {
+        let (d, id) = (c.dispatch.clone(), l.id);
+        let hover = p.foreground;
         h_flex()
+            .id(SharedString::from(format!("quote-{id}")))
+            .debug_selector(move || format!("quote-{id}"))
+            .cursor_pointer()
+            .hover(move |s| s.text_color(hover))
+            .on_click(move |_, w, cx| d(UiAction::JumpToReply(id), w, cx))
             .max_w_full()
             .mt(px(2.))
             .mb(px(3.))
@@ -818,7 +1013,10 @@ fn preview_el(pv: &PreviewView, line_id: u64, revealed: bool, c: &RowCtx, p: &Pa
                         .children(title.clone().map(|t| div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.foreground).child(t)))
                         .children(description.clone().map(|t| div().text_size(px(12.5)).text_color(p.muted_foreground).line_clamp(3).child(t))),
                 )
-                .children(image.as_ref().map(|im| image_box(im, 88., 88., 8.)))
+                .children(image.as_ref().map(|im| match im {
+                    Pict::Ready(im) => image_box(im, 88., 88., 8.),
+                    Pict::Pending => placeholder(88., 88., 8., p),
+                }))
                 .into_any_element()
         }
         PreviewView::Image { url, image, nsfw } => {
@@ -888,6 +1086,10 @@ fn preview_el(pv: &PreviewView, line_id: u64, revealed: bool, c: &RowCtx, p: &Pa
                 })
                 .into_any_element()
         }
+        PreviewView::Pending { width, height } => {
+            let (w, h) = fit(*width, *height, THUMB_W, THUMB_H);
+            div().mt(px(6.)).mb(px(4.)).child(placeholder(w, h, 10., p)).into_any_element()
+        }
         PreviewView::File { url, name, kind } => {
             let url = url.clone();
             h_flex()
@@ -941,6 +1143,11 @@ pub fn thumb(im: &ImageView) -> (f32, f32) {
     (b.width as f32, b.height as f32)
 }
 
+/// The box a picture takes while it is decoded.
+fn placeholder(w: f32, h: f32, radius: f32, p: &Palette) -> AnyElement {
+    div().w(px(w)).h(px(h)).rounded(px(radius)).bg(p.muted).into_any_element()
+}
+
 /// A loaded picture, cropped to fill its box.
 pub fn image_box(im: &ImageView, w: f32, h: f32, radius: f32) -> AnyElement {
     img(im.src.clone()).w(px(w)).h(px(h)).rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element()
@@ -949,7 +1156,7 @@ pub fn image_box(im: &ImageView, w: f32, h: f32, radius: f32) -> AnyElement {
 // ── Events ──────────────────────────────────────────────────
 
 /// An event sentence as one wrapped text element, plus buttons it carries.
-fn event_text(l: &Line, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -> AnyElement {
+fn event_text(l: &Line, clock: &str, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -> AnyElement {
     let muted = p.muted_foreground;
     let mut rt = RichText::new(if l.kind == LineType::Error { p.destructive } else { muted });
     let nicks = c.st.nick_colors;
@@ -968,6 +1175,7 @@ fn event_text(l: &Line, order: u64, c: &RowCtx, p: &Palette, id: SharedString) -
             EventPart::JoinButton(channel) => join = Some(channel),
         }
     }
+    rt.copy_prefix(format!("[{clock}] "));
     let text = rt.finish(id, order, c.dispatch.clone());
     match join {
         None => text,
@@ -995,7 +1203,8 @@ fn event_row(l: &Line, order: u64, c: &RowCtx, p: &Palette, cx: &App) -> AnyElem
     let error = l.kind == LineType::Error;
     let gcolor = if error { p.destructive } else { p.muted_foreground };
     let g = || div().font_family(MONO).text_size(px(12.)).text_color(gcolor).child(event_glyph(l.kind));
-    let text = div().flex_1().min_w_0().text_size(px(c.st.font_size * 0.9)).child(event_text(l, order, c, p, SharedString::from(format!("ev-{}", l.id))));
+    let text =
+        div().flex_1().min_w_0().text_size(px(c.st.font_size * 0.9)).child(event_text(l, &clock, order, c, p, SharedString::from(format!("ev-{}", l.id))));
     let row = shell(("line", l.id), &group, false, c.view.flash == Some(l.id), p, c).py(px(2.));
     match c.st.layout {
         Layout::Cozy => row
@@ -1065,12 +1274,13 @@ fn run_row(key: &str, lines: &[usize], c: &RowCtx, p: &Palette, cx: &App) -> Any
 
     let details = open.then(|| {
         v_flex().mt(px(4.)).mb(px(2.)).gap(px(1.)).children(all.iter().map(|(li, l)| {
+            let clock = h.app.clock(l.time);
             h_flex()
                 .gap(px(8.))
                 .items_baseline()
-                .child(mono_time(h.app.clock(l.time), 11., p))
+                .child(mono_time(clock.clone(), 11., p))
                 .child(div().font_family(MONO).text_size(px(12.)).text_color(p.muted_foreground).child(event_glyph(l.kind)))
-                .child(div().child(event_text(l, text_order(*li), c, p, SharedString::from(format!("run-ev-{}", l.id)))))
+                .child(div().child(event_text(l, &clock, text_order(*li), c, p, SharedString::from(format!("run-ev-{}", l.id)))))
         }))
     });
     let clock = h.app.clock(first.time);
@@ -1130,6 +1340,7 @@ fn tools(l: &Line, can_reply: bool, can_delete: bool, c: &RowCtx, p: &Palette, g
             .h(px(24.))
             .rounded(px(6.75))
             .icon(icon("smile", 14., muted))
+            .accessibility_label("React")
             .tooltip("React");
         // One row of emoji under the toolbar, right-aligned with it, as before.
         Popover::new(SharedString::from(format!("react-{id}"))).anchor(Anchor::TopRight).p(px(4.)).trigger(trigger).content(move |_, _, cx| {
@@ -1180,4 +1391,16 @@ fn tools(l: &Line, can_reply: bool, can_delete: bool, c: &RowCtx, p: &Palette, g
 fn plain_message(text: &str, base: Hsla, id: impl Into<ElementId>, order: u64, dispatch: Dispatch, cx: &App) -> AnyElement {
     let _ = (HistMode::Before, strip_formatting(text));
     message_text(text, base, id, order, dispatch, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autoplays;
+
+    #[test]
+    fn reduced_motion_keeps_animations_still() {
+        assert!(autoplays(true, false));
+        assert!(!autoplays(true, true), "the system's request wins over the setting");
+        assert!(!autoplays(false, false));
+    }
 }

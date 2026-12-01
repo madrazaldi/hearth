@@ -572,7 +572,7 @@ fn on_message(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
             l.highlight = !base.is_self;
             put(conn, &here, l);
             if !base.is_self {
-                app.maybe_notify_in(conn, &here, &nick, &text, true);
+                app.maybe_notify_in(conn, &here, &nick, &text, true, (base.time, base.msgid.as_deref()));
             }
             return;
         }
@@ -595,7 +595,7 @@ fn on_message(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
     }
     b.push(l);
     if !base.is_self {
-        app.maybe_notify_in(conn, &key, &nick, &text, highlight || !is_chan);
+        app.maybe_notify_in(conn, &key, &nick, &text, highlight || !is_chan, (base.time, base.msgid.as_deref()));
     }
 }
 

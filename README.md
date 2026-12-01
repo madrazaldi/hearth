@@ -138,6 +138,8 @@ Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `
 | ↑ / ↓ | Input history |
 | ⇧↵ | New line |
 | ⌘B / ⌘I / ⌘U | Bold, italic or underline the selection |
+| PgUp / PgDn | Scroll the messages |
+| Home / End | Oldest / newest messages, from an empty box |
 
 On Windows and Linux, use Ctrl instead of ⌘ and Alt instead of ⌥.
 

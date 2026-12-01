@@ -59,7 +59,10 @@ pub fn init_ui(cx: &mut App) {
 }
 
 pub fn run() {
-    let boot = match host::mock_from_env() {
+    let mock = host::mock_from_env();
+    // Before the engine opens the database, which only one process may use.
+    let instance = if mock.is_none() { claim_instance() } else { None };
+    let boot = match mock {
         Some(options) => Boot::Mock(options),
         None => match host::open_core() {
             Ok(boot) => boot,
@@ -69,21 +72,49 @@ pub fn run() {
             }
         },
     };
-    let (shutdown, close_to_tray): (platform::ShutdownHook, bool) = match &boot {
+    let (shutdown, close_to_tray, window_state): (platform::ShutdownHook, bool, _) = match &boot {
         Boot::Core(core, _) => {
             let core = core.clone();
             let close_to_tray = core.close_to_tray();
-            (Arc::new(move |max| core.shutdown_gracefully(max)), close_to_tray)
+            (Arc::new(move |max| core.shutdown_gracefully(max)), close_to_tray, Some(hearth_core::paths::app_dirs().data.join("window.json")))
         }
-        Boot::Mock(_) => (Arc::new(|_| Box::pin(async {})), false),
+        Boot::Mock(_) => (Arc::new(|_| Box::pin(async {})), false, None),
     };
 
     let app = gpui_kit::application().with_assets(Assets);
     platform::on_reopen(&app); // Dock click with no window open
+    platform::on_open_urls(&app); // irc:// links from the OS (macOS)
     let mut boot = Some(boot);
+    let mut instance = instance;
     app.run(move |cx| {
         init_ui(cx);
-        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray });
+        let on_notification_click = Rc::new(|tag, cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.notification_clicked(tag, cx));
+        });
+        let on_open_link = Rc::new(|url: String, cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.act(cx, |app| app.open_irc_url(&url)));
+        });
+        let on_mark_all_read = Rc::new(|cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.act(cx, |app| app.mark_all_read()));
+        });
+        platform::init(
+            cx,
+            platform::Config {
+                open_main_window: Rc::new(open_main_window),
+                shutdown,
+                close_to_tray,
+                on_notification_click,
+                on_open_link,
+                on_mark_all_read,
+                window_state,
+            },
+        );
+        if let Some((primary, at_launch)) = instance.take() {
+            platform::serve_instance(primary, at_launch);
+        }
         ui::keys::init(cx);
         if let Some(boot) = boot.take() {
             Hearth::install(boot, true, cx);
@@ -103,24 +134,48 @@ pub fn run() {
     });
 }
 
+/// Makes this the only Hearth on its data directory, or hands this launch's links to the one
+/// that is running and exits.
+fn claim_instance() -> Option<(platform::instance::Primary, Vec<platform::instance::Request>)> {
+    use platform::instance::{self, Claim};
+    let requests = instance::requests_from_args(std::env::args().skip(1));
+    match instance::claim(&hearth_core::paths::app_dirs().data, &requests) {
+        Ok(Claim::Primary(primary)) => Some((primary, requests)),
+        Ok(Claim::Forwarded) => std::process::exit(0),
+        Ok(Claim::Unreachable(e)) => {
+            eprintln!("hearth: Hearth is already running but did not answer: {e}");
+            std::process::exit(1);
+        }
+        // No lock (a read-only or odd filesystem): run anyway, as before there was one.
+        Err(e) => {
+            log::warn!("could not take the single-instance lock: {e}");
+            None
+        }
+    }
+}
+
 /// A function of its own because the platform layer reopens the window after
 /// close-to-tray (Windows/Linux) and on a Dock click with no window.
 pub fn open_main_window(cx: &mut App) {
     let background = std::env::var_os("HEARTH_BACKGROUND").is_some();
     let hidden = std::env::var("HEARTH_BACKGROUND").is_ok_and(|v| v == "hidden");
-    let bounds = if background {
-        WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size(px(1280.), px(800.))))
-    } else {
-        WindowBounds::centered(size(px(1280.), px(800.)), cx)
+    let min_size = size(px(720.), px(480.));
+    let saved = if background { None } else { platform::saved_window_bounds(cx, min_size) };
+    let (bounds, display_id) = match saved {
+        Some((bounds, display)) => (bounds, display),
+        None if background => (WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size(px(1280.), px(800.)))), None),
+        None => (WindowBounds::centered(size(px(1280.), px(800.)), cx), None),
     };
+    let title = if cx.has_global::<host::HearthHandle>() { host::host(cx).window_title() } else { platform::APP_NAME.to_string() };
     let options = WindowOptions {
         window_bounds: Some(bounds),
-        window_min_size: Some(size(px(720.), px(480.))),
+        window_min_size: Some(min_size),
+        display_id,
         focus: !background,
         show: !hidden,
         // The desktop file's name, so Linux groups the window under the installed icon.
         app_id: Some(platform::DESKTOP_ID.into()),
-        titlebar: Some(TitlebarOptions { title: Some("Hearth".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
+        titlebar: Some(TitlebarOptions { title: Some(title.into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
