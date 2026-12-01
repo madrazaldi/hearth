@@ -69,8 +69,8 @@ fn within(name: &str, len: u64, limit: u64) -> Result<()> {
 fn is_irc_host(endpoint: &reqwest::Url, server: &ServerConfig) -> bool {
     let tidy = |h: &str| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
     let irc = tidy(&server.host);
-    let local_name =
-        irc.parse::<std::net::IpAddr>().is_ok() || !irc.contains('.') || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|t| irc.ends_with(t));
+    // Not a single-label name: a DNS search suffix could turn it into a name in someone else's zone.
+    let local_name = irc.parse::<std::net::IpAddr>().is_ok() || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|t| irc.ends_with(t));
     !irc.is_empty() && local_name && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
 }
 
@@ -278,7 +278,8 @@ mod tests {
         assert!(!is_irc_host(&at("http://10.0.0.1/up"), &named("")));
         // A public name could be answered with a LAN address by whoever runs its DNS.
         assert!(!is_irc_host(&at("http://irc.example.com:6379/up"), &named("irc.example.com")));
-        assert!(is_irc_host(&at("http://bouncer/up"), &named("bouncer")));
+        assert!(!is_irc_host(&at("http://bouncer/up"), &named("bouncer")), "a search suffix could make it anyone's");
+        assert!(is_irc_host(&at("http://bouncer.local/up"), &named("bouncer.local")));
         assert!(is_irc_host(&at("http://10.0.0.5/up"), &named("10.0.0.5")));
     }
 

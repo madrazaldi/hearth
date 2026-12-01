@@ -137,7 +137,8 @@ impl App {
     pub(crate) fn save_drafts(&mut self) {
         let mut drafts = self.settings.drafts.clone();
         // Also any saved before drafts were checked for passwords.
-        drafts.retain(|_, t| !crate::state::secret_input(t));
+        // The key ends in the buffer's folded name, so a services query's draft is found unopened too.
+        drafts.retain(|k, t| !crate::state::secret_input(t) && !k.rsplit('|').next().is_some_and(crate::state::is_services));
         for c in self.conns.values() {
             for b in c.all_buffers() {
                 // A buffer not opened yet holds its saved draft only in the settings.

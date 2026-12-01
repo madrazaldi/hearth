@@ -187,6 +187,8 @@ pub struct Buffer {
     pub(crate) hold_unread: bool,
     /// Where a catch-up (CHATHISTORY AFTER) got to, when its pages added no visible line to go from.
     pub(crate) catchup_after: Option<i64>,
+    /// Pages that catch-up has asked for so far.
+    pub(crate) catchup_pages: u32,
     /// We just joined: the end of NAMES asks WHO for the members' details.
     pub(crate) who_after_names: bool,
     pub(crate) last_typing_sent: i64,
@@ -239,6 +241,7 @@ impl Buffer {
             draft_restored: false,
             hold_unread: false,
             catchup_after: None,
+            catchup_pages: 0,
             who_after_names: false,
             last_typing_sent: 0,
             pending: None,

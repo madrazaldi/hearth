@@ -126,6 +126,9 @@ pub(crate) fn fetch_history(app: &mut App, conn: &mut Conn, key: &str, mode: His
     app.pending.insert(req, Pending::History { buf: id, mode, limit });
 }
 
+/// The most pages one catch-up asks for after the first.
+const MAX_CATCHUP_PAGES: u32 = 50;
+
 pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode, limit: usize, result: Result<Reply, String>) {
     app.with_conn(&id.conn, |app, conn| {
         let Some(b) = conn.buf_mut(&id.key) else { return };
@@ -135,7 +138,10 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
         let mut more = false;
         // Where this page was asked from (see `chathistory_request`).
         let asked_from = b.last_line().map(|l| l.time).max(b.catchup_after);
-        b.catchup_after = None;
+        // A page that did not go on from an earlier one starts a new catch-up.
+        if b.catchup_after.take().is_none() {
+            b.catchup_pages = 0;
+        }
         match result {
             Ok(Reply::Messages(msgs)) => {
                 apply_history(app, conn, &id.key, &msgs);
@@ -144,7 +150,10 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
                 b.history = if mode != HistMode::After && msgs.len() < limit { HistoryState::Done } else { HistoryState::Idle };
                 // A full page of what was missed while away may not be all of it: mark what lies between
                 // it and the lines that came in live, or with none yet, ask for the next page.
-                if let Some(end) = msgs.last().filter(|_| mode == HistMode::After && msgs.len() >= limit).map(|m| msg_time(&m.tags, now)) {
+                // A reaction sent as context for the page may be newer than its last message; going on
+                // from it would skip the messages in between.
+                let last = msgs.iter().rev().find(|m| !m.tags.contains_key("draft/chathistory-context"));
+                if let Some(end) = last.filter(|_| mode == HistMode::After && msgs.len() >= limit).map(|m| msg_time(&m.tags, now)) {
                     match b.lines().iter().find(|l| l.time > end).map(|l| l.time) {
                         Some(next) => {
                             if !b.gaps.iter().any(|g| g.after <= end && end < g.before) {
@@ -154,8 +163,10 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
                         }
                         // Go on from the page's own end: a page of ignored senders or reactions adds no
                         // line to start from. A page that ends where it began would only come back again.
-                        None if Some(end) > asked_from => {
+                        // Bounded too: lines without a time tag are stamped on arrival and always look new.
+                        None if Some(end) > asked_from && b.catchup_pages < MAX_CATCHUP_PAGES => {
                             b.catchup_after = Some(end);
+                            b.catchup_pages += 1;
                             more = true;
                         }
                         None => {}

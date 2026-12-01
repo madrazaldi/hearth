@@ -56,10 +56,12 @@ impl Saved {
             return None;
         }
         let b = Bounds::new(point(px(self.x), px(self.y)), size(px(self.width).max(min.width), px(self.height).max(min.height)));
-        // Displays rearranged, or a hand-edited file: never open where nothing can show it. On its
-        // own display the bounds are relative to that display; without one, global.
+        // Displays rearranged, or a hand-edited file: never open where nothing can show it. macOS
+        // places a window relative to its display; elsewhere GPUI uses desktop coordinates.
+        let relative = |d: &Bounds<Pixels>| Bounds::new(point(px(0.), px(0.)), d.size).intersects(&b);
         let shows = match on {
-            Some(i) => Bounds::new(point(px(0.), px(0.)), displays[i].1.size).intersects(&b),
+            Some(i) if cfg!(target_os = "macos") => relative(&displays[i].1),
+            Some(i) => displays[i].1.intersects(&b),
             None => displays.is_empty() || displays.iter().any(|(_, d)| d.intersects(&b)),
         };
         if !shows {
