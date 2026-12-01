@@ -1,6 +1,6 @@
 //! When a message deserves a system notification, and how it reads.
 
-use crate::effect::Effect;
+use crate::effect::{Effect, NotifyTarget};
 use crate::types::{NotifyLevel, Settings};
 
 /// `level` is the buffer's own setting (`None` means "default"); `viewing` is
@@ -16,9 +16,9 @@ pub fn should_notify(settings: &Settings, level: Option<NotifyLevel>, is_query: 
 }
 
 /// The notification effect, with the body cut to a size the OS shows.
-pub fn notification(title: &str, body: &str) -> Effect {
+pub fn notification(title: &str, body: &str, target: Option<NotifyTarget>) -> Effect {
     let body = if body.chars().count() > 240 { body.chars().take(239).collect::<String>() + "\u{2026}" } else { body.to_string() };
-    Effect::Notify { title: title.to_string(), body }
+    Effect::Notify { title: title.to_string(), body, target }
 }
 
 #[cfg(test)]

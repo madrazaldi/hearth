@@ -205,6 +205,7 @@ impl RenderOnce for BufferHeader {
                                 .ghost()
                                 .small()
                                 .icon(icon("ellipsis", 16., muted))
+                                .accessibility_label("More actions")
                                 .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level }, &dispatch, w, cx)),
                         )
                     }),

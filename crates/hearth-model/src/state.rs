@@ -171,6 +171,8 @@ pub struct App {
     pub browser_conn: Option<String>,
     pub settings_open: Option<SettingsView>,
     pub shortcuts_open: bool,
+    /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
+    pub server_draft: Option<ServerConfig>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
     pub onboarding: bool,
     pub welcome: WelcomeFlow,
@@ -235,6 +237,7 @@ impl App {
             browser_conn: None,
             settings_open: None,
             shortcuts_open: false,
+            server_draft: None,
             onboarding: false,
             welcome: WelcomeFlow::default(),
             toasts: Vec::new(),
@@ -933,7 +936,8 @@ impl App {
     }
 
     /// Decides whether a message deserves a system notification and queues it.
-    pub(crate) fn maybe_notify_in(&mut self, conn: &Conn, key: &str, nick: &str, text: &str, important: bool) {
+    /// `at` is the message's time and msgid, so clicking the notification can jump to it.
+    pub(crate) fn maybe_notify_in(&mut self, conn: &Conn, key: &str, nick: &str, text: &str, important: bool, at: (i64, Option<&str>)) {
         let Some(b) = conn.buf(key) else { return };
         let level = self.notify_level(b);
         let is_query = b.kind == BufferKind::Query;
@@ -942,7 +946,8 @@ impl App {
             return;
         }
         let place = if is_query { nick.to_string() } else { format!("{nick} in {}", b.name) };
-        self.env.emit(crate::notify::notification(&format!("{place} · {}", conn.name()), &strip_formatting(text)));
+        let target = crate::effect::NotifyTarget { buf: conn.buf_id(key), time: at.0, msgid: at.1.map(String::from) };
+        self.env.emit(crate::notify::notification(&format!("{place} · {}", conn.name()), &strip_formatting(text), Some(target)));
     }
 
     // ── Presence ─────────────────────────────────────────────

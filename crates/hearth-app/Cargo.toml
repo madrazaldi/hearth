@@ -32,6 +32,8 @@ url = "2"
 # gif and webp: the first frame of an animation is drawn while it is not playing.
 image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
+# The "Open at login" setting: LaunchAgent, Run key or XDG autostart.
+auto-launch = "0.6"
 # On Linux the StatusNotifierItem backend talks D-Bus on its own thread, so the
 # tray needs neither GTK nor an event loop of ours; elsewhere the platform's
 # own loop (the one GPUI runs) drives it.
@@ -39,10 +41,8 @@ tray-icon = { version = "0.26", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
-notify-rust = "4.18"
-
-[target.'cfg(windows)'.dependencies]
-notify-rust = "4.18"
+# Already in the graph through GPUI's portal support; notifications use it directly.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -70,6 +70,9 @@ copyright = "Copyright (c) the Hearth contributors"
 before-packaging-command = "cargo build --release -p hearth-app"
 # Paths are relative to this crate. macOS uses the .icns, Windows the .ico, Linux the PNGs.
 icons = ["assets/icons/icon.icns", "assets/icons/icon.ico", "assets/icons/*.png"]
+# irc:// and ircs:// links open in Hearth: CFBundleURLTypes on macOS, x-scheme-handler in the
+# generated .desktop file on Linux, and the URL protocol registry keys from the Windows installers.
+deep-link-protocols = [{ schemes = ["irc", "ircs"], name = "IRC link", role = "viewer" }]
 
 [package.metadata.packager.macos]
 minimum-system-version = "12.0"

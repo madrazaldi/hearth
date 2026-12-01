@@ -20,10 +20,12 @@ use gpui_kit::{App as GpuiApp, AppContext as _, ClipboardEntry, ClipboardItem, C
 use hearth_core::irc::events::Event;
 use hearth_core::{CmdResult, Core, Pending};
 use hearth_model::BufId;
+use hearth_model::effect::NotifyTarget;
 use hearth_model::mock::{MockBackend, MockOptions};
 use hearth_model::state::ToastKind;
 use hearth_model::{App, Effect, Reply, ReqId};
 use images::{Ask, Images};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -43,9 +45,16 @@ pub struct Hearth {
     platform: bool,
     last_rev: u64,
     close_to_tray: bool,
+    /// The launch-at-login entry as last set this run; `None` before the settings are first seen.
+    launch_at_login: Option<bool>,
     wake: Option<(i64, Task<()>)>,
     /// Remembers the open buffer between runs.
     remember: Option<PathBuf>,
+    /// What recent notifications were about, by the tag they were posted with.
+    notified: VecDeque<(u64, NotifyTarget)>,
+    next_tag: u64,
+    /// The window title last set.
+    title: String,
     _on_wake: Subscription,
 }
 
@@ -167,8 +176,12 @@ impl Hearth {
             platform,
             last_rev: u64::MAX,
             close_to_tray: false,
+            launch_at_login: None,
             wake: None,
             remember,
+            notified: VecDeque::new(),
+            next_tag: 0,
+            title: String::new(),
             _on_wake: on_wake,
         };
         if let Some(rx) = events {
@@ -300,6 +313,7 @@ impl Hearth {
         if rev != self.last_rev {
             self.last_rev = rev;
             self.settings_changed(cx);
+            self.update_title(cx);
             cx.notify();
         }
         self.schedule(cx);
@@ -313,6 +327,42 @@ impl Hearth {
                 crate::platform::set_close_to_tray(cx, on);
             }
         }
+        // Mock runs and tests never touch the real login items.
+        if self.platform && matches!(self.backend, Backend::Real(_)) {
+            let wanted = self.app.settings.launch_at_login;
+            let change = crate::platform::login::change(self.launch_at_login, wanted);
+            self.launch_at_login = Some(wanted);
+            if let Some(on) = change {
+                let done = cx.background_spawn(async move { crate::platform::login::set(on) });
+                cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
+                    if let Err(e) = done.await {
+                        log::warn!("{e}");
+                        let _ = this.update(cx, |h, cx| h.act(cx, |app| app.toast_error(e)));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Keep the window title on the open buffer and the mention count. Deferred, since this
+    /// can run inside a window's own update.
+    fn update_title(&mut self, cx: &mut Context<Self>) {
+        let title = self.app.window_title();
+        if title == self.title {
+            return;
+        }
+        self.title = title.clone();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                window.update(cx, |_, window, _| window.set_window_title(&title)).ok();
+            }
+        });
+    }
+
+    /// The title a newly opened window should start with.
+    pub fn window_title(&self) -> String {
+        self.app.window_title()
     }
 
     /// Sleep until the model (or the scripted backend) next has work.
@@ -397,9 +447,10 @@ impl Hearth {
     /// Effects for the OS; true if `effect` was one.
     fn host_effect(&mut self, effect: &Effect, cx: &mut Context<Self>) -> bool {
         match effect {
-            Effect::Notify { title, body } => {
+            Effect::Notify { title, body, target } => {
+                let tag = self.remember_notification(target.clone());
                 if self.platform {
-                    crate::platform::notify(title, body);
+                    crate::platform::notify(cx, title, body, tag);
                 }
             }
             Effect::SetBadge { count } => {
@@ -421,6 +472,31 @@ impl Hearth {
             _ => return false,
         }
         true
+    }
+
+    /// Notifications outlive their usefulness quickly; clicks on older ones just show the window.
+    const NOTIFIED: usize = 64;
+
+    fn remember_notification(&mut self, target: Option<NotifyTarget>) -> u64 {
+        self.next_tag += 1;
+        if let Some(target) = target {
+            if self.notified.len() == Self::NOTIFIED {
+                self.notified.pop_front();
+            }
+            self.notified.push_back((self.next_tag, target));
+        }
+        self.next_tag
+    }
+
+    /// The tag of the newest notification.
+    pub fn last_notification_tag(&self) -> u64 {
+        self.next_tag
+    }
+
+    /// A notification was clicked: open the buffer it was about, at its message.
+    pub fn notification_clicked(&mut self, tag: u64, cx: &mut Context<Self>) {
+        let Some((_, target)) = self.notified.iter().find(|(t, _)| *t == tag).cloned() else { return };
+        self.act(cx, |app| app.jump_to(&target.buf, target.time, target.msgid.as_deref()));
     }
 
     /// Await a request in the engine and answer the model with the result.

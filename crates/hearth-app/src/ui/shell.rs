@@ -205,8 +205,12 @@ impl ChatWindow {
         let active = window.is_window_active();
         this.act(cx, move |app| app.set_focused(active));
         this.sync(window, cx);
-        // The dialog layer exists once the window is up.
-        cx.defer_in(window, |this, window, cx| this.open_from_env(window, cx));
+        // The dialog layer exists once the window is up: an overlay the model already has open
+        // (the window was re-created from the tray) is shown then.
+        cx.defer_in(window, |this, window, cx| {
+            this.sync(window, cx);
+            this.open_from_env(window, cx);
+        });
         this
     }
 
@@ -382,6 +386,9 @@ impl ChatWindow {
 
     /// Show the dialog the model (or an image click) asks for, and only that one.
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.root::<gpui_kit::base::Root>().flatten().is_none() {
+            return;
+        }
         let welcoming = self.welcome.is_some();
         let mut flags = self.flags_now(cx);
         let fresh = (0..6).find(|&i| flags[i] && !self.flags[i]);
@@ -691,6 +698,10 @@ impl ChatWindow {
     fn handle(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             UiAction::DialogClosed(serial) => self.dialog_closed(serial, cx),
+            // irc:// links open here, never in the OS.
+            UiAction::OpenUrl(url) if hearth_model::irc_url::is_irc_url(&url) => {
+                self.act(cx, |app| app.open_irc_url(&url));
+            }
             UiAction::OpenUrl(url) => {
                 if let Err(e) = crate::platform::open_url(cx, &url) {
                     self.act(cx, |app| app.toast_error(e));

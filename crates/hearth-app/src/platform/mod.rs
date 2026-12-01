@@ -8,6 +8,9 @@
 // Much of this is API for the code that wires the model into the shell to call.
 #![allow(dead_code)]
 
+mod geometry;
+pub mod instance;
+pub(crate) mod login;
 mod menus;
 mod notify;
 mod open;
@@ -19,6 +22,7 @@ mod mac;
 
 use gpui_kit::{App, Application, AsyncApp, FutureExt as _, Global, QuitMode, Window};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,6 +48,11 @@ pub type ShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// engine's tokio runtime, e.g. `Arc::new(move |max| core.shutdown_gracefully(max))`.
 pub type ShutdownHook = Arc<dyn Fn(Duration) -> ShutdownFuture + Send + Sync>;
 
+/// Called with a clicked notification's tag.
+pub type NotificationClick = Rc<dyn Fn(u64, &mut App)>;
+/// Called with an `irc://` or `ircs://` link from the OS or a second launch.
+pub type OpenLink = Rc<dyn Fn(String, &mut App)>;
+
 pub struct Config {
     /// Opens the main window (and calls `attach_window` on it). Used when the
     /// window was closed to the tray, and when the Dock icon is clicked with
@@ -52,19 +61,43 @@ pub struct Config {
     pub shutdown: ShutdownHook,
     /// The `closeToTray` setting at startup; keep it current with `set_close_to_tray`.
     pub close_to_tray: bool,
+    /// A notification posted with this tag (see `notify`) was clicked; the window is already shown.
+    pub on_notification_click: NotificationClick,
+    /// An `irc:`/`ircs:` link to open; the window is already shown.
+    pub on_open_link: OpenLink,
+    /// The tray's Mark All Read.
+    pub on_mark_all_read: Rc<dyn Fn(&mut App)>,
+    /// Where the main window's size and place are kept; `None` keeps nothing (mock runs).
+    pub window_state: Option<PathBuf>,
 }
 
 /// What the tray menu and notification clicks ask of the app. They come from
 /// other threads (or native callbacks), so they travel over a channel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum Command {
     Show,
+    /// An `irc:`/`ircs:` link.
+    Open(String),
+    /// A notification was clicked; carries the tag it was posted with.
+    Clicked(u64),
+    MarkAllRead,
     Quit,
 }
 pub(crate) type Commands = async_channel::Sender<Command>;
 
+/// Made before `init` so links handed over at launch (macOS's open-URLs event, a second launch)
+/// wait in it until the app can take them.
+fn channel() -> &'static (Commands, async_channel::Receiver<Command>) {
+    static CHANNEL: std::sync::OnceLock<(Commands, async_channel::Receiver<Command>)> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(async_channel::unbounded)
+}
+
 struct State {
     open_main_window: Rc<dyn Fn(&mut App)>,
+    on_notification_click: NotificationClick,
+    on_open_link: OpenLink,
+    on_mark_all_read: Rc<dyn Fn(&mut App)>,
+    window_state: Option<PathBuf>,
     shutdown: ShutdownHook,
     close_to_tray: bool,
     /// Windows and Linux cannot hide a GPUI window, so closing to the tray
@@ -83,12 +116,16 @@ pub fn init(cx: &mut App, config: Config) {
     // Quitting is decided here (last window closed, tray Quit, menu), never by GPUI on its own.
     cx.set_quit_mode(QuitMode::Explicit);
 
-    let (tx, rx) = async_channel::unbounded();
-    notify::set_commands(tx.clone());
+    let (tx, rx) = channel().clone();
+    notify::init(tx.clone(), cx);
     menus::init(cx);
 
     cx.set_global(State {
         open_main_window: config.open_main_window,
+        on_notification_click: config.on_notification_click,
+        on_open_link: config.on_open_link,
+        on_mark_all_read: config.on_mark_all_read,
+        window_state: config.window_state,
         shutdown: config.shutdown,
         close_to_tray: config.close_to_tray,
         in_tray: false,
@@ -109,6 +146,7 @@ pub fn init(cx: &mut App, config: Config) {
     // The Dock menu's Quit and a logout end the process through the OS, which
     // gives these handlers only a moment. `quit` has normally been through here already.
     cx.on_app_quit(|cx| {
+        save_window_state(cx);
         let state = cx.global_mut::<State>();
         let hook = (!state.shutdown_done).then(|| state.shutdown.clone());
         state.shutdown_done = true;
@@ -124,6 +162,20 @@ pub fn init(cx: &mut App, config: Config) {
         while let Ok(command) = rx.recv().await {
             cx.update(|cx| match command {
                 Command::Show => show_main_window(cx),
+                Command::Open(url) => {
+                    show_main_window(cx);
+                    let hook = cx.global::<State>().on_open_link.clone();
+                    hook(url, cx);
+                }
+                Command::Clicked(tag) => {
+                    show_main_window(cx);
+                    let hook = cx.global::<State>().on_notification_click.clone();
+                    hook(tag, cx);
+                }
+                Command::MarkAllRead => {
+                    let hook = cx.global::<State>().on_mark_all_read.clone();
+                    hook(cx);
+                }
                 Command::Quit => quit(cx),
             });
         }
@@ -137,9 +189,51 @@ pub fn on_reopen(app: &Application) {
     app.on_reopen(show_main_window);
 }
 
+/// `irc://` links the OS hands over (macOS: a click in a browser, or opening one while Hearth
+/// is not running). GPUI only offers this on the `Application`, before `run`.
+pub fn on_open_urls(app: &Application) {
+    let tx = channel().0.clone();
+    app.on_open_urls(move |urls| {
+        for url in urls.into_iter().filter(|u| hearth_model::irc_url::is_irc_url(u)) {
+            let _ = tx.try_send(Command::Open(url));
+        }
+    });
+}
+
+/// Takes the launch's own requests and those of later launches (see `instance`).
+pub fn serve_instance(primary: instance::Primary, at_launch: Vec<instance::Request>) {
+    let tx = channel().0.clone();
+    let send = move |request| {
+        let _ = tx.try_send(match request {
+            instance::Request::Show => Command::Show,
+            instance::Request::Open(url) => Command::Open(url),
+        });
+    };
+    at_launch.into_iter().for_each(&send);
+    primary.serve(send);
+}
+
 /// Call on the main window as it opens, so closing it can hide to the tray.
 pub fn attach_window(window: &mut Window, cx: &mut App) {
-    window.on_window_should_close(cx, |_, cx| should_close(cx));
+    window.on_window_should_close(cx, |window, cx| {
+        if let Some(path) = &cx.global::<State>().window_state {
+            geometry::save(path, window, cx);
+        }
+        should_close(cx)
+    });
+}
+
+/// Where the main window was last time, to open it there; `None` for the default place.
+pub fn saved_window_bounds(cx: &App, min: gpui_kit::Size<gpui_kit::Pixels>) -> Option<(gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>)> {
+    let path = cx.try_global::<State>()?.window_state.as_ref()?;
+    geometry::restore(path, min, cx)
+}
+
+fn save_window_state(cx: &mut App) {
+    let Some(path) = cx.global::<State>().window_state.clone() else { return };
+    if let Some(window) = cx.windows().first() {
+        window.update(cx, |_, window, cx| geometry::save(&path, window, cx)).ok();
+    }
 }
 
 /// Whether the window may really close. Also what the Window menu's Close does.
@@ -189,6 +283,7 @@ pub fn quit(cx: &mut App) {
         return;
     }
     state.quitting = true;
+    save_window_state(cx);
     cx.spawn(async move |cx| {
         shutdown_connections(cx).await;
         cx.update(|cx| cx.quit());
@@ -231,9 +326,10 @@ pub fn set_badge(cx: &mut App, count: u32) {
     }
 }
 
-/// A system notification. Any thread.
-pub fn notify(title: &str, body: &str) {
-    notify::send(title, body);
+/// A system notification. Clicking it calls `Config::on_notification_click` with `tag` where
+/// the platform reports clicks (macOS app bundles, Windows, Linux), and only shows the window elsewhere.
+pub fn notify(cx: &App, title: &str, body: &str, tag: u64) {
+    notify::send(title, body, tag, cx);
 }
 
 /// Opens a link from a chat message, if it is a web, mail or phone link.

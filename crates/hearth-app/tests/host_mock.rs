@@ -603,6 +603,83 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     assert_eq!(after, "", "a click clears the selection without starting one");
 }
 
+#[test]
+fn clicking_a_notification_opens_the_buffer_it_was_about() {
+    use hearth_model::Effect;
+    use hearth_model::effect::NotifyTarget;
+    let (mut cx, window, _) = open();
+    let active = |cx: &mut TestAppContext| cx.update(|app| host(app).app.active().cloned());
+    let before = active(&mut cx).unwrap();
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != before && !b.is_server()).expect("another buffer"));
+    cx.update(|app| {
+        hearth(app).update(app, |h, cx| {
+            let target = NotifyTarget { buf: other.clone(), time: h.app.now(), msgid: None };
+            h.emit(Effect::Notify { title: "ann".into(), body: "hi".into(), target: Some(target) }, cx);
+            h.emit(Effect::Notify { title: "server".into(), body: "no target".into(), target: None }, cx);
+            // The second notification has no target: clicking it changes nothing.
+            h.notification_clicked(h.last_notification_tag(), cx);
+        })
+    });
+    assert_eq!(active(&mut cx), Some(before));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.notification_clicked(h.last_notification_tag() - 1, cx)));
+    assert_eq!(active(&mut cx), Some(other));
+    draw(&mut cx, window);
+}
+
+#[test]
+fn the_window_title_follows_the_open_buffer() {
+    let (mut cx, window, id) = open();
+    let title = |cx: &mut TestAppContext| gpui_kit::VisualTestContext::from_window(window, cx).window_title().unwrap_or_default();
+    let expected = cx.update(|app| host(app).app.window_title());
+    assert!(expected.contains(&cx.update(|app| host(app).app.buffer(&id).unwrap().name.clone())), "{expected}");
+    assert_eq!(title(&mut cx), expected);
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != id && !b.is_server()).unwrap());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open(&other))));
+    cx.run_until_parked();
+    let name = cx.update(|app| host(app).app.buffer(&other).unwrap().name.clone());
+    assert!(title(&mut cx).contains(&name), "{} should name {name}", title(&mut cx));
+}
+
+#[test]
+fn check_for_updates_from_the_menu_opens_general_settings_and_checks() {
+    use hearth_app::host::updates::UpdatePhase;
+    let (cx, _window, _) = open();
+    cx.update(|app| hearth(app).update(app, |h, cx| h.check_for_update_from_menu(cx)));
+    cx.update(|app| {
+        let h = host(app);
+        assert_eq!(h.app.settings_open.as_ref().map(|s| s.tab.as_str()), Some("general"));
+        assert_eq!(h.updates.phase, UpdatePhase::Checking);
+    });
+}
+
+#[test]
+fn a_window_reopened_from_the_tray_keeps_the_open_buffer_and_panel() {
+    // Windows and Linux close the window to the tray and open a new one on Show; what the
+    // user had open lives in the model, so the new window finds it there.
+    let (mut cx, window, id) = open();
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != id && !b.is_server()).unwrap());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open(&other))));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open_settings("appearance", None))));
+    draw(&mut cx, window);
+    cx.update_window(window, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|app| app.windows().is_empty()));
+
+    let window = cx.update(|app| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        gpui_kit::open_window(options, app, |window, cx| cx.new(|cx| ChatWindow::new(window, cx))).unwrap().0
+    });
+    advance(&mut cx, window, 200);
+    cx.update(|app| {
+        let a = &host(app).app;
+        assert_eq!(a.active(), Some(&other));
+        assert_eq!(a.settings_open.as_ref().map(|s| s.tab.as_str()), Some("appearance"));
+    });
+    let shown = cx.update_window(window, |_, w, cx| gpui_kit::component::WindowExt::has_active_dialog(w, cx)).unwrap();
+    assert!(shown, "the new window shows the settings again");
+}
+
 /// A row measured below the viewport (in the overdraw band) that grows, here by a reaction, is
 /// measured again: the list's layout follows the new height instead of keeping the old one.
 #[test]
