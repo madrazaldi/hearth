@@ -489,3 +489,15 @@ fn the_window_title_follows_the_open_buffer() {
     let name = cx.update(|app| host(app).app.buffer(&other).unwrap().name.clone());
     assert!(title(&mut cx).contains(&name), "{} should name {name}", title(&mut cx));
 }
+
+#[test]
+fn check_for_updates_from_the_menu_opens_general_settings_and_checks() {
+    use hearth_app::host::updates::UpdatePhase;
+    let (cx, _window, _) = open();
+    cx.update(|app| hearth(app).update(app, |h, cx| h.check_for_update_from_menu(cx)));
+    cx.update(|app| {
+        let h = host(app);
+        assert_eq!(h.app.settings_open.as_ref().map(|s| s.tab.as_str()), Some("general"));
+        assert_eq!(h.updates.phase, UpdatePhase::Checking);
+    });
+}

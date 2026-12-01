@@ -6,7 +6,7 @@ use gpui_kit::*;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod actions {
     use gpui_kit::actions;
-    actions!(hearth_platform, [Quit, Hide, HideOthers, ShowAll, About, Minimize, Zoom, CloseWindow, ToggleFullScreen]);
+    actions!(hearth_platform, [Quit, Hide, HideOthers, ShowAll, About, CheckForUpdates, Minimize, Zoom, CloseWindow, ToggleFullScreen]);
 }
 use actions::*;
 
@@ -18,6 +18,11 @@ pub(super) fn init(cx: &mut App) {
     cx.on_action(|_: &About, _| {
         #[cfg(target_os = "macos")]
         super::mac::show_about();
+    });
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        super::show_main_window(cx);
+        let hearth = crate::host::hearth(cx);
+        hearth.update(cx, |h, cx| h.check_for_update_from_menu(cx));
     });
     cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
     cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window| window.zoom_window()));
@@ -64,6 +69,10 @@ fn mac_menus() -> Vec<Menu> {
     vec![
         Menu::new("Hearth").items([
             MenuItem::action("About Hearth", About),
+            MenuItem::action("Check for Updates\u{2026}", CheckForUpdates),
+            MenuItem::separator(),
+            // The same action as the Cmd+, shortcut, so the menu shows it.
+            MenuItem::action("Settings\u{2026}", crate::ui::keys::OpenSettingsPanel),
             MenuItem::separator(),
             MenuItem::action("Hide Hearth", Hide),
             MenuItem::action("Hide Others", HideOthers),

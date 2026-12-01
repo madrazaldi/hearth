@@ -75,6 +75,12 @@ impl Hearth {
         .detach();
     }
 
+    /// The app menu's Check for Updates: shows where the answer appears, and asks.
+    pub fn check_for_update_from_menu(&mut self, cx: &mut Context<Self>) {
+        self.act(cx, |app| app.open_settings("general", None));
+        self.check_for_update(false, cx);
+    }
+
     /// `quiet` swallows errors and announces a new version once with a toast.
     pub fn check_for_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if self.updates.busy() {
