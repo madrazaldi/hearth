@@ -1,6 +1,6 @@
 //! Turns IRC messages from the server into state changes and buffer lines.
 
-use crate::buffer::{BufferKind, Member};
+use crate::buffer::{BufferKind, ListEntry, Member};
 use crate::conn::{ChannelInfo, ChannelList};
 use crate::effect::Secret;
 use crate::env::Timer;
@@ -124,8 +124,21 @@ pub(crate) fn history_line(app: &App, conn: &Conn, m: &IrcMessage) -> Option<Lin
     }
 }
 
+/// What kind of channel mode a letter is (ISUPPORT CHANMODES and PREFIX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeClass {
+    /// A member's prefix (`o`, `v`…).
+    Prefix,
+    /// A list (`b`, `e`, `I`…): type A.
+    List,
+    /// A setting with an argument (`k`, `l`…): types B and C.
+    Param,
+    /// A plain flag (`n`, `t`…): type D, and anything unknown.
+    Flag,
+}
+
 /// Walk a channel mode string: each mode letter with its argument, if it takes one.
-fn walk_modes(conn: &Conn, modestr: &str, args: &[String]) -> Vec<(bool, char, Option<String>)> {
+fn walk_modes(conn: &Conn, modestr: &str, args: &[String]) -> Vec<(bool, char, Option<String>, ModeClass)> {
     let chanmodes = conn.isupport.get("CHANMODES").map(String::as_str).unwrap_or("beI,k,l,imnpst");
     let mut parts = chanmodes.split(',');
     let (a, b, c) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -138,14 +151,23 @@ fn walk_modes(conn: &Conn, modestr: &str, args: &[String]) -> Vec<(bool, char, O
             adding = ch == '+';
             continue;
         }
-        let takes = pmodes.contains(ch) || a.contains(ch) || b.contains(ch) || (c.contains(ch) && adding);
+        let class = if pmodes.contains(ch) {
+            ModeClass::Prefix
+        } else if a.contains(ch) {
+            ModeClass::List
+        } else if b.contains(ch) || c.contains(ch) {
+            ModeClass::Param
+        } else {
+            ModeClass::Flag
+        };
+        let takes = matches!(class, ModeClass::Prefix | ModeClass::List) || b.contains(ch) || (c.contains(ch) && adding);
         let arg = if takes {
             ai += 1;
             args.get(ai - 1).cloned()
         } else {
             None
         };
-        out.push((adding, ch, arg));
+        out.push((adding, ch, arg, class));
     }
     out
 }
@@ -196,6 +218,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                     b.join_key = k;
                 }
                 b.clear_members();
+                b.lists.clear();
                 b.touch();
                 if app.pending_active.get(&conn.id) == Some(&conn.fold(chan)) {
                     app.pending_active.remove(&conn.id);
@@ -734,8 +757,28 @@ fn on_mode(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
     let Some(key) = conn.key_of(target) else { return };
     let prefix = conn.prefix().clone();
     let mut save = false;
-    for (adding, ch, arg) in walk_modes(conn, modestr, args) {
+    let setter = base.nick.clone();
+    for (adding, ch, arg, class) in walk_modes(conn, modestr, args) {
         let b = conn.buf_mut(&key).unwrap();
+        match class {
+            ModeClass::List => {
+                // Only a list we fetched is kept up; an unknown one stays unknown.
+                if let (Some(list), Some(mask)) = (b.lists.get_mut(&ch), arg.as_deref()) {
+                    list.retain(|e| e.mask != mask);
+                    if adding {
+                        list.push(ListEntry { mask: mask.to_string(), set_by: setter.clone(), set_at: base.time });
+                    }
+                    b.touch();
+                }
+                continue;
+            }
+            ModeClass::Param | ModeClass::Flag => {
+                // Servers hide the key from non-ops with "*": keep the one we know.
+                let shown = if ch == 'k' { arg.clone().filter(|a| a != "*").or_else(|| b.mode('k').flatten().map(String::from)) } else { arg.clone() };
+                b.apply_mode(adding, ch, shown);
+            }
+            ModeClass::Prefix => {}
+        }
         if let Some(sym) = prefix.symbol_of(ch) {
             if let Some(mem) = arg.as_deref().and_then(|a| b.member(a)).cloned() {
                 let mut p = mem.prefix.replacen(sym, "", 1);
@@ -763,6 +806,41 @@ fn on_mode(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
     let mut l = base.line(app, LineType::Mode);
     l.text = text;
     put(conn, &key, l);
+}
+
+fn list_mode(numeric: &str) -> char {
+    match numeric {
+        "348" | "349" => 'e',
+        "346" | "347" => 'I',
+        _ => 'b',
+    }
+}
+
+/// "bans", "exceptions"… for a list mode letter.
+pub(crate) fn list_name(mode: char) -> &'static str {
+    match mode {
+        'b' => "bans",
+        'e' => "ban exceptions",
+        'I' => "invite exceptions",
+        'q' => "quiets",
+        _ => "list entries",
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn list_entry_text(e: &ListEntry) -> String {
+    let mut t = e.mask.clone();
+    if !e.set_by.is_empty() {
+        t += &format!("  set by {}", e.set_by);
+    }
+    if let Some(d) = (e.set_at > 0).then(|| chrono::DateTime::from_timestamp_millis(e.set_at)).flatten() {
+        t += &format!(" on {}", d.format("%Y-%m-%d"));
+    }
+    t
 }
 
 /// Error numerics whose first parameter is the channel or nick they concern.
@@ -807,14 +885,13 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         }
         "324" => {
             if let Some(key) = conn.key_of(at(1)) {
-                let modes = p.iter().skip(2).cloned().collect::<Vec<_>>().join(" ");
                 let args: Vec<String> = p.iter().skip(3).cloned().collect();
                 let ops = walk_modes(conn, at(2), &args);
                 let b = conn.buf_mut(&key).unwrap();
-                b.modes = modes;
-                b.touch();
+                let set = ops.iter().filter(|o| o.0 && matches!(o.3, ModeClass::Param | ModeClass::Flag)).map(|o| (o.1, o.2.clone())).collect();
+                b.reset_modes(set);
                 let mut save = false;
-                for (adding, ch, arg) in ops {
+                for (adding, ch, arg, _) in ops {
                     if let (true, 'k', Some(a)) = (adding, ch, arg) {
                         if a != "*" && b.join_key != a {
                             b.join_key = a;
@@ -828,6 +905,40 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
             }
         }
         "329" => {}
+        // Channel lists: bans, exceptions, invite exceptions, and the 728 family (quiets).
+        "367" | "348" | "346" | "728" => {
+            let quiet = m.command == "728";
+            let mode = if quiet { at(2).chars().next().unwrap_or('q') } else { list_mode(&m.command) };
+            let i = if quiet { 3 } else { 2 };
+            let Some(key) = conn.key_of(at(1)) else { return };
+            let entry = ListEntry {
+                mask: at(i).to_string(),
+                set_by: at(i + 1).split('!').next().unwrap_or("").to_string(),
+                set_at: at(i + 2).parse::<i64>().unwrap_or(0) * 1000,
+            };
+            conn.buf_mut(&key).unwrap().list_acc.entry(mode).or_default().push(entry);
+        }
+        "368" | "349" | "347" | "729" => {
+            let mode = if m.command == "729" { at(2).chars().next().unwrap_or('q') } else { list_mode(&m.command) };
+            let chan = at(1).to_string();
+            let Some(key) = conn.key_of(&chan) else { return };
+            let b = conn.buf_mut(&key).unwrap();
+            let entries = b.list_acc.remove(&mode).unwrap_or_default();
+            b.lists.insert(mode, entries.clone());
+            b.touch();
+            let where_ = if label.is_some() { app.here_in(conn, label) } else { key };
+            let what = list_name(mode);
+            let mut l = app.env.line(LineType::Info);
+            l.time = time;
+            if entries.is_empty() {
+                l.text = format!("No {what} on {chan}");
+            } else {
+                let text = entries.iter().map(list_entry_text).collect::<Vec<_>>().join("\n");
+                let title = format!("{} on {chan} ({})", capitalize(what), entries.len());
+                l.data = Some(BTreeMap::from([("motd".to_string(), text), ("title".to_string(), title)]));
+            }
+            put(conn, &where_, l);
+        }
         "331" => {
             if let Some(b) = conn.buffer_mut(at(1)) {
                 b.topic.clear();

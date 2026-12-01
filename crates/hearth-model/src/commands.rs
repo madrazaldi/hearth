@@ -26,6 +26,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("kick", "/kick <nick> [reason]", "Remove someone from the channel"),
     ("ban", "/ban <nick|mask>", "Ban a nick or mask"),
     ("unban", "/unban <mask>", "Remove a ban"),
+    ("banlist", "/banlist [#channel]", "List the channel's bans (/mode +e, +I or +q for the other lists)"),
     ("op", "/op <nick\u{2026}>", "Give operator status"),
     ("deop", "/deop <nick\u{2026}>", "Take operator status"),
     ("voice", "/voice <nick\u{2026}>", "Give voice"),
@@ -254,6 +255,10 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
             need(!a0.is_empty(), "/unban <mask>")?;
             let chan = ctx.chan_of(None)?;
             ctx.conn.send(format!("MODE {chan} -b {a0}"));
+        }
+        "banlist" => {
+            let chan = ctx.chan_of(Some(a0.as_str()).filter(|a| !a.is_empty()))?;
+            ctx.ask(&format!("MODE {chan} +b"));
         }
         "op" => mode_for(ctx, '+', 'o')?,
         "deop" => mode_for(ctx, '-', 'o')?,

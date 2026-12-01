@@ -1,6 +1,7 @@
 //! Behaviour tests, ported from the TypeScript suite: raw IRC lines in,
 //! state and effects out.
 
+mod channel_ux;
 mod commands;
 mod extras;
 mod highlights;

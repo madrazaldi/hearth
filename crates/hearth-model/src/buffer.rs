@@ -68,6 +68,15 @@ impl Member {
     }
 }
 
+/// One entry of a channel list mode: a ban, exception, invite exception or quiet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub mask: String,
+    pub set_by: String,
+    /// When it was set (ms), or 0 if the server did not say.
+    pub set_at: i64,
+}
+
 /// An unloaded stretch between loaded lines: lines newer than `after` and
 /// older than `before` may be missing. Both are times of loaded lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +155,15 @@ pub struct Buffer {
     pub topic: String,
     pub topic_by: String,
     pub topic_time: i64,
+    /// The channel's settings as a mode string (`+ntk key`), kept from 324 and MODE.
     pub modes: String,
+    /// The same, as letters with their arguments, in the order set. List modes
+    /// (bans and the like) are in `lists`, member prefixes on the members.
+    mode_set: Vec<(char, Option<String>)>,
+    /// List modes (`b`, `e`, `I`, `q`…) as last fetched, kept up by MODE changes.
+    pub lists: BTreeMap<char, Vec<ListEntry>>,
+    /// List replies being collected, by mode letter.
+    pub(crate) list_acc: BTreeMap<char, Vec<ListEntry>>,
     pub joined: bool,
     pub read_marker: i64,
     /// Where the "New" divider goes; 0 for none. Set when the buffer is opened.
@@ -195,6 +212,9 @@ impl Buffer {
             topic_by: String::new(),
             topic_time: 0,
             modes: String::new(),
+            mode_set: Vec::new(),
+            lists: BTreeMap::new(),
+            list_acc: BTreeMap::new(),
             joined: false,
             // Without server-side markers everything already here counts as read.
             read_marker: if has_read_marker { 0 } else { env.now() },
@@ -365,6 +385,35 @@ impl Buffer {
         };
         self.counts.set(Some((self.lines_rev, self.read_marker, c)));
         c
+    }
+
+    /// Replace the channel modes (324).
+    pub(crate) fn reset_modes(&mut self, modes: Vec<(char, Option<String>)>) {
+        self.mode_set = modes;
+        self.render_modes();
+    }
+
+    /// Apply one parameter or flag mode change (MODE).
+    pub(crate) fn apply_mode(&mut self, adding: bool, ch: char, arg: Option<String>) {
+        match (adding, self.mode_set.iter_mut().find(|(c, _)| *c == ch)) {
+            (true, Some(slot)) => slot.1 = arg,
+            (true, None) => self.mode_set.push((ch, arg)),
+            (false, _) => self.mode_set.retain(|(c, _)| *c != ch),
+        }
+        self.render_modes();
+    }
+
+    /// Whether the channel has mode `ch` set, and its argument.
+    pub fn mode(&self, ch: char) -> Option<Option<&str>> {
+        self.mode_set.iter().find(|(c, _)| *c == ch).map(|(_, a)| a.as_deref())
+    }
+
+    fn render_modes(&mut self) {
+        let letters: String = self.mode_set.iter().map(|(c, _)| *c).collect();
+        let args = self.mode_set.iter().filter_map(|(_, a)| a.as_deref());
+        self.modes =
+            if letters.is_empty() { String::new() } else { std::iter::once(format!("+{letters}")).chain(args.map(String::from)).collect::<Vec<_>>().join(" ") };
+        self.touch();
     }
 
     pub fn set_read_marker(&mut self, t: i64) {
