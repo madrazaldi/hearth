@@ -3,11 +3,11 @@
 
 use crate::buffer::{collate, BufId, BufferKind, Member};
 use crate::conn::{ChannelInfo, Conn};
-use crate::format::{matching_rule, rule_error, strip_formatting};
+use crate::format::{first_link, matching_rule, rule_error, strip_formatting};
 use crate::ignore::is_ignored;
 use crate::irc::{casefold, escape_attr};
 use crate::state::{App, ToastKind};
-use crate::types::{ConnStatus, NotifyLevel, SaslMechanism, ServerConfig, Source};
+use crate::types::{ConnStatus, LineType, NotifyLevel, SaslMechanism, ServerConfig, Source};
 use hearth_core::certs::CertInfo;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -517,6 +517,10 @@ impl App {
     }
 
     pub fn toggle_members(&mut self) {
+        // The info drawer sits where the members are: the toggle brings the list back first.
+        if std::mem::take(&mut self.channel_info_open) && self.settings.show_members {
+            return self.env.touch();
+        }
         self.update_settings(|s| s.show_members = !s.show_members);
     }
 
@@ -604,6 +608,8 @@ pub struct NickMenu {
     pub avatar: Option<String>,
     pub display_name: Option<String>,
     pub can_watch: bool,
+    /// What "Ban" sets: their host when we know it, so a nick change doesn't get them back in.
+    pub ban_mask: String,
 }
 
 impl App {
@@ -615,6 +621,7 @@ impl App {
         let op_rank = c.prefix().rank('@').unwrap_or(0);
         let src = Source { nick: nick.to_string(), user: member.as_ref().and_then(|m| m.user.clone()), host: member.as_ref().and_then(|m| m.host.clone()) };
         let profile = c.profile(nick);
+        let mask = ban_mask(nick, member.as_ref().and_then(|m| m.host.as_deref()));
         Some(NickMenu {
             nick: nick.to_string(),
             is_op: member.as_ref().is_some_and(|m| m.prefix.contains('@')),
@@ -628,9 +635,56 @@ impl App {
             avatar: profile.avatar.filter(|_| self.settings.load_avatars),
             display_name: profile.display_name,
             can_watch: c.can_monitor(),
+            ban_mask: mask,
         })
     }
 
+    /// What the menu on a message offers. Only conversation lines (messages, actions, notices) have one.
+    pub fn message_menu(&self, id: &BufId, line_id: u64) -> Option<MessageMenu> {
+        let c = self.conns.get(&id.conn)?;
+        let line = c.buf(&id.key)?.line_by_id(line_id)?;
+        if !matches!(line.kind, LineType::Privmsg | LineType::Action | LineType::Notice) {
+            return None;
+        }
+        let sender = (!line.is_self && !line.nick.is_empty() && !c.is_me(&line.nick)).then(|| line.nick.clone());
+        let src = Source { nick: line.nick.clone(), user: None, host: None };
+        Some(MessageMenu {
+            line_id,
+            can_reply: self.can_reply(id, line),
+            can_react: self.can_react(id, line) && !line.redacted,
+            can_delete: self.can_redact(id, line) && !line.redacted,
+            can_copy: !line.redacted,
+            link: (!line.redacted).then(|| first_link(&line.text)).flatten(),
+            sender_ignored: sender.is_some() && self.is_ignored(c, Some(&src)),
+            sender,
+        })
+    }
+}
+
+/// The ban mask for a nick: `*!*@host` when we know the host, else `nick!*@*`.
+pub fn ban_mask(nick: &str, host: Option<&str>) -> String {
+    match host.filter(|h| !h.is_empty()) {
+        Some(h) => format!("*!*@{h}"),
+        None => format!("{nick}!*@*"),
+    }
+}
+
+/// What the menu on a message offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMenu {
+    pub line_id: u64,
+    /// Who sent it, when that is someone else.
+    pub sender: Option<String>,
+    pub can_reply: bool,
+    pub can_react: bool,
+    pub can_delete: bool,
+    pub can_copy: bool,
+    /// The first link in the text.
+    pub link: Option<String>,
+    pub sender_ignored: bool,
+}
+
+impl App {
     pub fn watch(&mut self, conn: &str, nick: &str) {
         let n = nick.to_string();
         self.with_conn(conn, |app, c| crate::monitor::watch(app, c, &n));

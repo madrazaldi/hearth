@@ -40,6 +40,9 @@ pub fn buffer_menu(
         } else {
             item("Pin to top", "pin", UiAction::SetPinned(id.clone(), true))
         });
+    if kind == BufferKind::Channel {
+        menu = menu.item(item("Channel info", "info", UiAction::ToggleChannelInfo));
+    }
     if kind == BufferKind::Channel && !joined {
         menu = menu.item(item("Rejoin", "refresh-cw", UiAction::Rejoin(id.clone())));
     }

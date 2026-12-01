@@ -57,6 +57,26 @@ pub fn irc_palette(dark: bool) -> [u32; 16] {
     }
 }
 
+/// The names of the 16 basic mIRC colours, for the colour picker.
+pub const IRC_COLOR_NAMES: [&str; 16] = [
+    "White",
+    "Black",
+    "Blue",
+    "Green",
+    "Red",
+    "Brown",
+    "Purple",
+    "Orange",
+    "Yellow",
+    "Light green",
+    "Cyan",
+    "Light cyan",
+    "Light blue",
+    "Pink",
+    "Grey",
+    "Light grey",
+];
+
 /// Colours 16–98 from the extended mIRC table.
 const EXTENDED: [u32; 83] = [
     0x470000, 0x472100, 0x474700, 0x324700, 0x004700, 0x00472c, 0x004747, 0x002747, 0x000047, 0x2e0047, 0x470047, 0x47002a, 0x740000, 0x743a00, 0x747400,

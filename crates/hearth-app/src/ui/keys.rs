@@ -11,6 +11,7 @@ actions!(
     [
         ToggleSwitcher,
         ToggleSearch,
+        ToggleMentions,
         FilterMessages,
         ToggleShortcuts,
         OpenSettingsPanel,
@@ -88,6 +89,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         k(m!("-k"), ToggleSwitcher),
         k(m!("-shift-f"), ToggleSearch),
+        k(m!("-shift-a"), ToggleMentions),
         k(m!("-f"), FilterMessages),
         k(m!("-/"), ToggleShortcuts),
         k(m!("-,"), OpenSettingsPanel),
@@ -112,6 +114,7 @@ pub fn init(cx: &mut App) {
     ]);
     on::<ToggleSwitcher>(cx, ChatWindow::toggle_switcher);
     on::<ToggleSearch>(cx, |s, w, cx| s.toggle_search(None, w, cx));
+    on::<ToggleMentions>(cx, ChatWindow::toggle_mentions);
     on::<FilterMessages>(cx, ChatWindow::filter_messages);
     on::<ToggleShortcuts>(cx, ChatWindow::toggle_shortcuts);
     on::<OpenSettingsPanel>(cx, ChatWindow::toggle_settings);

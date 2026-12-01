@@ -1,5 +1,6 @@
-//! The menu behind a nick: who they are, then message / mention / whois /
-//! watch / ignore and, for operators, op / voice / kick.
+//! The menus behind a nick (who they are, then message / mention / whois /
+//! watch / ignore and, for operators, op / voice / kick / ban) and behind a
+//! message (right-click).
 
 use super::avatar::{Avatar, icon};
 use super::data::*;
@@ -132,7 +133,63 @@ pub fn nick_menu(menu: PopupMenu, v: &NickMenuView, dispatch: &Dispatch, cx: &mu
                 if v.is_voice { "mic-off" } else { "mic" },
                 UiAction::ChannelMode { nick: nick.clone(), mode: 'v', on: !v.is_voice },
             ))
-            .item(item("Kick", "user-x", UiAction::Kick(nick)));
+            .item(item("Kick", "user-x", UiAction::Kick(nick)))
+            .item(item("Ban", "ban", UiAction::Ban(v.ban_mask.clone())));
+    }
+    menu
+}
+
+/// The quick reactions offered on a message, as in its hover toolbar.
+pub const REACTIONS: [&str; 8] = ["👍", "❤️", "😂", "🎉", "😮", "😢", "👀", "✅"];
+
+/// Right-click on a message: what can be done with it and with whoever sent it.
+pub fn message_menu(menu: PopupMenu, v: &MessageMenu, dispatch: &Dispatch, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let fg = cx.hearth().foreground;
+    let item = |label: &str, icon_name: &str, action: UiAction| {
+        let d = dispatch.clone();
+        PopupMenuItem::new(label.to_string()).icon(icon(icon_name, 15., fg)).on_click(move |_, window, cx| d(action.clone(), window, cx))
+    };
+    let id = v.line_id;
+    let mut menu = menu;
+    if v.can_reply {
+        menu = menu.item(item("Reply", "reply", UiAction::Reply(id)));
+    }
+    if v.can_react {
+        let d = dispatch.clone();
+        menu = menu.submenu_with_icon(Some(icon("smile", 15., fg)), "React", window, cx, move |m, _, _| {
+            let more = {
+                let d = d.clone();
+                PopupMenuItem::new("More…").on_click(move |_, w, cx| d(UiAction::ReactMore(id), w, cx))
+            };
+            REACTIONS
+                .iter()
+                .fold(m, |m, e| {
+                    let d = d.clone();
+                    m.item(PopupMenuItem::new(*e).on_click(move |_, w, cx| d(UiAction::React(id, e.to_string()), w, cx)))
+                })
+                .separator()
+                .item(more)
+        });
+    }
+    if v.can_copy {
+        menu = menu.item(item("Quote", "quote", UiAction::Quote(id))).item(item("Copy text", "copy", UiAction::CopyLine(id)));
+    }
+    if let Some(link) = &v.link {
+        menu = menu.item(item("Copy link", "link", UiAction::CopyText(link.clone())));
+    }
+    if let Some(nick) = &v.sender {
+        menu = menu
+            .separator()
+            .item(item(&format!("Message {nick}"), "message-square", UiAction::OpenQuery(nick.clone())))
+            .item(item("Whois", "info", UiAction::Whois(nick.clone())))
+            .item(item(
+                if v.sender_ignored { "Stop ignoring" } else { "Ignore" },
+                if v.sender_ignored { "eye" } else { "eye-off" },
+                UiAction::Ignore(nick.clone(), !v.sender_ignored),
+            ));
+    }
+    if v.can_delete {
+        menu = menu.separator().item(item("Delete", "trash-2", UiAction::DeleteLine(id)));
     }
     menu
 }

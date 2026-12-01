@@ -17,6 +17,7 @@
 pub mod a11y;
 pub mod aliases;
 pub mod buffer;
+pub mod channel_info;
 pub mod commands;
 pub mod composer;
 pub mod conn;
@@ -30,6 +31,7 @@ pub mod incoming;
 pub mod irc;
 pub mod irc_url;
 pub mod media;
+pub mod mentions;
 pub mod mock;
 pub mod monitor;
 pub mod multiline;

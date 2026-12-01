@@ -8,11 +8,14 @@
 
 use super::avatar::icon;
 use super::data::*;
+use super::pickers::{EmojiPicker, color_grid};
 use super::prelude::*;
 use super::theme::{HearthTheme as _, MONO, nick_hue};
 use super::widgets::icon_button;
 use crate::host::hearth;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, Size};
@@ -20,6 +23,8 @@ use hearth_model::composer::{ComposerKey, KeyOutcome, Suggestions};
 
 pub struct Composer {
     input: Entity<TextareaState>,
+    /// Kept between openings of the emoji button's popover.
+    emoji: Entity<EmojiPicker>,
     view: Option<ComposerView>,
     dispatch: Dispatch,
     _subs: Vec<Subscription>,
@@ -99,7 +104,17 @@ impl Composer {
                 cx.stop_propagation();
             }
         });
-        Composer { input, view: None, dispatch, _subs: vec![on_input, on_key] }
+        let me = cx.weak_entity();
+        let emoji = cx.new(|cx| {
+            EmojiPicker::new(
+                std::rc::Rc::new(move |ch, _, cx| {
+                    let _ = me.update(cx, |c, cx| c.insert(ch, cx));
+                }),
+                window,
+                cx,
+            )
+        });
+        Composer { input, emoji, view: None, dispatch, _subs: vec![on_input, on_key] }
     }
 
     /// Bind the buffer being composed in.
@@ -159,6 +174,20 @@ impl Composer {
         let range = self.input.read(cx).selected_range();
         hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.composer_wrap(&id, range.start, range.end, code)));
         true
+    }
+
+    /// Put `text` (a picked emoji) in place of the selection.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(id) = self.buffer() else { return };
+        let range = self.input.read(cx).selected_range();
+        hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.composer_insert_at(&id, range.start, range.end, text)));
+    }
+
+    /// Colour the selection with mIRC colour `n`, or start it at the caret.
+    pub fn color(&mut self, n: u8, cx: &mut Context<Self>) {
+        let Some(id) = self.buffer() else { return };
+        let range = self.input.read(cx).selected_range();
+        hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.composer_color(&id, range.start, range.end, n)));
     }
 
     /// A key the model may want. True when it took it, so the field must not.
@@ -383,6 +412,49 @@ impl Render for Composer {
                 this.update(cx, |c, cx| c.attach(window, cx))
             })
         });
+        let muted = p.muted_foreground;
+        let emoji = {
+            let picker = self.emoji.clone();
+            let trigger = Button::new("emoji-btn")
+                .ghost()
+                .w(px(32.))
+                .h(px(32.))
+                .rounded(px(10.))
+                .icon(icon("smile", 16., muted))
+                .accessibility_label("Emoji")
+                .tooltip("Emoji");
+            Popover::new("emoji-picker").anchor(Anchor::BottomLeft).p(px(8.)).trigger(trigger).content(move |_, window, cx| {
+                let picker = picker.clone();
+                // The search field takes the keyboard once the popover is up.
+                window.defer(cx, {
+                    let picker = picker.clone();
+                    move |w, cx| picker.update(cx, |p, cx| p.focus_once(w, cx))
+                });
+                picker
+            })
+        };
+        let colors = {
+            let this = cx.entity();
+            let trigger = Button::new("color-btn")
+                .ghost()
+                .w(px(32.))
+                .h(px(32.))
+                .rounded(px(10.))
+                .icon(icon("palette", 16., muted))
+                .accessibility_label("Text colour")
+                .tooltip("Text colour");
+            Popover::new("color-picker").anchor(Anchor::BottomLeft).p(px(8.)).trigger(trigger).content(move |_, _, cx| {
+                let (this, state) = (this.clone(), cx.entity());
+                let p = cx.hearth().clone();
+                color_grid(
+                    &p,
+                    std::rc::Rc::new(move |n, w, cx| {
+                        this.update(cx, |c, cx| c.color(n, cx));
+                        state.update(cx, |s, cx| s.dismiss(w, cx));
+                    }),
+                )
+            })
+        };
         let uploading = (view.uploading > 0).then(|| div().size(px(14.)).mr(px(4.)).child(Spinner::new().color(p.muted_foreground)));
 
         let popup = self.suggestions(&p, cx);
@@ -402,31 +474,40 @@ impl Render for Composer {
                         .bg(p.card)
                         .shadow_xs()
                         .child(
-                            h_flex().flex_none().self_end().py(px(6.)).pl(px(6.)).gap(px(2.)).children(attach).child(
-                                div()
-                                    .id("nick")
-                                    .h(px(32.))
-                                    .max_w(px(144.))
-                                    .cursor_pointer()
-                                    .hover({
-                                        let bg = p.muted;
-                                        move |s| s.bg(bg)
-                                    })
-                                    .tooltip(|window, cx| Tooltip::new("Change nickname").build(window, cx))
-                                    .on_click({
-                                        let this = cx.entity();
-                                        move |_, window, cx| this.update(cx, |c, cx| c.prompt_nick(window, cx))
-                                    })
-                                    .px(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(10.))
-                                    .font_family(MONO)
-                                    .text_size(px(12.))
-                                    .text_color(p.muted_foreground)
-                                    .truncate()
-                                    .child(view.nick.clone()),
-                            ),
+                            h_flex()
+                                .flex_none()
+                                .self_end()
+                                .py(px(6.))
+                                .pl(px(6.))
+                                .gap(px(2.))
+                                .children(attach)
+                                .child(div().debug_selector(|| "emoji-btn".into()).child(emoji))
+                                .child(div().debug_selector(|| "color-btn".into()).child(colors))
+                                .child(
+                                    div()
+                                        .id("nick")
+                                        .h(px(32.))
+                                        .max_w(px(144.))
+                                        .cursor_pointer()
+                                        .hover({
+                                            let bg = p.muted;
+                                            move |s| s.bg(bg)
+                                        })
+                                        .tooltip(|window, cx| Tooltip::new("Change nickname").build(window, cx))
+                                        .on_click({
+                                            let this = cx.entity();
+                                            move |_, window, cx| this.update(cx, |c, cx| c.prompt_nick(window, cx))
+                                        })
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(10.))
+                                        .font_family(MONO)
+                                        .text_size(px(12.))
+                                        .text_color(p.muted_foreground)
+                                        .truncate()
+                                        .child(view.nick.clone()),
+                                ),
                         )
                         .child(
                             div()

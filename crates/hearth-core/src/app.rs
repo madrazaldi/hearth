@@ -377,6 +377,16 @@ impl Core {
         })
     }
 
+    /// Writes bytes the app already holds (a picture from the image viewer) to a
+    /// path the user chose in a save dialog, which has asked about replacing it.
+    pub fn save_file(&self, path: &str, data: Vec<u8>) -> Pending<CmdResult<String>> {
+        let path = path.to_string();
+        self.inner.offload(move |_| {
+            std::fs::write(&path, &data).map_err(err)?;
+            Ok(path)
+        })
+    }
+
     pub fn link_preview(&self, url: &str) -> Pending<CmdResult<Preview>> {
         let (inner, url) = (self.inner.clone(), url.to_string());
         run(async move { inner.previews.preview(&url).await.map_err(err) })
@@ -736,6 +746,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(texts(&b).await, ["recent"]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_saved_where_the_user_chose() {
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        let file = fx.dir.path().join("cat.png");
+        let path = core.save_file(&file.to_string_lossy(), vec![0x89, b'P', b'N', b'G']).await.unwrap();
+        assert_eq!(PathBuf::from(&path), file);
+        assert_eq!(std::fs::read(&file).unwrap(), [0x89, b'P', b'N', b'G']);
+        assert!(core.save_file(&fx.dir.path().join("missing/x.png").to_string_lossy(), vec![1]).await.is_err());
     }
 
     #[tokio::test]

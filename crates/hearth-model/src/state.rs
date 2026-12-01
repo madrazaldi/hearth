@@ -98,6 +98,7 @@ pub(crate) enum Pending {
     Upload {
         buf: BufId,
     },
+    SaveFile,
     /// Answered for the UI to pick up with `App::take_result`.
     Ui,
 }
@@ -171,6 +172,10 @@ pub struct App {
     pub browser_conn: Option<String>,
     pub settings_open: Option<SettingsView>,
     pub shortcuts_open: bool,
+    /// The mentions panel is showing.
+    pub mentions_open: bool,
+    /// The channel info drawer replaces the member list.
+    pub channel_info_open: bool,
     /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
     pub server_draft: Option<ServerConfig>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
@@ -245,6 +250,8 @@ impl App {
             browser_conn: None,
             settings_open: None,
             shortcuts_open: false,
+            mentions_open: false,
+            channel_info_open: false,
             server_draft: None,
             onboarding: false,
             welcome: WelcomeFlow::default(),
@@ -1397,6 +1404,13 @@ impl App {
         self.env.emit(Effect::UploadBytes { req, server, url, name: name.to_string(), content_type: content_type.to_string(), data: Secret(data) });
     }
 
+    /// Write a picture from the image viewer to `path` (chosen in the save dialog).
+    pub fn save_file(&mut self, path: &str, data: Vec<u8>) {
+        let req = self.env.next_req();
+        self.pending.insert(req, Pending::SaveFile);
+        self.env.emit(Effect::SaveFile { req, path: path.to_string(), data: Secret(data) });
+    }
+
     /// Upload a file by path.
     pub fn upload_file(&mut self, id: &BufId, path: &str) {
         let Some(conn) = self.conns.get(&id.conn) else { return };
@@ -1460,6 +1474,11 @@ impl App {
             Pending::ClearLogs => match result {
                 Ok(_) => self.toast("Saved messages deleted", ToastKind::Info),
                 Err(e) => self.toast_error(e),
+            },
+            Pending::SaveFile => match result {
+                Ok(Reply::Text(path)) => self.toast(format!("Saved to {path}"), ToastKind::Info),
+                Ok(_) => {}
+                Err(e) => self.toast_error(format!("Couldn't save the image: {e}")),
             },
             Pending::Export { buf } => match result {
                 Ok(Reply::Text(path)) => {

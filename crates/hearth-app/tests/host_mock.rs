@@ -870,3 +870,183 @@ fn typing_does_not_notify_the_message_list() {
     advance(&mut cx, window, 300);
     assert!(notified.get() > 0, "a sent line changes it");
 }
+
+fn right_click(cx: &mut TestAppContext, window: AnyWindowHandle, position: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+    vcx.simulate_event(MouseDownEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+    vcx.simulate_event(MouseUpEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1 });
+    advance(cx, window, 100);
+}
+
+#[test]
+fn right_clicking_a_message_opens_its_menu_and_quote_fills_the_composer() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let (line, nick) = cx
+        .update(|app| {
+            let b = host(app).app.buffer(&id)?;
+            b.lines().iter().rev().find(|l| l.kind == hearth_model::LineType::Privmsg && !l.is_self && !l.redacted).map(|l| (l.id, l.nick.clone()))
+        })
+        .expect("the mock has someone else's message");
+    let list = cx.update(|app| chat.read(app).message_list());
+    let ix = cx.update(|app| list.read(app).item_of(line, app)).unwrap();
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(list.read(cx).row_count() - ix, cx)));
+    draw(&mut cx, window);
+    let bounds = gpui_kit::VisualTestContext::from_window(window, &cx).debug_bounds(format!("line-{line}").leak()).expect("the message is on screen");
+    // Right of the text, away from the nick (which has its own menu).
+    right_click(&mut cx, window, point(bounds.right() - px(60.), bounds.bottom() - px(4.)));
+    assert!(cx.update(|app| chat.read(app).popup_open()), "the message menu opened");
+
+    cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(hearth_app::ui::data::UiAction::Quote(line), w, cx))).unwrap();
+    advance(&mut cx, window, 100);
+    assert!(draft(&cx, &id).starts_with(&format!("> <{nick}> ")), "got {:?}", draft(&cx, &id));
+}
+
+#[test]
+fn right_clicking_a_member_opens_the_nick_menu() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    assert!(cx.update(|app| host(app).app.settings.show_members), "the mock shows the member list");
+    let nick = cx
+        .update(|app| {
+            let a = &host(app).app;
+            a.member_rows(a.active()?, "").into_iter().find_map(|r| match r {
+                hearth_model::panels::MemberRow::Member { member, .. } => Some(member.nick),
+                _ => None,
+            })
+        })
+        .expect("members");
+    let bounds = gpui_kit::VisualTestContext::from_window(window, &cx).debug_bounds(format!("member-{nick}").leak());
+    let bounds = bounds.expect("the member row is tagged and on screen");
+    right_click(&mut cx, window, bounds.center());
+    assert!(cx.update(|app| chat.read(app).popup_open()), "the nick menu opened");
+}
+
+#[test]
+fn the_image_viewer_zooms_from_the_keys_copies_and_saves_through_the_host() {
+    use gpui_kit::{Image, ImageFormat, ImageSource};
+    use hearth_app::ui::data::{ImageView, UiAction};
+    use std::sync::Arc;
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let png = Arc::new(Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', 1, 2, 3]));
+    let image = ImageView { src: ImageSource::Image(png), animated: false, still: None, width: 3000., height: 2000. };
+    let perform = |cx: &mut TestAppContext, action: UiAction| {
+        cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(action, w, cx))).unwrap();
+        advance(cx, window, 100);
+    };
+    perform(&mut cx, UiAction::OpenImage { url: "https://example.com/pics/cat.png?x=1".into(), image });
+    let lightbox = cx.update(|app| chat.read(app).lightbox()).expect("the viewer is open");
+    let zoom = |cx: &TestAppContext| cx.update(|app| lightbox.read(app).zoom());
+    assert!(zoom(&cx).fitted());
+
+    // The viewer has the keyboard: + zooms in a step, 1 is actual size, 0 fits again.
+    cx.simulate_keystrokes(window, "+");
+    draw(&mut cx, window);
+    let stepped = zoom(&cx).scale.expect("zoomed in");
+    cx.simulate_keystrokes(window, "1");
+    draw(&mut cx, window);
+    assert_eq!(zoom(&cx).scale, Some(1.), "after a step to {stepped}");
+    cx.simulate_keystrokes(window, "-");
+    draw(&mut cx, window);
+    assert!(zoom(&cx).scale.unwrap() < 1.);
+    cx.simulate_keystrokes(window, "0");
+    draw(&mut cx, window);
+    assert!(zoom(&cx).fitted());
+
+    perform(&mut cx, UiAction::CopyImage);
+    let copied = cx.read_from_clipboard().and_then(|c| c.entries().first().cloned());
+    assert!(matches!(copied, Some(gpui_kit::ClipboardEntry::Image(ref i)) if i.bytes.len() == 7), "{copied:?}");
+
+    perform(&mut cx, UiAction::SaveImage);
+    assert!(cx.did_prompt_for_new_path(), "a save dialog was shown");
+    cx.simulate_new_path_selection(|dir| Some(dir.join("cat.png")));
+    advance(&mut cx, window, 100);
+    let toasts: Vec<String> = cx.update(|app| host(app).app.toasts.iter().map(|t| t.text.clone()).collect());
+    assert!(toasts.iter().any(|t| t.starts_with("Saved to ") && t.ends_with("cat.png")), "{toasts:?}");
+
+    cx.simulate_keystrokes(window, "escape");
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| chat.read(app).lightbox().is_none()), "Escape closes the viewer");
+}
+
+#[test]
+fn the_primary_shift_a_lists_mentions_and_a_click_jumps_to_one() {
+    let (mut cx, window, _, _) = open_with(MockOptions::default());
+    let first = cx.update(|app| host(app).app.mentions().into_iter().next()).expect("the mock mentions us");
+    cx.simulate_keystrokes(window, &primary("shift-a"));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| host(app).app.mentions_open), "the panel opened");
+
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let row = vcx.debug_bounds("mention-0").expect("the newest mention is listed");
+    vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 300);
+    assert!(cx.update(|app| !host(app).app.mentions_open), "the panel closed");
+    assert_eq!(active(&cx), Some(first.buf.clone()), "its buffer opened");
+    let focus =
+        cx.update(|app| host(app).app.buffer(&first.buf).and_then(|b| b.focus.clone()).map(|f| f.time).or(host(app).app.flash_line().map(|_| first.time)));
+    assert_eq!(focus, Some(first.time), "at the message");
+}
+
+#[test]
+fn the_header_info_button_swaps_the_member_list_for_the_channel_info() {
+    let (mut cx, window, id, _) = open_with(MockOptions::default());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    assert!(vcx.debug_bounds("channel-info").is_none());
+    let button = vcx.debug_bounds("header-info").expect("channels have an info button");
+    vcx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| host(app).app.channel_info_open));
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    assert!(vcx.debug_bounds("channel-info").is_some(), "the drawer is drawn");
+    let details = cx.update(|app| host(app).app.channel_details(&id)).expect("the mock opens a channel");
+    assert!(details.members > 0 && !details.topic.is_empty());
+
+    // The member toggle brings the list back.
+    cx.simulate_keystrokes(window, &primary("shift-m"));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| !host(app).app.channel_info_open && host(app).app.settings.show_members));
+}
+
+fn click_at(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'static str) {
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, cx);
+    let at = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen"));
+    vcx.simulate_click(at.center(), gpui_kit::Modifiers::default());
+    advance(cx, window, 100);
+}
+
+#[test]
+fn the_composer_pickers_insert_an_emoji_and_a_colour_code() {
+    let (mut cx, window, id) = open();
+    cx.simulate_input(window, "hi ");
+    click_at(&mut cx, window, "emoji-btn");
+    click_at(&mut cx, window, "emoji-0");
+    let first = hearth_model::emoji::search_emoji("", 1)[0].ch;
+    assert_eq!(draft(&cx, &id), format!("hi {first}"));
+
+    click_at(&mut cx, window, "color-btn");
+    click_at(&mut cx, window, "color-4");
+    assert_eq!(draft(&cx, &id), format!("hi {first}\x0304"), "red starts at the caret");
+}
+
+#[test]
+fn more_reactions_opens_the_picker_and_a_pick_reacts_and_closes_it() {
+    use hearth_app::ui::data::UiAction;
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let line = cx
+        .update(|app| {
+            let a = &host(app).app;
+            let b = a.buffer(&id)?;
+            b.lines().iter().rev().find(|l| a.can_react(&id, l) && !l.is_self && l.reactions.is_empty()).map(|l| l.id)
+        })
+        .expect("the mock has a message to react to");
+    cx.update_window(window, |_, w, app| chat.update(app, |c, cx| c.perform(UiAction::ReactMore(line), w, cx))).unwrap();
+    advance(&mut cx, window, 100);
+    assert_eq!(cx.update(|app| chat.read(app).reacting_to()), Some(line));
+    cx.simulate_input(window, "tada");
+    advance(&mut cx, window, 100);
+    click_at(&mut cx, window, "emoji-0");
+    assert_eq!(cx.update(|app| chat.read(app).reacting_to()), None, "the picker closed");
+    advance(&mut cx, window, 500);
+    let reacted = cx.update(|app| host(app).app.buffer(&id).and_then(|b| b.line_by_id(line)).map(|l| l.reactions.clone()));
+    assert!(reacted.is_some_and(|r| r.iter().any(|(e, _)| e == "🎉")), "the search found :tada: and it was sent");
+}
