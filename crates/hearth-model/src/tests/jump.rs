@@ -173,9 +173,14 @@ fn a_reaction_sent_as_context_is_not_where_the_next_page_starts() {
     pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
     feed(&mut app, &[":me!u@h JOIN #a"]);
     let react = parse(&format!("@time={};draft/chathistory-context=x;+draft/react=👍;+draft/reply=m1 :bob!b@h TAGMSG #a", iso(90)));
-    let mut queue = VecDeque::from([vec![at(20, "missed", "#a"), react], vec![]]);
+    let mut queue = VecDeque::from([vec![at(20, "missed", "#a"), at(30, "missed", "#a"), react.clone()], vec![]]);
     let asked = pump(&mut app, queued(&mut queue));
-    assert_eq!(asked[1], format!("CHATHISTORY AFTER #a timestamp={} 2", iso(20)));
+    assert_eq!(asked[1], format!("CHATHISTORY AFTER #a timestamp={} 2", iso(30)));
+    // One regular line and a reaction is a short page: nothing more is missing.
+    feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :live", iso(1000))]);
+    let mut queue = VecDeque::from([vec![at(40, "missed", "#a"), react]]);
+    pump(&mut app, queued(&mut queue));
+    assert!(gaps(&app, &id_of(&app, "#a")).is_empty());
 }
 
 #[test]

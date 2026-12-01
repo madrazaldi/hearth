@@ -63,15 +63,13 @@ fn within(name: &str, len: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// Whether the upload endpoint is on the machine the IRC connection goes to. Only for a host
-/// no one else's DNS can answer for (an address, or a LAN-only name): a public name could be
-/// re-pointed at the user's network between the IRC connection and the upload.
+/// Whether the upload endpoint is the very address the IRC server was configured by. Only an
+/// address: a name is looked up again for the upload, and that lookup (DNS changes, search
+/// suffixes) may not find the machine the IRC connection went to.
 fn is_irc_host(endpoint: &reqwest::Url, server: &ServerConfig) -> bool {
-    let tidy = |h: &str| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    let tidy = |h: &str| h.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let irc = tidy(&server.host);
-    // Not a single-label name: a DNS search suffix could turn it into a name in someone else's zone.
-    let local_name = irc.parse::<std::net::IpAddr>().is_ok() || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|t| irc.ends_with(t));
-    !irc.is_empty() && local_name && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
+    irc.parse::<std::net::IpAddr>().is_ok() && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
 }
 
 pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_type: &str, body: impl Into<Payload>) -> Result<String> {
@@ -265,21 +263,21 @@ mod tests {
             assert!(err.to_string().contains("private or local network"), "{endpoint}: {err}");
         }
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the endpoint");
-        // The same address as the IRC server, however the two are written.
-        for irc in ["127.0.0.1", " 127.0.0.1. "] {
+        // The same address as the IRC server, give or take spaces.
+        for irc in ["127.0.0.1", " 127.0.0.1 "] {
             upload(&ServerConfig { host: irc.into(), ..cfg() }, &url, "a", "", vec![1]).await.unwrap();
         }
         assert_eq!(seen.lock().unwrap().len(), 2);
         let named = |h: &str| ServerConfig { host: h.into(), ..cfg() };
         let at = |u: &str| reqwest::Url::parse(u).unwrap();
-        assert!(is_irc_host(&at("https://Bouncer.LAN:8080/up"), &named("bouncer.lan")));
+        assert!(!is_irc_host(&at("https://Bouncer.LAN:8080/up"), &named("bouncer.lan")), "a name is looked up again");
         assert!(is_irc_host(&at("http://[fd00::1]/up"), &named("fd00::1")));
         assert!(!is_irc_host(&at("http://files.lan/up"), &named("bouncer.lan")));
         assert!(!is_irc_host(&at("http://10.0.0.1/up"), &named("")));
         // A public name could be answered with a LAN address by whoever runs its DNS.
         assert!(!is_irc_host(&at("http://irc.example.com:6379/up"), &named("irc.example.com")));
         assert!(!is_irc_host(&at("http://bouncer/up"), &named("bouncer")), "a search suffix could make it anyone's");
-        assert!(is_irc_host(&at("http://bouncer.local/up"), &named("bouncer.local")));
+        assert!(!is_irc_host(&at("http://bouncer.local/up"), &named("bouncer.local")));
         assert!(is_irc_host(&at("http://10.0.0.5/up"), &named("10.0.0.5")));
     }
 

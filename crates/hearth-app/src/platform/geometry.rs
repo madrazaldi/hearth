@@ -61,6 +61,9 @@ impl Saved {
         let relative = |d: &Bounds<Pixels>| Bounds::new(point(px(0.), px(0.)), d.size).intersects(&b);
         let shows = match on {
             Some(i) if cfg!(target_os = "macos") => relative(&displays[i].1),
+            // Wayland gives no global position (a window may come back at 0,0 on any output);
+            // the size was checked above and the compositor places it.
+            Some(_) if cfg!(target_os = "linux") => true,
             Some(i) => displays[i].1.intersects(&b),
             None => displays.is_empty() || displays.iter().any(|(_, d)| d.intersects(&b)),
         };

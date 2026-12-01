@@ -152,8 +152,10 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
                 // it and the lines that came in live, or with none yet, ask for the next page.
                 // A reaction sent as context for the page may be newer than its last message; going on
                 // from it would skip the messages in between.
-                let last = msgs.iter().rev().find(|m| !m.tags.contains_key("draft/chathistory-context"));
-                if let Some(end) = last.filter(|_| mode == HistMode::After && msgs.len() >= limit).map(|m| msg_time(&m.tags, now)) {
+                // Context lines do not count toward the page's limit either.
+                let mut regular = msgs.iter().filter(|m| !m.tags.contains_key("draft/chathistory-context"));
+                let full = regular.clone().count() >= limit;
+                if let Some(end) = regular.next_back().filter(|_| mode == HistMode::After && full).map(|m| msg_time(&m.tags, now)) {
                     match b.lines().iter().find(|l| l.time > end).map(|l| l.time) {
                         Some(next) => {
                             if !b.gaps.iter().any(|g| g.after <= end && end < g.before) {
