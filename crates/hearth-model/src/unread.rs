@@ -62,6 +62,17 @@ mod tests {
 }
 
 impl crate::App {
+    /// Everything read, everywhere (the tray's Mark All Read). Walks every buffer, not just the sidebar's.
+    pub fn mark_all_read(&mut self) {
+        for conn in self.conns.values_mut() {
+            let keys: Vec<String> = conn.all_buffers().map(|b| b.id().key).collect();
+            for key in keys {
+                mark_read(conn, &key);
+            }
+        }
+        self.env.touch();
+    }
+
     /// The window's title: the open buffer and its network, after the mentions waiting.
     pub fn window_title(&self) -> String {
         let place = self.active().and_then(|id| {
@@ -98,5 +109,20 @@ mod title_tests {
         assert_eq!(app.window_title(), format!("(2) #a · {net} \u{2014} Hearth"));
         app.open(&crate::BufId::server(CONN));
         assert_eq!(app.window_title(), format!("(2) {net} \u{2014} Hearth"));
+    }
+
+    #[test]
+    fn mark_all_read_clears_every_buffer() {
+        let mut app = new_app();
+        connect(&mut app, &[], &[]);
+        feed(&mut app, &[":me!u@h JOIN #a", ":me!u@h JOIN #b"]);
+        advance(&mut app, 1000);
+        feed(&mut app, &[":ann!a@h PRIVMSG #a :hi", ":ann!a@h PRIVMSG #b :me: look", ":ann!a@h PRIVMSG me :psst"]);
+        assert!(app.attention() > 0);
+        app.mark_all_read();
+        assert_eq!(app.attention(), 0);
+        assert_eq!(buf(&app, "#a").unread(), 0);
+        assert_eq!(buf(&app, "#b").unread(), 0);
+        assert_eq!(buf(&app, "ann").unread(), 0);
     }
 }

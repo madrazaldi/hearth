@@ -62,6 +62,8 @@ pub struct Config {
     pub on_notification_click: NotificationClick,
     /// An `irc:`/`ircs:` link to open; the window is already shown.
     pub on_open_link: OpenLink,
+    /// The tray's Mark All Read.
+    pub on_mark_all_read: Rc<dyn Fn(&mut App)>,
 }
 
 /// What the tray menu and notification clicks ask of the app. They come from
@@ -73,6 +75,7 @@ pub(crate) enum Command {
     Open(String),
     /// A notification was clicked; carries the tag it was posted with.
     Clicked(u64),
+    MarkAllRead,
     Quit,
 }
 pub(crate) type Commands = async_channel::Sender<Command>;
@@ -88,6 +91,7 @@ struct State {
     open_main_window: Rc<dyn Fn(&mut App)>,
     on_notification_click: NotificationClick,
     on_open_link: OpenLink,
+    on_mark_all_read: Rc<dyn Fn(&mut App)>,
     shutdown: ShutdownHook,
     close_to_tray: bool,
     /// Windows and Linux cannot hide a GPUI window, so closing to the tray
@@ -114,6 +118,7 @@ pub fn init(cx: &mut App, config: Config) {
         open_main_window: config.open_main_window,
         on_notification_click: config.on_notification_click,
         on_open_link: config.on_open_link,
+        on_mark_all_read: config.on_mark_all_read,
         shutdown: config.shutdown,
         close_to_tray: config.close_to_tray,
         in_tray: false,
@@ -158,6 +163,10 @@ pub fn init(cx: &mut App, config: Config) {
                     show_main_window(cx);
                     let hook = cx.global::<State>().on_notification_click.clone();
                     hook(tag, cx);
+                }
+                Command::MarkAllRead => {
+                    let hook = cx.global::<State>().on_mark_all_read.clone();
+                    hook(cx);
                 }
                 Command::Quit => quit(cx),
             });

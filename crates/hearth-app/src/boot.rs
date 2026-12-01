@@ -96,7 +96,14 @@ pub fn run() {
             let hearth = host::hearth(cx);
             hearth.update(cx, |h, cx| h.act(cx, |app| app.open_irc_url(&url)));
         });
-        platform::init(cx, platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray, on_notification_click, on_open_link });
+        let on_mark_all_read = Rc::new(|cx: &mut App| {
+            let hearth = host::hearth(cx);
+            hearth.update(cx, |h, cx| h.act(cx, |app| app.mark_all_read()));
+        });
+        platform::init(
+            cx,
+            platform::Config { open_main_window: Rc::new(open_main_window), shutdown, close_to_tray, on_notification_click, on_open_link, on_mark_all_read },
+        );
         if let Some((primary, at_launch)) = instance.take() {
             platform::serve_instance(primary, at_launch);
         }
