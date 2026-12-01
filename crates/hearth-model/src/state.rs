@@ -1514,6 +1514,7 @@ impl App {
                         b.touch();
                     }
                     conn.online.clear();
+                    conn.who_pending.clear();
                     conn.metadata.clear();
                     conn.touch_roster();
                     if was == ConnStatus::Connected || error.is_some() {

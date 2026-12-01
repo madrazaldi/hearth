@@ -181,6 +181,8 @@ pub struct Buffer {
     pub join_key: String,
     pub composer: Composer,
     pub(crate) names_acc: Option<BTreeMap<String, Member>>,
+    /// We just joined: the end of NAMES asks WHO for the members' details.
+    pub(crate) who_after_names: bool,
     pub(crate) last_typing_sent: i64,
     /// The latest-lines request in flight, if any.
     pub(crate) pending: Option<ReqId>,
@@ -228,6 +230,7 @@ impl Buffer {
             join_key: String::new(),
             composer: Composer::default(),
             names_acc: None,
+            who_after_names: false,
             last_typing_sent: 0,
             pending: None,
             filling_gap: false,

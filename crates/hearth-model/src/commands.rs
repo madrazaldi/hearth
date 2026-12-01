@@ -26,6 +26,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("kick", "/kick <nick> [reason]", "Remove someone from the channel"),
     ("ban", "/ban <nick|mask>", "Ban a nick or mask"),
     ("unban", "/unban <mask>", "Remove a ban"),
+    ("kickban", "/kickban <nick> [reason]", "Ban someone by host, then kick them"),
     ("banlist", "/banlist [#channel]", "List the channel's bans (/mode +e, +I or +q for the other lists)"),
     ("op", "/op <nick\u{2026}>", "Give operator status"),
     ("deop", "/deop <nick\u{2026}>", "Take operator status"),
@@ -33,6 +34,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("devoice", "/devoice <nick\u{2026}>", "Take voice"),
     ("mode", "/mode [target] <modes> [args]", "Show or change modes"),
     ("names", "/names", "Refresh the member list"),
+    ("cycle", "/cycle [#channel] [reason]", "Leave and rejoin a channel"),
+    ("who", "/who <mask|#channel>", "List users matching a mask"),
+    ("whowas", "/whowas <nick>", "Look up someone who has left"),
+    ("setname", "/setname <real name>", "Change your real name (needs server support)"),
+    ("metadata", "/metadata <set|get|list> \u{2026}", "Set or look up profile metadata (needs server support)"),
     ("ctcp", "/ctcp <nick> <command> [args]", "Send a CTCP request"),
     ("raw", "/raw <line>", "Send a raw IRC line"),
     ("quote", "/quote <line>", "Alias for /raw"),
@@ -256,6 +262,20 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
             let chan = ctx.chan_of(None)?;
             ctx.conn.send(format!("MODE {chan} -b {a0}"));
         }
+        "kickban" => {
+            need(!a0.is_empty(), "/kickban <nick> [reason]")?;
+            let chan = ctx.chan_of(None)?;
+            // Ban the host when we know it, so a nick change doesn't get them back in.
+            let host = ctx.conn.buf(ctx.key).and_then(|b| b.member(&a0)).and_then(|m| m.host.clone());
+            let mask = match host {
+                _ if a0.contains('!') || a0.contains('@') => a0.clone(),
+                Some(h) => format!("*!*@{h}"),
+                None => format!("{a0}!*@*"),
+            };
+            let reason = ctx.args[1..].join(" ");
+            ctx.conn.send(format!("MODE {chan} +b {mask}"));
+            ctx.conn.send(format!("KICK {chan} {a0}{}", if reason.is_empty() { String::new() } else { format!(" :{reason}") }));
+        }
         "banlist" => {
             let chan = ctx.chan_of(Some(a0.as_str()).filter(|a| !a.is_empty()))?;
             ctx.ask(&format!("MODE {chan} +b"));
@@ -277,6 +297,43 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
         "names" => {
             let chan = ctx.chan_of(None)?;
             ctx.ask(&format!("NAMES {chan}"));
+        }
+        "cycle" => {
+            let explicit = !a0.is_empty() && ctx.conn.is_channel(&a0);
+            let chan = ctx.chan_of(explicit.then_some(a0.as_str()))?;
+            let reason = if explicit { ctx.args[1..].join(" ") } else { ctx.rest.clone() };
+            let key = ctx.conn.buffer(&chan).map(|b| b.join_key.clone()).unwrap_or_default();
+            ctx.conn.send(if reason.is_empty() { format!("PART {chan}") } else { format!("PART {chan} :{reason}") });
+            ctx.conn.send(if key.is_empty() { format!("JOIN {chan}") } else { format!("JOIN {chan} {key}") });
+        }
+        "who" => {
+            need(!a0.is_empty(), "/who <mask|#channel>")?;
+            let line = format!("WHO {}", ctx.args.join(" "));
+            ctx.ask(&line);
+        }
+        "whowas" => {
+            need(!a0.is_empty(), "/whowas <nick>")?;
+            ctx.ask(&format!("WHOWAS {a0}"));
+        }
+        "setname" => {
+            need(ctx.conn.has("setname"), "This server does not support changing your real name")?;
+            need(!ctx.rest.trim().is_empty(), "/setname <real name>")?;
+            let line = format!("SETNAME :{}", ctx.rest.trim());
+            ctx.ask(&line);
+        }
+        "metadata" => {
+            need(ctx.conn.has("draft/metadata-2"), "This server does not support metadata")?;
+            let usage = "/metadata set <key> [value] | get <target> <key> | list [target]";
+            let line = match a0.to_lowercase().as_str() {
+                "set" if ctx.args.len() >= 2 => {
+                    let value = ctx.args[2..].join(" ");
+                    format!("METADATA * SET {}{}", ctx.args[1], if value.is_empty() { String::new() } else { format!(" :{value}") })
+                }
+                "get" if ctx.args.len() >= 3 => format!("METADATA {} GET {}", ctx.args[1], ctx.args[2..].join(" ")),
+                "list" => format!("METADATA {} LIST", ctx.args.get(1).map_or("*", String::as_str)),
+                _ => return Err(Usage(usage.into())),
+            };
+            ctx.ask(&line);
         }
         "ctcp" => {
             need(ctx.args.len() >= 2, "/ctcp <nick> <command> [args]")?;

@@ -219,6 +219,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                 }
                 b.clear_members();
                 b.lists.clear();
+                b.who_after_names = true;
                 b.touch();
                 if app.pending_active.get(&conn.id) == Some(&conn.fold(chan)) {
                     app.pending_active.remove(&conn.id);
@@ -808,6 +809,29 @@ fn on_mode(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
     put(conn, &key, l);
 }
 
+/// Our WHOX query token, so the replies to it are told from a user's own /who.
+const WHOX_TOKEN: &str = "152";
+/// Above this many members the join asks no WHO.
+const WHO_MAX_MEMBERS: usize = 500;
+
+/// Fill in a channel member from a WHO or WHOX reply. `account` is `None`
+/// when the reply has no account field, `Some(None)` when it says logged out.
+#[allow(clippy::too_many_arguments)]
+fn who_reply(conn: &mut Conn, chan: &str, nick: &str, user: &str, host: &str, flags: &str, account: Option<Option<&str>>, realname: &str) {
+    let Some(b) = conn.buffer_mut(chan) else { return };
+    let Some(mut mem) = b.member(nick).cloned() else { return };
+    mem.user = Some(user.to_string());
+    mem.host = Some(host.to_string());
+    mem.away = flags.starts_with('G');
+    if let Some(a) = account {
+        mem.account = a.map(String::from);
+    }
+    if !realname.is_empty() {
+        mem.realname = Some(realname.to_string());
+    }
+    b.set_member(mem);
+}
+
 fn list_mode(numeric: &str) -> char {
     match numeric {
         "348" | "349" => 'e',
@@ -973,20 +997,52 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
                         nick: mk.nick,
                         prefix: prefix.to_string(),
                         away: prev.as_ref().is_some_and(|m| m.away),
-                        user: mk.user,
-                        host: mk.host,
-                        account: prev.and_then(|m| m.account),
-                        realname: None,
+                        // Plain NAMES has no user@host: keep what WHO or a JOIN told us.
+                        user: mk.user.or_else(|| prev.as_ref().and_then(|m| m.user.clone())),
+                        host: mk.host.or_else(|| prev.as_ref().and_then(|m| m.host.clone())),
+                        account: prev.as_ref().and_then(|m| m.account.clone()),
+                        realname: prev.and_then(|m| m.realname),
                     },
                 );
             }
             conn.buf_mut(&key).unwrap().names_acc = Some(acc);
         }
         "366" => {
-            if let Some(b) = conn.buffer_mut(at(1)) {
-                if let Some(acc) = b.names_acc.take() {
-                    b.set_members(acc);
+            let chan = at(1).to_string();
+            let Some(b) = conn.buffer_mut(&chan) else { return };
+            if let Some(acc) = b.names_acc.take() {
+                b.set_members(acc);
+            }
+            // One WHO per join, for the details NAMES lacks; a huge channel would flood us.
+            let ask = std::mem::take(&mut b.who_after_names) && b.member_count() <= WHO_MAX_MEMBERS;
+            if ask {
+                conn.who_pending.insert(conn.fold(&chan));
+                if conn.isupport.contains_key("WHOX") {
+                    conn.send(format!("WHO {chan} %tcuhnfar,{WHOX_TOKEN}"));
+                } else {
+                    conn.send(format!("WHO {chan}"));
                 }
+            }
+        }
+        // WHO: <client> <channel> <user> <host> <server> <nick> <flags> :<hops> <realname>
+        "352" => {
+            let realname = trailing.split_once(' ').map_or("", |(_, r)| r).to_string();
+            who_reply(conn, at(1), at(5), at(2), at(3), at(6), None, &realname);
+            if !conn.who_pending.contains(&conn.fold(at(1))) {
+                let key = if label.is_some() { app.here_in(conn, label) } else { String::new() };
+                info(app, conn, rest.join(" "), &key, LineType::Info);
+            }
+        }
+        // WHOX with our fields: <client> <token> <channel> <user> <host> <nick> <flags> <account> :<realname>
+        "354" if at(1) == WHOX_TOKEN => {
+            let account = Some(at(7)).filter(|a| *a != "0" && !a.is_empty());
+            who_reply(conn, at(2), at(5), at(3), at(4), at(6), Some(account), at(8));
+        }
+        "315" => {
+            let fk = conn.fold(at(1));
+            if !conn.who_pending.remove(&fk) {
+                let key = if label.is_some() { app.here_in(conn, label) } else { String::new() };
+                info(app, conn, rest.join(" "), &key, LineType::Info);
             }
         }
         "301" => {
@@ -1112,9 +1168,21 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         // draft/metadata-2
         "761" => {
             // <client> <target> <key> <visibility> :<value>
-            conn.set_metadata(at(1), at(2), Some(m.params.get(4).map(String::as_str).unwrap_or("")));
+            let value = m.params.get(4).map(String::as_str).unwrap_or("");
+            conn.set_metadata(at(1), at(2), Some(value));
+            // Answers to /metadata (labeled) are shown; our own subscription's are not.
+            if label.is_some() {
+                let key = app.here_in(conn, label);
+                info(app, conn, format!("{} {} = {value}", at(1), at(2)), &key, LineType::Info);
+            }
         }
-        "766" => conn.set_metadata(at(1), at(2), None),
+        "766" => {
+            conn.set_metadata(at(1), at(2), None);
+            if label.is_some() {
+                let key = app.here_in(conn, label);
+                info(app, conn, format!("{} has no {}", at(1), at(2)), &key, LineType::Info);
+            }
+        }
         "774" => {
             // RPL_METADATASYNCLATER <client> <target> [<retry after>]: ask again later.
             let secs = at(2).parse::<i64>().ok().filter(|n| *n != 0).unwrap_or(5).clamp(1, 300);

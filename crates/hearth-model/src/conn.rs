@@ -83,6 +83,8 @@ pub struct Conn {
     pub(crate) whois: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) motd: Vec<String>,
     pub(crate) list_acc: Option<Vec<ChannelInfo>>,
+    /// Channels (folded) whose WHO we sent ourselves after joining: their replies fill in members quietly.
+    pub(crate) who_pending: BTreeSet<String>,
     /// We sent AWAY because the window sat in the background.
     pub auto_away: bool,
     /// Saved buffers have been restored, so saving won't clobber them.
@@ -132,6 +134,7 @@ impl Conn {
             whois: BTreeMap::new(),
             motd: Vec::new(),
             list_acc: None,
+            who_pending: BTreeSet::new(),
             auto_away: false,
             buffers_loaded: false,
             pending_keys: BTreeMap::new(),

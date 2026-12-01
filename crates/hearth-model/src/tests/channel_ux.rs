@@ -86,3 +86,105 @@ fn banlist_asks_the_server_for_the_list() {
     assert!(app.run_input(&id, "/banlist #b", None));
     assert_eq!(sent(&mut app), ["MODE #b +b"]);
 }
+
+// ── Commands ──────────────────────────────────────────────────
+
+fn chan_app(caps: &[&str]) -> (App, crate::BufId) {
+    let mut app = setup(caps, &[]);
+    join_with(&mut app, "#a", "@me ann");
+    sent(&mut app);
+    let id = id_of(&app, "#a");
+    (app, id)
+}
+
+#[test]
+fn kickban_bans_by_host_when_known_then_kicks() {
+    let (mut app, id) = chan_app(&[]);
+    feed(&mut app, &[":srv 352 me #a ann ann.example srv ann H :0 Ann"]);
+    sent(&mut app);
+    assert!(app.run_input(&id, "/kickban ann spam", None));
+    assert_eq!(sent(&mut app), ["MODE #a +b *!*@ann.example", "KICK #a ann :spam"]);
+    assert!(app.run_input(&id, "/kickban zed", None));
+    assert_eq!(sent(&mut app), ["MODE #a +b zed!*@*", "KICK #a zed"]);
+}
+
+#[test]
+fn cycle_parts_and_rejoins_with_the_key() {
+    let (mut app, id) = chan_app(&[]);
+    feed(&mut app, &[":srv 324 me #a +k pw"]);
+    assert!(app.run_input(&id, "/cycle brb", None));
+    assert_eq!(sent(&mut app), ["PART #a :brb", "JOIN #a pw"]);
+}
+
+#[test]
+fn who_whowas_and_cap_gated_setname_and_metadata() {
+    let (mut app, id) = chan_app(&["labeled-response"]);
+    assert!(app.run_input(&id, "/who *.example", None));
+    assert!(app.run_input(&id, "/whowas ann", None));
+    let out = sent(&mut app);
+    assert!(out[0].ends_with("WHO *.example") && out[1].ends_with("WHOWAS ann"), "{out:?}");
+    assert!(!app.run_input(&id, "/setname New Name", None), "needs the setname cap");
+    assert!(!app.run_input(&id, "/metadata set avatar x", None), "needs draft/metadata-2");
+    assert!(sent(&mut app).is_empty());
+
+    let (mut app, id) = chan_app(&["setname", "draft/metadata-2"]);
+    assert!(app.run_input(&id, "/setname New Name", None));
+    assert!(app.run_input(&id, "/metadata set display-name Me Myself", None));
+    assert!(app.run_input(&id, "/metadata get ann avatar", None));
+    assert_eq!(sent(&mut app), ["SETNAME :New Name", "METADATA * SET display-name :Me Myself", "METADATA ann GET avatar"]);
+    feed(&mut app, &[":ann!ann@h SETNAME :Ann Other"]);
+    assert_eq!(buf(&app, "#a").member("ann").unwrap().realname.as_deref(), Some("Ann Other"));
+}
+
+#[test]
+fn the_new_commands_are_listed_for_help_and_completion() {
+    let names: Vec<String> = crate::commands::command_infos(&Default::default()).into_iter().map(|c| c.name).collect();
+    for c in ["kickban", "banlist", "cycle", "who", "whowas", "setname", "metadata"] {
+        assert!(names.iter().any(|n| n == c), "{c} missing");
+    }
+}
+
+// ── Member hydration ──────────────────────────────────────────
+
+#[test]
+fn joining_asks_whox_once_and_fills_in_members_quietly() {
+    let mut app = setup(&[], &[("WHOX", "")]);
+    join_with(&mut app, "#a", "@me ann bob");
+    assert_eq!(sent(&mut app).iter().filter(|l| l.starts_with("WHO ")).collect::<Vec<_>>(), ["WHO #a %tcuhnfar,152"]);
+    let before = buf(&app, "#a").lines().len();
+    feed(
+        &mut app,
+        &[":srv 354 me 152 #a ann ann.host ann G annacct :Ann A", ":srv 354 me 152 #a bob bob.host bob H 0 :Bob B", ":srv 315 me #a :End of WHO list"],
+    );
+    let b = buf(&app, "#a");
+    let ann = b.member("ann").unwrap();
+    assert_eq!(
+        (ann.user.as_deref(), ann.host.as_deref(), ann.account.as_deref(), ann.realname.as_deref(), ann.away),
+        (Some("ann"), Some("ann.host"), Some("annacct"), Some("Ann A"), true)
+    );
+    assert_eq!(b.member("bob").unwrap().account, None);
+    assert_eq!(b.lines().len(), before, "the automatic WHO prints nothing");
+
+    // A later NAMES (from /names) keeps what WHO found, and asks no WHO.
+    feed(&mut app, &[":srv 353 me = #a :@me ann bob", ":srv 366 me #a :End"]);
+    let ann = buf(&app, "#a").member("ann").unwrap().clone();
+    assert_eq!((ann.realname.as_deref(), ann.account.as_deref(), ann.host.as_deref()), (Some("Ann A"), Some("annacct"), Some("ann.host")));
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO")));
+}
+
+#[test]
+fn without_whox_a_plain_who_and_none_for_a_huge_channel() {
+    let mut app = setup(&[], &[]);
+    join_with(&mut app, "#a", "@me ann");
+    assert!(sent(&mut app).contains(&"WHO #a".to_string()));
+    feed(&mut app, &[":srv 352 me #a ann ann.host srv ann H@ :0 Ann A", ":srv 315 me #a :End"]);
+    assert_eq!(buf(&app, "#a").member("ann").unwrap().realname.as_deref(), Some("Ann A"));
+    assert!(buf(&app, "#a").lines().iter().all(|l| !l.text.contains("End")));
+
+    let names: Vec<String> = (0..600).map(|i| format!("u{i}")).collect();
+    join_with(&mut app, "#big", &names.join(" "));
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO")));
+    // A WHO the user asks for is shown.
+    feed(&mut app, &[":srv 352 me #big u1 h srv u1 H :0 U", ":srv 315 me #big :End of WHO list"]);
+    assert!(buf(&app, "#a").lines().iter().chain(app.conn(CONN).unwrap().server.lines()).any(|l| l.text.contains("End of WHO list")));
+}
