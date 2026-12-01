@@ -42,6 +42,8 @@ pub enum View {
     Search,
     Channels,
     Mentions,
+    /// The channel info drawer.
+    Info,
 }
 
 #[derive(Debug, Clone)]
@@ -913,6 +915,7 @@ impl MockBackend {
             Some(View::Settings) => app.open_settings("appearance", None),
             Some(View::Shortcuts) => app.toggle_shortcuts(),
             Some(View::Mentions) => app.toggle_mentions(),
+            Some(View::Info) => app.toggle_channel_info(),
             Some(View::Search) => app.open_search(self.opts.query.as_deref().unwrap_or("transport")),
             Some(View::Channels) => {
                 if let Some(c) = app.conn_mut("soju/1") {

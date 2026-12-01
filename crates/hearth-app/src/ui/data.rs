@@ -124,6 +124,7 @@ pub struct HeaderView {
     pub online: Option<bool>,
     pub member_count: usize,
     pub show_members: bool,
+    pub info_open: bool,
     pub picture: Pic,
     pub pinned: bool,
 }
@@ -248,6 +249,11 @@ pub enum UiAction {
     SaveImage,
     CopyImage,
     ToggleMentions,
+    /// The channel info drawer, in place of the member list.
+    ToggleChannelInfo,
+    /// Ask the server for the open channel's bans.
+    BanList,
+    Unban(String),
     OpenMention(hearth_model::mentions::MentionRow),
 
     // Nick menu

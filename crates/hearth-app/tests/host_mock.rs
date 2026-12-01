@@ -986,3 +986,23 @@ fn the_primary_shift_a_lists_mentions_and_a_click_jumps_to_one() {
         cx.update(|app| host(app).app.buffer(&first.buf).and_then(|b| b.focus.clone()).map(|f| f.time).or(host(app).app.flash_line().map(|_| first.time)));
     assert_eq!(focus, Some(first.time), "at the message");
 }
+
+#[test]
+fn the_header_info_button_swaps_the_member_list_for_the_channel_info() {
+    let (mut cx, window, id, _) = open_with(MockOptions::default());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    assert!(vcx.debug_bounds("channel-info").is_none());
+    let button = vcx.debug_bounds("header-info").expect("channels have an info button");
+    vcx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| host(app).app.channel_info_open));
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    assert!(vcx.debug_bounds("channel-info").is_some(), "the drawer is drawn");
+    let details = cx.update(|app| host(app).app.channel_details(&id)).expect("the mock opens a channel");
+    assert!(details.members > 0 && !details.topic.is_empty());
+
+    // The member toggle brings the list back.
+    cx.simulate_keystrokes(window, &primary("shift-m"));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| !host(app).app.channel_info_open && host(app).app.settings.show_members));
+}

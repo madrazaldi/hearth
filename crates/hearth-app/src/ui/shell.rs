@@ -6,6 +6,7 @@
 //! `shortcuts_open`).
 
 use super::bind;
+use super::channel_info::ChannelInfo;
 use super::channels::ChannelBrowser;
 use super::composer::Composer;
 use super::data::*;
@@ -861,6 +862,9 @@ impl ChatWindow {
             }
             UiAction::SaveImage => self.save_image(window, cx),
             UiAction::ToggleMentions => self.toggle_mentions(window, cx),
+            UiAction::ToggleChannelInfo => self.act(cx, |app| app.toggle_channel_info()),
+            UiAction::BanList => self.run("/banlist", cx),
+            UiAction::Unban(mask) => self.run(&format!("/unban {mask}"), cx),
             UiAction::OpenMention(row) => self.act(cx, |app| app.open_mention(&row)),
             UiAction::CopyImage => {
                 if let Some((_, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u, i.src.clone())) {
@@ -972,7 +976,11 @@ impl Render for ChatWindow {
         let main = match header {
             Some(header) => {
                 let is_channel = header.kind == BufferKind::Channel;
-                let members = (show_members && is_channel).then(|| self.member_list(&d, cx));
+                let info = is_channel.then(|| host(cx).app.channel_info_open.then(|| self.channel_info(&d, cx)).flatten()).flatten();
+                let members = match info {
+                    Some(info) => Some(info.into_any_element()),
+                    None => (show_members && is_channel).then(|| self.member_list(&d, cx).into_any_element()),
+                };
                 v_flex()
                     .size_full()
                     .child(BufferHeader::new(header, d.clone()).topic_open(self.topic_open).filter(self.filter_open.then(|| self.filter.clone())))
@@ -1075,6 +1083,11 @@ impl Render for ChatWindow {
 }
 
 impl ChatWindow {
+    fn channel_info(&self, d: &Dispatch, cx: &App) -> Option<ChannelInfo> {
+        let app = &self.hearth.read(cx).app;
+        Some(ChannelInfo::new(app.channel_details(app.active()?)?, d.clone()))
+    }
+
     /// The member list for the open channel, rebuilt only when its members or the find text changed.
     fn member_list(&mut self, d: &Dispatch, cx: &mut Context<Self>) -> MemberList {
         let query = self.member_filter.read(cx).value().trim().to_lowercase();

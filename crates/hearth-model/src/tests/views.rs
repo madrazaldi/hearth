@@ -102,3 +102,53 @@ fn mentions_from_every_buffer_are_listed_newest_first_and_open_at_the_message() 
     let focus = buf(&app, "#b").focus.clone().expect("the buffer is asked to show the message");
     assert_eq!((focus.time, focus.msgid.as_deref()), (b.time, Some("x1")));
 }
+
+#[test]
+fn channel_details_show_the_topic_modes_bans_and_a_link() {
+    let mut app = chat(&[]);
+    app.servers.push(hearth_core::config::ServerConfig {
+        id: CONN.into(),
+        name: "Test".into(),
+        host: "irc.example.org".into(),
+        port: 6697,
+        tls: true,
+        ..Default::default()
+    });
+    let id = id_of(&app, "#a");
+    feed(
+        &mut app,
+        &[
+            ":srv 332 me #a :Welcome home",
+            ":srv 333 me #a ann!u@h 1791810000",
+            ":srv 324 me #a +ntkl hunter2 25",
+            ":srv 367 me #a bad!*@* ann!u@h 1791810000",
+            ":srv 368 me #a :End of channel ban list",
+        ],
+    );
+    let d = app.channel_details(&id).unwrap();
+    assert_eq!(d.topic, "Welcome home");
+    assert!(d.topic_note.as_deref().unwrap().starts_with("Set by ann \u{b7} "), "{:?}", d.topic_note);
+    assert_eq!(d.modes, "+ntkl", "the key stays hidden");
+    assert_eq!(d.mode_notes, ["At most 25 members", "Needs a key to join"]);
+    assert_eq!(d.members, 3);
+    assert_eq!(d.bans.len(), 1);
+    assert_eq!(d.bans[0].mask, "bad!*@*");
+    assert!(d.bans[0].note.starts_with("by ann"));
+    assert!(d.can_moderate);
+    assert_eq!(d.url.as_deref(), Some("ircs://irc.example.org/%23a"));
+    assert_eq!(crate::channel_info::channel_url("h", 6667, false, "#c++"), "irc://h/%23c%2B%2B");
+    assert_eq!(crate::channel_info::channel_url("h", 7000, true, "#x"), "ircs://h:7000/%23x");
+    assert!(app.channel_details(&crate::BufId::server(CONN)).is_none());
+}
+
+#[test]
+fn the_member_toggle_brings_the_list_back_over_the_info_drawer() {
+    let mut app = chat(&[]);
+    assert!(app.settings.show_members);
+    app.toggle_channel_info();
+    assert!(app.channel_info_open);
+    app.toggle_members();
+    assert!(!app.channel_info_open && app.settings.show_members, "the list shows again rather than hiding");
+    app.toggle_members();
+    assert!(!app.settings.show_members);
+}

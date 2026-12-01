@@ -123,6 +123,7 @@ pub fn header(h: &Hearth) -> Option<HeaderView> {
         online: (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten(),
         member_count: b.member_count(),
         show_members: app.settings.show_members,
+        info_open: app.channel_info_open,
         picture: if b.kind == BufferKind::Query { nick_pic(h, c, &b.name) } else { Pic(None) },
         pinned: app.is_pinned(b),
     })

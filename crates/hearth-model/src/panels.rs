@@ -517,6 +517,10 @@ impl App {
     }
 
     pub fn toggle_members(&mut self) {
+        // The info drawer sits where the members are: the toggle brings the list back first.
+        if std::mem::take(&mut self.channel_info_open) && self.settings.show_members {
+            return self.env.touch();
+        }
         self.update_settings(|s| s.show_members = !s.show_members);
     }
 

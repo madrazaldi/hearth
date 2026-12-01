@@ -4,6 +4,7 @@
 pub mod avatar;
 pub mod bind;
 pub mod cards;
+pub mod channel_info;
 pub mod channels;
 pub mod composer;
 pub mod controls;

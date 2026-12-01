@@ -96,6 +96,7 @@ impl RenderOnce for BufferHeader {
         let (d_search, d_members) = (dispatch.clone(), dispatch.clone());
         let d_close = dispatch.clone();
         let d_mentions = dispatch.clone();
+        let d_info = dispatch.clone();
         let bar = h_flex()
             .h(px(56.))
             .flex_none()
@@ -179,7 +180,22 @@ impl RenderOnce for BufferHeader {
                         d_mentions(UiAction::ToggleMentions, w, cx)
                     }))
                     .when(v.kind == BufferKind::Channel, |d| {
-                        let on = v.show_members;
+                        d.child(
+                            icon_button(
+                                "channel-info",
+                                "info",
+                                (32., 16.),
+                                if v.info_open { p.foreground } else { muted },
+                                p.muted,
+                                Some("Channel info"),
+                                move |w, cx| d_info(UiAction::ToggleChannelInfo, w, cx),
+                            )
+                            .debug_selector(|| "header-info".into())
+                            .when(v.info_open, |d| d.bg(p.muted)),
+                        )
+                    })
+                    .when(v.kind == BufferKind::Channel, |d| {
+                        let on = v.show_members && !v.info_open;
                         d.child(
                             h_flex()
                                 .id("members-toggle")

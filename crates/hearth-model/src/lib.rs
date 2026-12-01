@@ -17,6 +17,7 @@
 pub mod a11y;
 pub mod aliases;
 pub mod buffer;
+pub mod channel_info;
 pub mod commands;
 pub mod composer;
 pub mod conn;

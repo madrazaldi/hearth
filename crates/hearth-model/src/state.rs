@@ -174,6 +174,8 @@ pub struct App {
     pub shortcuts_open: bool,
     /// The mentions panel is showing.
     pub mentions_open: bool,
+    /// The channel info drawer replaces the member list.
+    pub channel_info_open: bool,
     /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
     pub server_draft: Option<ServerConfig>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
@@ -249,6 +251,7 @@ impl App {
             settings_open: None,
             shortcuts_open: false,
             mentions_open: false,
+            channel_info_open: false,
             server_draft: None,
             onboarding: false,
             welcome: WelcomeFlow::default(),
