@@ -684,7 +684,7 @@ impl State<'_> {
                 self.sts_upgrade = Some(port);
                 return true;
             }
-        } else if !s.accept_invalid_certs {
+        } else if !s.accept_invalid_certs || !s.pinned_cert_sha256.trim().is_empty() {
             // Only persist a policy learned over a verified TLS connection.
             if let Some(duration) = attrs.get("duration").and_then(|d| parse_duration(d)) {
                 self.spec.db.set_sts_policy(s.host.trim(), self.port, duration);
@@ -1305,15 +1305,7 @@ async fn session(
         (None, Some(p)) => (true, p.port),
         _ => (s.tls, s.port),
     };
-    let client_cert = s.client_cert.trim();
-    let ep = Endpoint {
-        host,
-        port,
-        tls,
-        accept_invalid_certs: s.accept_invalid_certs,
-        websocket_path: s.websocket.then(|| s.websocket_path.clone()),
-        client_cert: (tls && !client_cert.is_empty()).then(|| client_cert.to_string()),
-    };
+    let ep = Endpoint::for_server(s, tls, port);
     // A QUIT while the link is being made gives up on it rather than waiting
     // out a connect timeout; anything else is handled once the link is up.
     let connecting = transport::connect(&ep);

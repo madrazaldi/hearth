@@ -238,6 +238,7 @@ impl Hearth {
 
     /// Request the avatars and previews that views asked for while painting.
     pub fn flush_asks(&mut self, cx: &mut Context<Self>) {
+        self.decode_images(cx);
         let asks = self.images.take_asks();
         if asks.is_empty() {
             return;
@@ -250,6 +251,24 @@ impl Hearth {
                 }
             }
         });
+    }
+
+    /// Decode the pictures painting found missing on a background thread, then redraw.
+    fn decode_images(&mut self, cx: &mut Context<Self>) {
+        for job in self.images.take_jobs() {
+            let task = cx.background_spawn(async move {
+                let image = job.run();
+                (job.key, image)
+            });
+            cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
+                let (key, image) = task.await;
+                let _ = this.update(cx, |h, cx| {
+                    h.images.finish(&key, image);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn on_events(&mut self, events: &[Event], cx: &mut Context<Self>) {

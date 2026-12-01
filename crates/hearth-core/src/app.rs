@@ -55,6 +55,31 @@ where
     pending(runtime::spawn(fut))
 }
 
+/// The proxy, pin and encoding of a server about to be saved, tidied; or
+/// what is wrong with them. A pin or encoding that only failed later, at
+/// connect time, would leave the user guessing.
+fn check_connection_options(server: &mut ServerConfig) -> Result<(), &'static str> {
+    if server.proxy.is_none() {
+        server.proxy = Default::default();
+    } else {
+        server.proxy.host = server.proxy.host.trim().to_string();
+        if server.proxy.host.is_empty() || server.proxy.port == 0 {
+            return Err("the proxy needs a host and a port");
+        }
+    }
+    let pin = server.pinned_cert_sha256.trim();
+    if !pin.is_empty() {
+        server.pinned_cert_sha256 = crate::config::normalize_fingerprint(pin).ok_or("the pinned certificate is not a SHA-256 fingerprint (64 hex digits)")?;
+    } else {
+        server.pinned_cert_sha256.clear();
+    }
+    server.fallback_encoding = server.fallback_encoding.trim().to_string();
+    if crate::irc::transport::Fallback::for_label(&server.fallback_encoding).is_none() {
+        return Err("unknown fallback encoding");
+    }
+    Ok(())
+}
+
 fn failed<T: Send + 'static>(e: impl Into<String>) -> Pending<CmdResult<T>> {
     let e = e.into();
     Box::pin(async move { Err(e) })
@@ -208,6 +233,9 @@ impl Core {
         }
         if server.sasl != SaslMechanism::Plain {
             server.sasl_password.clear();
+        }
+        if let Err(e) = check_connection_options(&mut server) {
+            return failed(e);
         }
         self.inner.serially(server.id.clone(), move |inner| {
             let mut server = server;
@@ -590,6 +618,41 @@ mod tests {
         core.save_server(ServerConfig { nick: "renamed".into(), ..saved }).await.unwrap();
         let servers = core.get_config().servers;
         assert_eq!((servers.len(), servers[0].nick.as_str()), (1, "renamed"));
+    }
+
+    #[tokio::test]
+    async fn connection_options_are_tidied_or_refused_when_a_server_is_saved() {
+        use crate::config::{ProxyConfig, ProxyKind};
+        let mut fx = Fixture::new();
+        let core = fx.open();
+        let proxy = ProxyConfig { kind: ProxyKind::Socks5, host: " 127.0.0.1 ".into(), port: 9050, username: "u".into(), password: "proxypw".into() };
+        let input = ServerConfig {
+            proxy: proxy.clone(),
+            pinned_cert_sha256: format!(" {} ", "AB:".repeat(32).trim_end_matches(':')),
+            ..server("irc.example", "me", "")
+        };
+        let saved = core.save_server(input).await.unwrap();
+        assert_eq!(saved.pinned_cert_sha256, "ab".repeat(32));
+        assert_eq!(saved.proxy.host, "127.0.0.1");
+        assert_eq!(fx.secret(&format!("{}:proxy", saved.id)).as_deref(), Some("proxypw"));
+        let on_disk = std::fs::read_to_string(fx.dir.path().join("config.json")).unwrap();
+        assert!(!on_disk.contains("proxypw"), "{on_disk}");
+
+        // Turning the proxy off forgets its login.
+        let off = core.save_server(ServerConfig { proxy: ProxyConfig { kind: ProxyKind::None, ..proxy.clone() }, ..saved.clone() }).await.unwrap();
+        assert_eq!(off.proxy, ProxyConfig::default());
+        assert_eq!(fx.secret(&format!("{}:proxy", saved.id)), None);
+
+        let bad = |change: fn(&mut ServerConfig)| {
+            let mut s = saved.clone();
+            change(&mut s);
+            core.save_server(s)
+        };
+        assert_eq!(bad(|s| s.proxy.host.clear()).await.unwrap_err(), "the proxy needs a host and a port");
+        assert_eq!(bad(|s| s.proxy.port = 0).await.unwrap_err(), "the proxy needs a host and a port");
+        assert!(bad(|s| s.pinned_cert_sha256 = "abcd".into()).await.unwrap_err().contains("not a SHA-256 fingerprint"));
+        assert_eq!(bad(|s| s.fallback_encoding = "klingon".into()).await.unwrap_err(), "unknown fallback encoding");
+        assert_eq!(bad(|s| s.fallback_encoding = " KOI8-R ".into()).await.unwrap().fallback_encoding, "KOI8-R");
     }
 
     #[tokio::test]

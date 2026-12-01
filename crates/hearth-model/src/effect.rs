@@ -53,6 +53,8 @@ pub struct NotifyTarget {
 }
 
 #[derive(Debug, Clone)]
+// A server's config is the one big payload, and a rare one: boxing it would cost more at every use than its size does.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     // ── Commands: nothing to report back ──────────────────────
     /// `Core::send(conn, lines)`. If it fails, call `App::send_failed`.
@@ -139,6 +141,7 @@ impl Effect {
 
 /// The successful answer to a request.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
     Unit,
     Messages(Vec<IrcMessage>),

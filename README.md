@@ -133,6 +133,8 @@ Type `/help` in the app for the full list. The main ones are `/join`, `/part`, `
 | Tab / ⇧Tab | Complete a nick, channel, command or alias |
 | ↑ / ↓ | Input history |
 | ⇧↵ | New line |
+| PgUp / PgDn | Scroll the messages |
+| Home / End | Oldest / newest messages, from an empty box |
 
 On Windows and Linux, use Ctrl instead of ⌘ and Alt instead of ⌥.
 

@@ -128,7 +128,11 @@ impl Peer {
     }
 
     async fn accept_now(listener: &TcpListener) -> Peer {
-        let (sock, _) = listener.accept().await.unwrap();
+        Peer::over(listener.accept().await.unwrap().0)
+    }
+
+    /// The server's end of a connection that was accepted some other way, such as by a proxy.
+    pub fn over(sock: tokio::net::TcpStream) -> Peer {
         let (r, w) = sock.into_split();
         Peer { reader: BufReader::new(r), writer: w, buf: Vec::new() }
     }

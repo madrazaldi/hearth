@@ -6,9 +6,11 @@
 use super::data::{Dispatch, UiAction};
 use super::prelude::*;
 use super::theme::{HearthTheme as _, MONO, Palette, SANS, nick_hue};
-use gpui_kit::base::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, Theme};
+use gpui_kit::base::{TextSelection, TextSelectionCoverage, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, Theme};
 use hearth_model::format::{Span, parse_formatting, strip_formatting};
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 pub enum Click {
@@ -23,11 +25,18 @@ pub struct RichText {
     runs: Vec<TextRun>,
     clicks: Vec<(Range<usize>, Click)>,
     base: Hsla,
+    copy_prefix: Option<String>,
 }
 
 impl RichText {
     pub fn new(base: Hsla) -> Self {
-        RichText { text: String::new(), runs: Vec::new(), clicks: Vec::new(), base }
+        RichText { text: String::new(), runs: Vec::new(), clicks: Vec::new(), base, copy_prefix: None }
+    }
+
+    /// Who said it and when ("[12:01] <mira> "), put before the copied text when a selection
+    /// reaches past this text into others, so a copied conversation keeps its speakers.
+    pub fn copy_prefix(&mut self, prefix: String) {
+        self.copy_prefix = Some(prefix);
     }
 
     fn base_run(&self) -> TextRun {
@@ -121,7 +130,7 @@ impl RichText {
                 dispatch(action, window, cx);
             }))
         };
-        Selectable { id, text, layout, inner, order }.into_any_element()
+        Selectable { id, text, layout, inner, order, copy_prefix: self.copy_prefix }.into_any_element()
     }
 }
 
@@ -145,7 +154,11 @@ struct Selectable {
     layout: TextLayout,
     inner: Inner,
     order: u64,
+    copy_prefix: Option<String>,
 }
+
+/// What a participant hands over when the selection is copied, as of its last paint.
+type CopyText = Rc<RefCell<String>>;
 
 impl IntoElement for Selectable {
     type Element = Self;
@@ -156,7 +169,7 @@ impl IntoElement for Selectable {
 }
 
 impl Element for Selectable {
-    type RequestLayoutState = TextSelectionHandle;
+    type RequestLayoutState = (TextSelectionHandle, CopyText);
     type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
@@ -173,16 +186,24 @@ impl Element for Selectable {
         inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, TextSelectionHandle) {
-        let handle = window.with_element_state(id.expect("Selectable has an id"), |kept: Option<TextSelectionHandle>, _| {
-            let handle = kept.unwrap_or_else(|| TextSelectionHandle::new(self.text.to_string(), cx));
-            (handle.clone(), handle)
+    ) -> (LayoutId, (TextSelectionHandle, CopyText)) {
+        let kept = window.with_element_state(id.expect("Selectable has an id"), |kept: Option<(TextSelectionHandle, CopyText)>, _| {
+            let kept = kept.unwrap_or_else(|| {
+                let handle = TextSelectionHandle::new(self.text.to_string(), cx);
+                let copy = CopyText::default();
+                if self.copy_prefix.is_some() {
+                    let text = copy.clone();
+                    handle.copy_with(move |_| text.borrow().clone(), cx);
+                }
+                (handle, copy)
+            });
+            (kept.clone(), kept)
         });
         let (layout_id, ()) = match &mut self.inner {
             Inner::Plain(t) => t.request_layout(id, inspector_id, window, cx),
             Inner::Interactive(t) => t.request_layout(id, inspector_id, window, cx),
         };
-        (layout_id, handle)
+        (layout_id, kept)
     }
 
     fn prepaint(
@@ -190,7 +211,7 @@ impl Element for Selectable {
         id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut TextSelectionHandle,
+        (handle, _): &mut (TextSelectionHandle, CopyText),
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
@@ -214,13 +235,19 @@ impl Element for Selectable {
         id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        handle: &mut TextSelectionHandle,
+        (handle, copy): &mut (TextSelectionHandle, CopyText),
         hitbox: &mut Hitbox,
         window: &mut Window,
         cx: &mut App,
     ) {
         let run = TextSelectionRun::new(self.text.clone(), self.layout.clone(), bounds).with_document_order(self.order);
         let projection = handle.update_runs(&[run], cx);
+        if let Some(prefix) = &self.copy_prefix {
+            let selected: String = projection.ranges().iter().flatten().filter_map(|r| self.text.get(r.clone())).collect();
+            // Within one text the selection copies as it is; across several each says who and when.
+            let alone = handle.snapshot(cx).is_none_or(|s| s.coverage() == TextSelectionCoverage::Bounded);
+            *copy.borrow_mut() = if alone || selected.trim().is_empty() { selected } else { format!("{prefix}{selected}") };
+        }
         let color = Theme::global(cx).tokens.colors.selection;
         for range in projection.ranges().iter().flatten() {
             paint_selection(&self.layout, range.clone(), color, window);

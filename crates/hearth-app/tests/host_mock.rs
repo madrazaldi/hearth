@@ -415,10 +415,128 @@ fn stress_frames_stay_cheap() {
 }
 
 #[test]
+fn typing_rebuilds_the_composer_and_nothing_else() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let rebuilds = |cx: &TestAppContext| cx.update(|app| chat.read(app).rebuilds());
+    // The first key also tells the channel we are typing, which goes out over the connection.
+    cx.simulate_input(window, "h");
+    advance(&mut cx, window, 100);
+    let before = rebuilds(&cx);
+    assert!(before.chrome > 0 && before.messages > 0 && before.members > 0, "everything was built once: {before:?}");
+
+    for key in "ello there".chars() {
+        cx.simulate_input(window, &key.to_string());
+        draw(&mut cx, window);
+    }
+    cx.simulate_keystrokes(window, "left left");
+    draw(&mut cx, window);
+    assert_eq!(draft(&cx, &id), "hello there");
+    let typed = rebuilds(&cx);
+    assert!(typed.composer >= before.composer + 10, "the composer follows every key: {typed:?}");
+    assert_eq!(
+        (typed.chrome, typed.messages, typed.members),
+        (before.chrome, before.messages, before.members),
+        "the rest of the window has nothing new to show"
+    );
+
+    // A line arriving is for the sidebar and the messages, not the member list.
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |app| app.say(&id, hearth_model::types::LineType::Info, "a note"))));
+    draw(&mut cx, window);
+    let said = rebuilds(&cx);
+    assert!(said.chrome > typed.chrome && said.messages > typed.messages, "{said:?}");
+    assert_eq!(said.members, typed.members);
+    assert_eq!(draft(&cx, &id), "hello there", "and the draft is as it was");
+}
+
+#[test]
+fn the_member_list_follows_the_find_text_not_the_fields_cursor() {
+    use hearth_model::mock::Stress;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    // `#stress` has enough members for the find field to show.
+    let (mut cx, window, _, chat) = open_with(MockOptions { stress: Stress::On, ..MockOptions::default() });
+    let field = cx.update(|app| chat.read(app).member_filter());
+    let notified = Rc::new(Cell::new(0));
+    let _watch = cx.update(|app| {
+        let n = notified.clone();
+        app.observe(&chat, move |_, _| n.set(n.get() + 1))
+    });
+    cx.update_window(window, |_, window, cx| field.update(cx, |s, cx| s.focus(window, cx))).unwrap();
+    cx.run_until_parked();
+    draw(&mut cx, window);
+    let (quiet, built) = (notified.get(), cx.update(|app| chat.read(app).rebuilds().members));
+
+    // What the field does for each blink of its cursor.
+    for _ in 0..5 {
+        cx.update(|app| field.update(app, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        draw(&mut cx, window);
+    }
+    assert_eq!(notified.get(), quiet, "a blink is not news for the window");
+
+    cx.simulate_input(window, "zz");
+    cx.run_until_parked();
+    draw(&mut cx, window);
+    assert_eq!(cx.update(|app| field.read(app).value().to_string()), "zz");
+    assert!(notified.get() > quiet, "new find text is");
+    assert_eq!(cx.update(|app| chat.read(app).rebuilds().members), built + 2, "and the rows were narrowed for each key");
+}
+
+#[test]
+fn the_channel_browsers_sort_buttons_reverse_on_a_second_click() {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use hearth_model::mock::View;
+    use hearth_model::panels::ChannelSort;
+    let (mut cx, window, _, _) = open_with(MockOptions { view: Some(View::Channels), ..MockOptions::default() });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let mut click = |cx: &mut TestAppContext, x: f32| {
+        let position = point(px(x), px(164.));
+        vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+        vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1 });
+        advance(cx, window, 100);
+    };
+    let state = |cx: &TestAppContext| {
+        cx.update(|app| {
+            let a = &host(app).app;
+            let first = a.browser_view().and_then(|v| v.items.first().map(|c| c.name.clone())).unwrap_or_default();
+            (a.browser.sort, a.browser.descending, first)
+        })
+    };
+    // The buttons sit right of the filter field: "Most users", then "Name".
+    let (users, name) = (856., 929.);
+    assert_eq!(state(&cx), (ChannelSort::Users, true, "#libera".into()));
+    click(&mut cx, users);
+    assert_eq!(state(&cx), (ChannelSort::Users, false, "#hearth".into()), "the button already chosen turns the order round");
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, false, "#hearth".into()));
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, true, "#rust".into()));
+}
+
+/// Typing in `#stress` (10k lines, 5k members) should cost the same as typing anywhere:
+/// run with `cargo test -p hearth-app --test host_mock stress_typing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing; run by hand"]
+fn stress_typing_stays_cheap() {
+    use hearth_model::mock::Stress;
+    let (mut cx, window, id, _) = open_with(MockOptions { stress: Stress::On, ..MockOptions::default() });
+    let keys = 60;
+    let started = std::time::Instant::now();
+    for _ in 0..keys {
+        cx.simulate_input(window, "x");
+        draw(&mut cx, window);
+    }
+    let per = started.elapsed() / keys;
+    assert_eq!(draft(&cx, &id).len(), keys as usize);
+    eprintln!("keystroke and frame in #stress: {per:?}");
+}
+
+#[test]
 fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     use gpui_kit::base::TextSelection;
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
-    let (mut cx, window, _, _) = open_with(MockOptions::default());
+    use hearth_model::types::LineType;
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
     // A selection in the draft from before the drag gives way to the chat's.
     cx.simulate_input(window, "draft");
     cx.simulate_keystrokes(window, &primary("a"));
@@ -439,6 +557,38 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     cx.simulate_keystrokes(window, &primary("c"));
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert_eq!(copied, selected.trim());
+    // Across messages each keeps who said it and when.
+    let said = copied.lines().filter(|l| l.starts_with('[') && l.contains("] <") && l.contains("> ")).count();
+    assert!(said > 1, "nick and time on each message, got {copied:?}");
+
+    // Within one message the text copies as it is: drag along the last text line of a plain message on screen.
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(15, cx)));
+    draw(&mut cx, window);
+    let row = cx.update(|app| {
+        let b = host(app).app.buffer(&id).unwrap();
+        b.lines()
+            .iter()
+            .rev()
+            .filter(|l| l.kind == LineType::Privmsg && l.text.len() > 30 && !l.text.contains("://") && l.reactions.is_empty() && l.reply_to.is_none())
+            .find_map(|l| {
+                let bounds = list.read(app).item_bounds(list.read(app).item_of(l.id, app)?)?;
+                (bounds.top() > px(80.) && bounds.bottom() < px(700.)).then_some(bounds)
+            })
+    });
+    let row = row.expect("a plain message on screen");
+    let y = row.bottom() - px(14.);
+    let (a, b) = (point(row.left() + px(90.), y), point(row.left() + px(200.), y));
+    vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: a, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+    for step in 1..=4 {
+        let at = a + (b - a) * (step as f32 / 4.);
+        vcx.simulate_event(MouseMoveEvent { position: at, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() });
+        draw(&mut cx, window);
+    }
+    vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: b, modifiers: Modifiers::default(), click_count: 1 });
+    draw(&mut cx, window);
+    let within = cx.update_window(window, |_, w, cx| TextSelection::selected_text(w, cx)).unwrap();
+    assert!(!within.is_empty() && !within.contains('\n') && !within.starts_with('['), "a part of one message, got {within:?}");
 
     // One made in the draft after it is the one copied.
     cx.simulate_keystrokes(window, &primary("a"));
@@ -528,4 +678,114 @@ fn a_window_reopened_from_the_tray_keeps_the_open_buffer_and_panel() {
     });
     let shown = cx.update_window(window, |_, w, cx| gpui_kit::component::WindowExt::has_active_dialog(w, cx)).unwrap();
     assert!(shown, "the new window shows the settings again");
+}
+
+/// A row measured below the viewport (in the overdraw band) that grows, here by a reaction, is
+/// measured again: the list's layout follows the new height instead of keeping the old one.
+#[test]
+fn a_measured_row_that_grows_off_screen_is_measured_again() {
+    use hearth_model::types::{IrcEvent, LineType};
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(60, cx)));
+    draw(&mut cx, window);
+    draw(&mut cx, window);
+    // A message with a msgid that the list measured but does not show.
+    let found = cx.update(|app| {
+        let b = host(app).app.buffer(&id).unwrap();
+        b.lines().iter().rev().filter(|l| l.kind == LineType::Privmsg && l.reactions.is_empty()).find_map(|l| {
+            let msgid = l.msgid.clone()?;
+            let ix = list.read(app).item_of(l.id, app)?;
+            let bounds = list.read(app).item_bounds(ix)?;
+            (bounds.top() > px(800.) && ix + 2 < list.read(app).row_count()).then_some((msgid, ix, bounds.size.height))
+        })
+    });
+    let (msgid, ix, before) = found.expect("a measured message below the viewport");
+    let (conn, line) = (id.conn.clone(), format!("@+draft/react=\u{1f44d};+draft/reply={msgid} :mira!m@h TAGMSG #hearth"));
+    cx.update(|app| {
+        hearth(app).update(app, |h, cx| {
+            let msg = hearth_model::testing::parse(&line);
+            h.act(cx, |a| a.handle_events(&[IrcEvent::Message { conn, msg }]));
+        })
+    });
+    advance(&mut cx, window, 100);
+    let after = cx.update(|app| list.read(app).item_bounds(ix)).map(|b| b.size.height);
+    assert!(after.is_some_and(|h| h > before), "the row grew from {before:?} to {after:?}");
+}
+
+#[test]
+fn animations_do_not_autoplay_when_the_system_asks_for_reduced_motion() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.update_settings(|s| s.autoplay_animations = true))));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| list.read(app).autoplay()), "the setting plays them");
+    cx.update(|app| app.set_reduce_motion(true));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.update_settings(|s| s.nick_colors = !s.nick_colors))));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| !list.read(app).autoplay()), "the system's reduced motion wins");
+}
+
+#[test]
+fn clicking_a_reply_quote_jumps_to_the_quoted_message() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let found = cx.update(|app| {
+        let b = host(app).app.buffer(&id)?;
+        let reply = b.lines().iter().rev().find(|l| l.reply_to.as_deref().is_some_and(|m| b.find_msgid(m).is_some()))?;
+        Some((reply.id, b.find_msgid(reply.reply_to.as_deref()?)?.id))
+    });
+    let (reply, parent) = found.expect("the mock has a reply to a loaded message");
+    let list = cx.update(|app| chat.read(app).message_list());
+    let ix = cx.update(|app| list.read(app).item_of(reply, app)).unwrap();
+    cx.update(|app| chat.update(app, |c, cx| c.scroll_messages_up(list.read(cx).row_count() - ix, cx)));
+    draw(&mut cx, window);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let quote = vcx.debug_bounds(format!("quote-{reply}").leak()).expect("the quote is on screen");
+    vcx.simulate_click(quote.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 100);
+    assert_eq!(cx.update(|app| host(app).app.flash_line()), Some(parent), "the quoted message is shown and highlighted");
+}
+
+#[test]
+fn page_keys_scroll_the_messages_from_the_composer() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    let top = |cx: &TestAppContext| cx.update(|app| list.read(app).first_visible());
+    let at_end = top(&cx);
+    cx.simulate_keystrokes(window, "pageup");
+    draw(&mut cx, window);
+    let up = top(&cx);
+    assert!(up < at_end, "Page Up scrolled from row {at_end} to {up}");
+    cx.simulate_keystrokes(window, "pagedown");
+    draw(&mut cx, window);
+    assert!(top(&cx) > up, "Page Down scrolls back");
+    cx.simulate_keystrokes(window, "home");
+    draw(&mut cx, window);
+    assert_eq!(top(&cx), 0, "Home goes to the oldest line from an empty box");
+    cx.simulate_keystrokes(window, "end");
+    draw(&mut cx, window);
+    assert!(top(&cx) >= at_end, "End returns to the newest");
+
+    // With text in the box Home and End move the caret instead.
+    cx.simulate_input(window, "draft");
+    cx.simulate_keystrokes(window, "home");
+    draw(&mut cx, window);
+    assert!(top(&cx) >= at_end, "the list stayed");
+    cx.simulate_input(window, ">");
+    assert_eq!(draft(&cx, &id), ">draft");
+}
+
+#[test]
+fn typing_does_not_notify_the_message_list() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = notified.clone();
+    let _sub = cx.update(|app| app.observe(&list, move |_, _| n.set(n.get() + 1)));
+    cx.simulate_input(window, "hello");
+    draw(&mut cx, window);
+    assert_eq!(notified.get(), 0, "the composer's revisions leave the list alone");
+    cx.simulate_keystrokes(window, "enter");
+    advance(&mut cx, window, 300);
+    assert!(notified.get() > 0, "a sent line changes it");
 }
