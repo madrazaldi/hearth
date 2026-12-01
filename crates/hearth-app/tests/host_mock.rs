@@ -967,3 +967,22 @@ fn the_image_viewer_zooms_from_the_keys_copies_and_saves_through_the_host() {
     advance(&mut cx, window, 100);
     assert!(cx.update(|app| chat.read(app).lightbox().is_none()), "Escape closes the viewer");
 }
+
+#[test]
+fn the_primary_shift_a_lists_mentions_and_a_click_jumps_to_one() {
+    let (mut cx, window, _, _) = open_with(MockOptions::default());
+    let first = cx.update(|app| host(app).app.mentions().into_iter().next()).expect("the mock mentions us");
+    cx.simulate_keystrokes(window, &primary("shift-a"));
+    advance(&mut cx, window, 100);
+    assert!(cx.update(|app| host(app).app.mentions_open), "the panel opened");
+
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let row = vcx.debug_bounds("mention-0").expect("the newest mention is listed");
+    vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    advance(&mut cx, window, 300);
+    assert!(cx.update(|app| !host(app).app.mentions_open), "the panel closed");
+    assert_eq!(active(&cx), Some(first.buf.clone()), "its buffer opened");
+    let focus =
+        cx.update(|app| host(app).app.buffer(&first.buf).and_then(|b| b.focus.clone()).map(|f| f.time).or(host(app).app.flash_line().map(|_| first.time)));
+    assert_eq!(focus, Some(first.time), "at the message");
+}

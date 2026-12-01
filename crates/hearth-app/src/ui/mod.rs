@@ -12,6 +12,7 @@ pub mod header;
 pub mod keys;
 pub mod lightbox;
 pub mod members;
+pub mod mentions;
 pub mod menus;
 pub mod messages;
 pub mod nick_menu;

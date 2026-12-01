@@ -41,6 +41,7 @@ pub enum View {
     Shortcuts,
     Search,
     Channels,
+    Mentions,
 }
 
 #[derive(Debug, Clone)]
@@ -911,6 +912,7 @@ impl MockBackend {
             // Like Cmd+, in the app: the Appearance tab.
             Some(View::Settings) => app.open_settings("appearance", None),
             Some(View::Shortcuts) => app.toggle_shortcuts(),
+            Some(View::Mentions) => app.toggle_mentions(),
             Some(View::Search) => app.open_search(self.opts.query.as_deref().unwrap_or("transport")),
             Some(View::Channels) => {
                 if let Some(c) = app.conn_mut("soju/1") {

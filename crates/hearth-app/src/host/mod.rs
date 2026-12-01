@@ -125,6 +125,7 @@ pub fn mock_from_env() -> Option<MockOptions> {
             Some("switcher") => Some(View::Switcher),
             Some("settings") => Some(View::Settings),
             Some("shortcuts") => Some(View::Shortcuts),
+            Some("mentions") => Some(View::Mentions),
             Some("search") => Some(View::Search),
             Some("channels") => Some(View::Channels),
             _ => None,

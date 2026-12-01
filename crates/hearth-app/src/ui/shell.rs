@@ -13,6 +13,7 @@ use super::header::BufferHeader;
 use super::keys::ShellHandle;
 use super::lightbox::Lightbox;
 use super::members::MemberList;
+use super::mentions::MentionsPanel;
 use super::messages::{MessageList, MessageSettings};
 use super::nick_menu::{message_menu, nick_menu};
 use super::overlay::{self, Spec};
@@ -46,9 +47,11 @@ enum Overlay {
     Settings,
     Shortcuts,
     Image,
+    Mentions,
 }
 
-const OVERLAYS: [Overlay; 6] = [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image];
+const OVERLAYS: [Overlay; 7] =
+    [Overlay::Switcher, Overlay::Search, Overlay::Channels, Overlay::Settings, Overlay::Shortcuts, Overlay::Image, Overlay::Mentions];
 
 struct Shown {
     kind: Overlay,
@@ -92,7 +95,7 @@ pub struct ChatWindow {
     shown: Option<Shown>,
     serial: u64,
     /// The overlay flags as of the last sync, to notice which one was raised.
-    flags: [bool; 6],
+    flags: [bool; 7],
     image: Option<(String, ImageView)>,
     lightbox: Option<Entity<Lightbox>>,
     welcome: Option<Entity<Welcome>>,
@@ -187,7 +190,7 @@ impl ChatWindow {
             dispatch,
             shown: None,
             serial: 0,
-            flags: [false; 6],
+            flags: [false; 7],
             image: None,
             lightbox: None,
             welcome: None,
@@ -358,9 +361,17 @@ impl ChatWindow {
 
     // ── Overlays ────────────────────────────────────────────
 
-    fn flags_now(&self, cx: &App) -> [bool; 6] {
+    fn flags_now(&self, cx: &App) -> [bool; 7] {
         let a = &self.hearth.read(cx).app;
-        [a.switcher.is_some(), a.search_panel.open, a.browser_conn.is_some(), a.settings_open.is_some(), a.shortcuts_open, self.image.is_some()]
+        [
+            a.switcher.is_some(),
+            a.search_panel.open,
+            a.browser_conn.is_some(),
+            a.settings_open.is_some(),
+            a.shortcuts_open,
+            self.image.is_some(),
+            a.mentions_open,
+        ]
     }
 
     /// Drop the model's state for every overlay but `keep`.
@@ -381,6 +392,9 @@ impl ChatWindow {
             if keep != Overlay::Shortcuts && app.shortcuts_open {
                 app.toggle_shortcuts();
             }
+            if keep != Overlay::Mentions && app.mentions_open {
+                app.toggle_mentions();
+            }
         });
         if keep != Overlay::Image {
             self.image = None;
@@ -395,7 +409,7 @@ impl ChatWindow {
         }
         let welcoming = self.welcome.is_some();
         let mut flags = self.flags_now(cx);
-        let fresh = (0..6).find(|&i| flags[i] && !self.flags[i]);
+        let fresh = (0..OVERLAYS.len()).find(|&i| flags[i] && !self.flags[i]);
         if let (Some(i), false) = (fresh, welcoming) {
             // Something new was asked for while another dialog was up: the new one wins.
             if flags.iter().filter(|f| **f).count() > 1 {
@@ -410,7 +424,7 @@ impl ChatWindow {
             fresh
                 .map(|i| OVERLAYS[i])
                 .or(self.shown.as_ref().map(|s| s.kind).filter(|k| flags[OVERLAYS.iter().position(|o| o == k).unwrap_or(0)]))
-                .or_else(|| (0..6).find(|&i| flags[i]).map(|i| OVERLAYS[i]))
+                .or_else(|| (0..OVERLAYS.len()).find(|&i| flags[i]).map(|i| OVERLAYS[i]))
         };
         let current = self.shown.as_ref().map(|s| s.kind);
         if want == current {
@@ -483,6 +497,10 @@ impl ChatWindow {
                 let e = cx.new(|_| ShortcutsHelp);
                 overlay::open(window, cx, e.into(), Spec { width: 448., top: None, close_button: true }, |_, _| {}, closed);
             }
+            Overlay::Mentions => {
+                let e = cx.new(|cx| MentionsPanel::new(d, window, cx));
+                overlay::open(window, cx, e.into(), Spec { width: 560., top: Some(96.), close_button: true }, |_, _| {}, closed);
+            }
             Overlay::Image => {
                 let Some((url, image)) = self.image.clone() else { return };
                 let width = Lightbox::width(&image, window.viewport_size());
@@ -505,6 +523,11 @@ impl ChatWindow {
             Overlay::Channels => app.close_channel_browser(),
             Overlay::Settings => app.close_settings(),
             Overlay::Shortcuts => app.toggle_shortcuts(),
+            Overlay::Mentions => {
+                if app.mentions_open {
+                    app.toggle_mentions()
+                }
+            }
             Overlay::Image => {}
         });
         if kind == Overlay::Image {
@@ -670,6 +693,12 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn toggle_mentions(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.locked() {
+            self.act(cx, |app| app.toggle_mentions());
+        }
+    }
+
     pub(super) fn toggle_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if self.locked() {
             return;
@@ -831,6 +860,8 @@ impl ChatWindow {
                 self.sync(window, cx);
             }
             UiAction::SaveImage => self.save_image(window, cx),
+            UiAction::ToggleMentions => self.toggle_mentions(window, cx),
+            UiAction::OpenMention(row) => self.act(cx, |app| app.open_mention(&row)),
             UiAction::CopyImage => {
                 if let Some((_, ImageSource::Image(image))) = self.image.as_ref().map(|(u, i)| (u, i.src.clone())) {
                     cx.write_to_clipboard(ClipboardItem::new_image(&image));

@@ -95,6 +95,7 @@ impl RenderOnce for BufferHeader {
 
         let (d_search, d_members) = (dispatch.clone(), dispatch.clone());
         let d_close = dispatch.clone();
+        let d_mentions = dispatch.clone();
         let bar = h_flex()
             .h(px(56.))
             .flex_none()
@@ -174,6 +175,9 @@ impl RenderOnce for BufferHeader {
                         })
                         .into_any_element(),
                     })
+                    .child(icon_button("mentions", "at-sign", (32., 16.), muted, p.muted, Some("Mentions"), move |w, cx| {
+                        d_mentions(UiAction::ToggleMentions, w, cx)
+                    }))
                     .when(v.kind == BufferKind::Channel, |d| {
                         let on = v.show_members;
                         d.child(

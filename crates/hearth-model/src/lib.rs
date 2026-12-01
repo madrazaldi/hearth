@@ -30,6 +30,7 @@ pub mod incoming;
 pub mod irc;
 pub mod irc_url;
 pub mod media;
+pub mod mentions;
 pub mod mock;
 pub mod monitor;
 pub mod multiline;

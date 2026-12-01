@@ -78,3 +78,27 @@ fn the_nick_menu_bans_by_host_when_it_is_known() {
     assert_eq!(m.ban_mask, "*!*@ann.example");
     assert_eq!(app.nick_menu(&id, "nobody").unwrap().ban_mask, "nobody!*@*");
 }
+
+#[test]
+fn mentions_from_every_buffer_are_listed_newest_first_and_open_at_the_message() {
+    let mut app = chat(&[]);
+    feed(&mut app, &[":me!u@h JOIN #b", ":srv 366 me #b :End of /NAMES list."]);
+    feed(&mut app, &["@time=2026-10-12T14:00:00.000Z;msgid=x1 :ann!u@h PRIVMSG #b :me: old news"]);
+    feed(&mut app, &["@time=2026-10-12T14:30:00.000Z :zed!u@h PRIVMSG me :hey me, you there?"]);
+    feed(&mut app, &["@time=2026-10-12T14:40:00.000Z :bob!u@h PRIVMSG #a :nothing for you"]);
+    feed(&mut app, &["@time=2026-10-12T14:50:00.000Z;msgid=x3 :bob!u@h PRIVMSG #a :ping me"]);
+    let rows = app.mentions();
+    let seen: Vec<(&str, &str)> = rows.iter().map(|r| (r.nick.as_str(), r.place.as_str())).collect();
+    assert_eq!(seen, [("bob", "#a · c"), ("zed", "zed"), ("ann", "#b · c")]);
+    assert_eq!(rows[0].text, "ping me");
+    assert!(rows[0].when.contains(':'), "today's show the clock: {}", rows[0].when);
+
+    app.toggle_mentions();
+    assert!(app.mentions_open);
+    let b = rows[2].clone();
+    app.open_mention(&b);
+    assert!(!app.mentions_open, "the panel closes");
+    assert_eq!(app.active(), Some(&b.buf));
+    let focus = buf(&app, "#b").focus.clone().expect("the buffer is asked to show the message");
+    assert_eq!((focus.time, focus.msgid.as_deref()), (b.time, Some("x1")));
+}

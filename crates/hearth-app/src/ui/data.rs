@@ -247,6 +247,8 @@ pub enum UiAction {
     /// The image viewer's picture: ask where to save it, then write it through the host.
     SaveImage,
     CopyImage,
+    ToggleMentions,
+    OpenMention(hearth_model::mentions::MentionRow),
 
     // Nick menu
     OpenQuery(String),

@@ -67,6 +67,7 @@ fn extras() -> Vec<Shot> {
         Shot { name: "x-search-light", options: || light(MockOptions { view: Some(View::Search), ..base() }), scroll: 0 },
         Shot { name: "x-switcher-light", options: || light(MockOptions { view: Some(View::Switcher), ..base() }), scroll: 0 },
         Shot { name: "x-channels-light", options: || light(MockOptions { view: Some(View::Channels), ..base() }), scroll: 0 },
+        Shot { name: "x-mentions", options: || MockOptions { view: Some(View::Mentions), ..base() }, scroll: 0 },
         Shot { name: "x-shortcuts", options: || MockOptions { view: Some(View::Shortcuts), ..base() }, scroll: 0 },
         Shot { name: "x-shortcuts-light", options: || light(MockOptions { view: Some(View::Shortcuts), ..base() }), scroll: 0 },
         Shot { name: "x-compact", options: || MockOptions { layout: Layout::Compact, ..base() }, scroll: 24 },

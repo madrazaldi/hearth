@@ -76,6 +76,7 @@ pub fn shortcut_groups(p: Platform) -> Vec<ShortcutGroup> {
             items: vec![
                 sc(&[&[m, "F"]], "Filter messages"),
                 sc(&[&[m, "\u{21e7}", "F"]], "Search all messages"),
+                sc(&[&[m, "\u{21e7}", "A"]], "Recent mentions"),
                 sc(&[&[m, "\u{21e7}", "M"]], "Toggle member list"),
                 sc(&[&[m, "\u{21e7}", "D"]], "Toggle sidebar"),
                 sc(&[&[m, ","]], "Settings"),
@@ -116,6 +117,7 @@ pub enum Action {
     Forward,
     Filter,
     Search,
+    Mentions,
     ToggleMembers,
     ToggleSidebar,
     Settings,
@@ -173,6 +175,7 @@ pub fn action_for_on(platform: Platform, key: &str, m: Mods) -> Option<Action> {
         ("d", true) => Some(Action::ToggleSidebar),
         ("f", false) => Some(Action::Filter),
         ("f", true) => Some(Action::Search),
+        ("a", true) => Some(Action::Mentions),
         ("m", true) => Some(Action::ToggleMembers),
         (",", false) => Some(Action::Settings),
         ("/", false) => Some(Action::Shortcuts),
@@ -199,6 +202,8 @@ mod tests {
         assert_eq!(action_for("3", p), Some(Action::NthChannel(3)));
         assert_eq!(action_for("f", Mods { shift: true, ..p }), Some(Action::Search));
         assert_eq!(action_for("arrowdown", Mods { alt: true, shift: true, ..Mods::default() }), Some(Action::NextUnread));
+        assert_eq!(action_for("a", Mods { shift: true, ..p }), Some(Action::Mentions));
+        assert_eq!(action_for("a", p), None, "select all stays the field's");
         assert_eq!(action_for("k", Mods::default()), None);
         assert_eq!(action_for("escape", Mods::default()), Some(Action::Escape));
     }
