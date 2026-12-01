@@ -74,7 +74,8 @@ pub fn chathistory_request(buf: &Buffer, mode: HistMode, max: usize) -> (usize, 
     let (first, last) = (buf.lines().first(), buf.last_line());
     if let (HistMode::After, Some(last)) = (mode, last) {
         let limit = max.min(1000);
-        return (limit, format!("CHATHISTORY AFTER {} timestamp={} {limit}", buf.name, iso_time(last.time)));
+        let from = last.time.max(buf.catchup_after.unwrap_or(i64::MIN));
+        return (limit, format!("CHATHISTORY AFTER {} timestamp={} {limit}", buf.name, iso_time(from)));
     }
     let limit = max.min(100);
     if let (HistMode::Before, Some(first)) = (mode, first) {
@@ -132,7 +133,9 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
             b.pending = None;
         }
         let mut more = false;
-        let last_before = b.last_line().map(|l| l.time);
+        // Where this page was asked from (see `chathistory_request`).
+        let asked_from = b.last_line().map(|l| l.time).max(b.catchup_after);
+        b.catchup_after = None;
         match result {
             Ok(Reply::Messages(msgs)) => {
                 apply_history(app, conn, &id.key, &msgs);
@@ -149,9 +152,13 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
                                 b.gaps.sort_by_key(|g| g.after);
                             }
                         }
-                        // The next page starts from the last line, so only ask if this one moved it
-                        // (a page of ignored senders or reactions adds none, and would come back again).
-                        None => more = b.last_line().map(|l| l.time) > last_before,
+                        // Go on from the page's own end: a page of ignored senders or reactions adds no
+                        // line to start from. A page that ends where it began would only come back again.
+                        None if Some(end) > asked_from => {
+                            b.catchup_after = Some(end);
+                            more = true;
+                        }
+                        None => {}
                     }
                 }
             }

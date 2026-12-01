@@ -231,7 +231,16 @@ impl MessageList {
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.state.set_follow_mode(FollowMode::Tail);
         self.state.scroll_to_end();
+        self.report_viewport(true, false, cx);
         cx.notify();
+    }
+
+    /// Only the wheel runs the list's scroll handler, so a scroll made in code tells the model
+    /// itself: whether the newest lines are in view (to mark read), and the oldest (to load more).
+    fn report_viewport(&self, at_bottom: bool, near_top: bool, cx: &mut Context<Self>) {
+        if let Some((id, filtering)) = self.view.as_ref().map(|v| (v.buffer.clone(), v.filtered())) {
+            cx.defer(move |cx| crate::host::hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.viewport_changed(&id, at_bottom, near_top, filtering))));
+        }
     }
 
     /// Scroll up `rows` from the end, which also shows the "Latest" pill.
@@ -257,13 +266,9 @@ impl MessageList {
             }
             Scroll::Bottom => return self.scroll_to_end(cx),
         }
-        // Only the wheel runs the list's scroll handler, so tell the model what the wheel would
-        // have: no longer at the bottom (stop marking read), and maybe near the top (load older).
         if matches!(to, Scroll::PageUp | Scroll::Top) {
             let near_top = self.state.logical_scroll_top().item_ix < NEAR_TOP;
-            if let Some((id, filtering)) = self.view.as_ref().map(|v| (v.buffer.clone(), v.filtered())) {
-                cx.defer(move |cx| crate::host::hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.viewport_changed(&id, false, near_top, filtering))));
-            }
+            self.report_viewport(false, near_top, cx);
         }
         cx.notify();
     }

@@ -56,10 +56,13 @@ impl Saved {
             return None;
         }
         let b = Bounds::new(point(px(self.x), px(self.y)), size(px(self.width).max(min.width), px(self.height).max(min.height)));
-        // Displays rearranged, or a hand-edited file: never open where nothing can show it.
-        // (Checked as global and as display-relative coordinates, to be safe either way.)
-        let shows = |d: &Bounds<Pixels>| d.intersects(&b) || Bounds::new(point(px(0.), px(0.)), d.size).intersects(&b);
-        if !displays.is_empty() && !displays.iter().any(|(_, d)| shows(d)) {
+        // Displays rearranged, or a hand-edited file: never open where nothing can show it. On its
+        // own display the bounds are relative to that display; without one, global.
+        let shows = match on {
+            Some(i) => Bounds::new(point(px(0.), px(0.)), displays[i].1.size).intersects(&b),
+            None => displays.is_empty() || displays.iter().any(|(_, d)| d.intersects(&b)),
+        };
+        if !shows {
             return None;
         }
         Some((if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, on))

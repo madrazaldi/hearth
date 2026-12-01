@@ -63,7 +63,10 @@ pub(crate) fn restore_done(app: &mut App, conn_id: &str, result: Result<Reply, S
                 if kind == BufferKind::Channel {
                     let b = conn.buf_mut(&key).unwrap();
                     b.want_joined = true;
-                    b.join_key = s.key;
+                    // A key from an irc:// link opened just now is newer than the saved one.
+                    if b.join_key.is_empty() {
+                        b.join_key = s.key;
+                    }
                 } else if conn.buf(&key).is_some_and(|b| b.lines().is_empty()) {
                     crate::history::fetch_history(app, conn, &key, crate::history::HistMode::Latest);
                 }
@@ -133,6 +136,8 @@ impl App {
     /// Write the composers' text into the settings, for the next launch.
     pub(crate) fn save_drafts(&mut self) {
         let mut drafts = self.settings.drafts.clone();
+        // Also any saved before drafts were checked for passwords.
+        drafts.retain(|_, t| !crate::state::secret_input(t));
         for c in self.conns.values() {
             for b in c.all_buffers() {
                 // A buffer not opened yet holds its saved draft only in the settings.
@@ -140,7 +145,9 @@ impl App {
                     continue;
                 }
                 // A half-typed /msg NickServ IDENTIFY must not land in the config file.
-                if b.composer.text.trim().is_empty() || crate::state::secret_input(&b.composer.text) {
+                // In a NickServ query, the text itself is the services command.
+                let secret = crate::state::secret_input(&b.composer.text) || (b.kind == BufferKind::Query && crate::state::is_services(&b.name.to_lowercase()));
+                if b.composer.text.trim().is_empty() || secret {
                     drafts.remove(&b.pref_key());
                 } else {
                     drafts.insert(b.pref_key(), b.composer.text.clone());

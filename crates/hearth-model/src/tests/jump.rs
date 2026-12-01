@@ -134,6 +134,21 @@ fn a_full_page_that_adds_nothing_is_not_asked_for_again() {
 }
 
 #[test]
+fn a_page_of_ignored_lines_does_not_end_the_catch_up() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    app.run_input(&id_of(&app, "#a"), "/ignore ann", None);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    let bob = |s: i64| parse(&format!("@time={} :bob!b@h PRIVMSG #a :hi", iso(s)));
+    let mut queue = VecDeque::from([vec![at(20, "ignored", "#a"), at(30, "ignored", "#a")], vec![bob(40)]]);
+    let asked = pump(&mut app, queued(&mut queue));
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10)), format!("CHATHISTORY AFTER #a timestamp={} 2", iso(30))]);
+    assert!(buf(&app, "#a").lines().iter().any(|l| l.nick == "bob"));
+}
+
+#[test]
 fn pages_up_into_a_gap_from_the_present() {
     let mut app = history_app();
     feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :now", iso(1000))]);

@@ -204,8 +204,11 @@ impl Hearth {
                     })
                     .await
                 {
-                    // Applying restarts the app by itself.
-                    Ok(()) => updater.apply_and_relaunch(cx).await.map_err(|e| format!("{e:#}")),
+                    // Applying restarts the app by itself, past the quit hooks, so save first.
+                    Ok(()) => {
+                        let _ = this.update(cx, |h, cx| h.act(cx, |app| app.flush_saves()));
+                        updater.apply_and_relaunch(cx).await.map_err(|e| format!("{e:#}"))
+                    }
                     Err(e) => Err(format!("{e:#}")),
                 }
             };

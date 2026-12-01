@@ -185,6 +185,21 @@ fn restores_saved_buffers_and_rejoins_with_keys() {
 }
 
 #[test]
+fn a_key_from_a_link_outlives_the_saved_one() {
+    let mut app = new_app();
+    app.servers.push(crate::types::ServerConfig { id: CONN.into(), host: "irc.example.org".into(), nick: "me".into(), ..Default::default() });
+    assert!(app.open_irc_url("irc://irc.example.org/locked?key=new"));
+    connect(&mut app, &[], &[]);
+    let load = requests(&mut app).into_iter().find_map(|e| match e {
+        Effect::LoadBuffers { req, .. } => Some(req),
+        _ => None,
+    });
+    app.resolve(load.expect("asks for the saved buffers"), Ok(Reply::Buffers(vec![saved("#locked", "channel", "stale")])));
+    advance(&mut app, 2000);
+    assert!(sent(&mut app).contains(&"JOIN #locked new".to_string()));
+}
+
+#[test]
 fn saves_the_buffer_list_and_forgets_parted_channels() {
     let mut app = new_app();
     connect(&mut app, &[], &[]);

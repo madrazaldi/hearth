@@ -128,12 +128,16 @@ pub enum AvatarState {
 }
 
 /// Composer input that carries a password and must not be kept for recall.
+/// A services nick (lowercase), whose conversations carry passwords.
+pub(crate) fn is_services(w: &str) -> bool {
+    matches!(w, "nickserv" | "ns" | "chanserv" | "cs" | "saslserv" | "operserv" | "os" | "x@channels.undernet.org" | "q@cserve.quakenet.org")
+}
+
 pub fn secret_input(line: &str) -> bool {
     let l = line.trim_start().to_lowercase();
     let mut words = l.split_whitespace();
     let Some(cmd) = words.next().and_then(|w| w.strip_prefix('/')) else { return false };
-    let services =
-        |w: &str| matches!(w, "nickserv" | "ns" | "chanserv" | "cs" | "saslserv" | "operserv" | "os" | "x@channels.undernet.org" | "q@cserve.quakenet.org");
+    let services = is_services;
     match cmd {
         "register" | "verify" | "oper" | "pass" | "nickserv" | "ns" | "chanserv" | "cs" | "operserv" | "os" | "identify" | "auth" | "authenticate" => true,
         // A services command may carry a password (IDENTIFY, REGISTER, SET PASSWORD, GHOST…).
@@ -724,7 +728,8 @@ impl App {
             crate::unread::mark_unread(c, &id.key);
             // Held only while it stays open; one marked from the sidebar is read when next opened.
             if let Some(b) = c.buf_mut(&id.key) {
-                b.hold_unread = open;
+                // Only if there was something to mark: `unread::mark_unread` sets it then.
+                b.hold_unread &= open;
                 b.touch();
             }
         }

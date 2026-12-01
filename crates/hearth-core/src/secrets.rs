@@ -318,7 +318,11 @@ pub fn load(kc: &dyn Keychain, server: &mut ServerConfig) -> bool {
         if !field.is_empty() {
             moved = true;
             moved_ok &= put(kc, &id, kind, field);
-        } else if !(kind == "proxy" && no_proxy) {
+        }
+    }
+    // When a move failed the secrets stay in the file, so none may be fetched into it from the keychain.
+    for (kind, field) in [("password", &mut server.password), ("sasl", &mut server.sasl_password), ("proxy", &mut server.proxy.password)] {
+        if moved_ok && field.is_empty() && !(kind == "proxy" && no_proxy) {
             if let Some(v) = get(kc, &id, kind) {
                 *field = v;
                 found = true;
@@ -424,6 +428,29 @@ mod tests {
         assert_eq!((s.password.as_str(), s.sasl_password.as_str()), ("pw", "sasl-pw"));
         assert_eq!(kc.get(SERVICE, "x:sasl").unwrap().as_deref(), Some("sasl-pw"));
         assert_eq!(kc.get(SERVICE, "x:proxy").unwrap().as_deref(), Some("proxy-pw"));
+    }
+
+    #[test]
+    fn when_a_move_fails_no_keychain_secret_is_read_into_the_file() {
+        /// Reads work, writes are refused.
+        struct ReadOnly(MemoryKeychain);
+        impl Keychain for ReadOnly {
+            fn get(&self, s: &str, n: &str) -> Result<Option<String>, String> {
+                self.0.get(s, n)
+            }
+            fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Err("locked".into())
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("locked".into())
+            }
+        }
+        let inner = MemoryKeychain::default();
+        store(&inner, &mut server("", "sasl-pw"));
+        let mut s = server("pw", "");
+        assert!(!load(&ReadOnly(inner), &mut s));
+        assert!(!s.in_keychain);
+        assert_eq!(s.sasl_password, "", "saved with the file, it would land in it");
     }
 
     #[test]
