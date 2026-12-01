@@ -6,7 +6,18 @@ use crate::App;
 
 fn setup(caps: &[&str], isupport: &[(&str, &str)]) -> App {
     let mut app = new_app();
+    // The sidebar lists configured servers only.
+    app.servers.push(hearth_core::config::ServerConfig { id: CONN.into(), name: "Test".into(), ..Default::default() });
     connect(&mut app, caps, isupport);
+    app
+}
+
+/// The app after a restart with these saved settings.
+fn restarted(settings: &crate::types::Settings) -> App {
+    let mut app = new_app();
+    app.settings = settings.clone();
+    app.servers.push(hearth_core::config::ServerConfig { id: CONN.into(), name: "Test".into(), ..Default::default() });
+    connect(&mut app, &[], &[]);
     app
 }
 
@@ -259,4 +270,110 @@ fn the_sidebar_toggle_is_a_saved_setting() {
     assert!(!app.settings.show_sidebar);
     advance(&mut app, 400);
     assert!(effects(&mut app).iter().any(|e| matches!(e, crate::Effect::SaveSettings { .. })));
+}
+
+// ── Read state, pins, folds, drafts ───────────────────────────
+
+fn chat(app: &mut App, chan: &str, n: usize) {
+    for i in 0..n {
+        advance(app, 1000);
+        feed(app, &[&format!(":ann!u@h PRIVMSG {chan} :hello {i}")]);
+    }
+}
+
+#[test]
+fn mark_unread_holds_while_open_and_network_and_all_mark_read() {
+    let mut app = setup(&[], &[]);
+    for c in ["#a", "#b"] {
+        join_with(&mut app, c, "@me ann");
+    }
+    app.set_now(1_000_000);
+    chat(&mut app, "#a", 2);
+    chat(&mut app, "#b", 3);
+    let (a, b) = (id_of(&app, "#a"), id_of(&app, "#b"));
+    app.open(&a);
+    app.mark_seen(&a);
+    assert_eq!(app.summary(&a).unread, 0);
+
+    app.mark_unread(&a);
+    assert_eq!(app.summary(&a).unread, 1, "the newest message is unread again");
+    app.mark_seen(&a);
+    assert_eq!(app.summary(&a).unread, 1, "still open, still unread");
+    app.open(&b);
+    app.open(&a);
+    app.mark_seen(&a);
+    assert_eq!(app.summary(&a).unread, 0, "leaving and coming back reads it");
+
+    app.mark_unread(&a);
+    assert!(app.run_input(&a, "/markread network", None));
+    assert_eq!((app.summary(&a).unread, app.summary(&b).unread), (0, 0));
+    chat(&mut app, "#b", 1);
+    app.mark_all_read();
+    assert_eq!(app.summary(&b).unread, 0);
+}
+
+#[test]
+fn pinned_buffers_sort_first_and_survive_a_restart() {
+    let mut app = setup(&[], &[]);
+    for c in ["#a", "#b", "#c"] {
+        join_with(&mut app, c, "@me");
+    }
+    let names = |app: &App| app.sidebar().into_iter().filter(|n| n.buf.is_some()).map(|n| (n.name, n.pinned)).collect::<Vec<_>>();
+    let c = id_of(&app, "#c");
+    assert!(app.run_input(&c, "/pin", None));
+    assert_eq!(names(&app), [("c".into(), true), ("a".into(), false), ("b".into(), false)]);
+    // Stepping with Alt+Down follows the same order.
+    let order: Vec<String> = app.all_buffer_ids().into_iter().map(|i| i.key).collect();
+    assert_eq!(order, ["", "#c", "#a", "#b"]);
+
+    let mut again = restarted(&app.settings);
+    for c in ["#a", "#b", "#c"] {
+        join_with(&mut again, c, "@me");
+    }
+    assert_eq!(names(&again)[0], ("c".into(), true));
+    let c = id_of(&again, "#c");
+    again.set_pinned(&c, false);
+    assert_eq!(names(&again)[0], ("a".into(), false));
+}
+
+#[test]
+fn a_folded_network_stays_folded_after_a_restart() {
+    let mut app = setup(&[], &[]);
+    app.toggle_collapsed(CONN);
+    assert!(app.conn(CONN).unwrap().collapsed);
+    let mut again = restarted(&app.settings);
+    assert!(again.conn(CONN).unwrap().collapsed);
+    again.toggle_collapsed(CONN);
+    assert!(again.settings.collapsed.is_empty());
+}
+
+#[test]
+fn drafts_stay_per_buffer_flag_the_sidebar_and_come_back_after_a_restart() {
+    let mut app = setup(&[], &[]);
+    for c in ["#a", "#b"] {
+        join_with(&mut app, c, "@me");
+    }
+    let (a, b) = (id_of(&app, "#a"), id_of(&app, "#b"));
+    app.open(&a);
+    app.composer_set_text(&a, "half a thought");
+    app.open(&b);
+    assert_eq!(app.composer(&a).unwrap().text, "half a thought");
+    let flag = |app: &App, name: &str| app.sidebar().into_iter().find(|n| n.name == name).unwrap().draft;
+    assert!(flag(&app, "a") && !flag(&app, "b"));
+    advance(&mut app, 1500);
+    assert_eq!(app.settings.drafts.values().collect::<Vec<_>>(), ["half a thought"]);
+
+    let mut again = restarted(&app.settings);
+    for c in ["#a", "#b"] {
+        join_with(&mut again, c, "@me");
+    }
+    assert!(flag(&again, "a"), "flagged before it is opened");
+    let a = id_of(&again, "#a");
+    again.open(&a);
+    assert_eq!(again.composer(&a).unwrap().text, "half a thought");
+    advance(&mut again, 1500);
+    // Sending clears it, and the saved copy goes too.
+    assert!(again.composer_submit(&a));
+    advance(&mut again, 1500);
+    assert!(again.settings.drafts.is_empty());
 }

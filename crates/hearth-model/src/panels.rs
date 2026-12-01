@@ -346,6 +346,10 @@ pub struct SidebarNode {
     pub online: Option<bool>,
     /// Someone is typing in this conversation.
     pub typing: bool,
+    /// Pinned to the top of its network.
+    pub pinned: bool,
+    /// Has unsent text in its composer (buffers other than the open one).
+    pub draft: bool,
     /// For screen readers.
     pub label: String,
     /// The first letter, for a network tile.
@@ -413,13 +417,15 @@ impl App {
                 joined: true,
                 online: None,
                 typing: false,
+                pinned: false,
+                draft: false,
                 label: parts.join(", "),
                 initial: crate::rows::initial(c.name()),
             });
             if !c.is_control() && c.collapsed {
                 continue;
             }
-            for b in c.channel_buffers() {
+            for b in self.ordered_buffers(c) {
                 let id = b.id();
                 let sum = self.summary(&id);
                 let online = (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten();
@@ -442,6 +448,8 @@ impl App {
                     joined: b.joined,
                     online,
                     typing,
+                    pinned: self.is_pinned(b),
+                    draft: self.active.as_ref() != Some(&id) && self.has_draft(b),
                     label: crate::a11y::buffer_label(&crate::a11y::BufferLabel {
                         name: &b.name,
                         kind: b.kind,
@@ -461,16 +469,24 @@ impl App {
     }
 
     pub fn toggle_collapsed(&mut self, conn: &str) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = !c.collapsed;
-            self.env.touch();
+        if let Some(c) = self.conns.get(conn) {
+            self.set_collapsed(conn, !c.collapsed);
         }
     }
 
+    /// Fold or unfold a network in the sidebar; remembered across restarts.
     pub fn set_collapsed(&mut self, conn: &str, collapsed: bool) {
-        if let Some(c) = self.conns.get_mut(conn) {
-            c.collapsed = collapsed;
-            self.env.touch();
+        let Some(c) = self.conns.get_mut(conn) else { return };
+        c.collapsed = collapsed;
+        let pref = c.pref_key();
+        self.env.touch();
+        if self.settings.collapsed.contains(&pref) != collapsed {
+            self.update_settings(|s| {
+                s.collapsed.retain(|p| *p != pref);
+                if collapsed {
+                    s.collapsed.push(pref);
+                }
+            });
         }
     }
 

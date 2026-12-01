@@ -75,6 +75,75 @@ pub(crate) fn restore_done(app: &mut App, conn_id: &str, result: Result<Reply, S
     });
 }
 
+// ── Pins, drafts ──────────────────────────────────────────────
+
+/// Put the draft saved for this buffer in its composer, the first time it is opened.
+pub(crate) fn restore_draft(app: &App, conn: &mut Conn, key: &str) {
+    let Some(b) = conn.buf_mut(key) else { return };
+    if std::mem::replace(&mut b.draft_restored, true) || !b.composer.text.is_empty() {
+        return;
+    }
+    if let Some(text) = app.settings.drafts.get(&b.pref_key()) {
+        b.composer.text = text.clone();
+        b.composer.caret = text.len();
+        b.touch_draft();
+    }
+}
+
+impl App {
+    /// A conn's channels and queries in sidebar order: pinned ones first.
+    pub fn ordered_buffers<'a>(&self, c: &'a Conn) -> Vec<&'a Buffer> {
+        let mut list = c.channel_buffers();
+        // Stable, so pinned and unpinned keep their own order.
+        list.sort_by_key(|b| !self.is_pinned(b));
+        list
+    }
+
+    pub fn is_pinned(&self, b: &Buffer) -> bool {
+        !self.settings.pinned.is_empty() && self.settings.pinned.contains(&b.pref_key())
+    }
+
+    pub fn set_pinned(&mut self, id: &crate::BufId, pinned: bool) {
+        let Some(b) = self.buffer(id) else { return };
+        if b.kind == BufferKind::Server || self.is_pinned(b) == pinned {
+            return;
+        }
+        let pref = b.pref_key();
+        self.update_settings(|s| {
+            s.pinned.retain(|p| *p != pref);
+            if pinned {
+                s.pinned.push(pref);
+            }
+        });
+    }
+
+    /// Unsent text in the buffer's composer, or saved from last time and not yet opened.
+    pub fn has_draft(&self, b: &Buffer) -> bool {
+        !b.composer.text.trim().is_empty() || (!b.draft_restored && self.settings.drafts.contains_key(&b.pref_key()))
+    }
+
+    /// Write the composers' text into the settings, for the next launch.
+    pub(crate) fn save_drafts(&mut self) {
+        let mut drafts = self.settings.drafts.clone();
+        for c in self.conns.values() {
+            for b in c.all_buffers() {
+                // A buffer not opened yet holds its saved draft only in the settings.
+                if !b.draft_restored && b.composer.text.is_empty() {
+                    continue;
+                }
+                if b.composer.text.trim().is_empty() {
+                    drafts.remove(&b.pref_key());
+                } else {
+                    drafts.insert(b.pref_key(), b.composer.text.clone());
+                }
+            }
+        }
+        if drafts != self.settings.drafts {
+            self.update_settings(|s| s.drafts = drafts);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

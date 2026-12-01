@@ -317,7 +317,7 @@ impl ChatWindow {
                     app.at_bottom = true;
                 }
                 if app.focused && app.at_bottom {
-                    app.mark_read(&id);
+                    app.mark_seen(&id);
                 }
             });
         }
@@ -708,6 +708,10 @@ impl ChatWindow {
                 }
             }),
             UiAction::MarkRead(id) => self.act(cx, |app| app.mark_read(&id)),
+            UiAction::MarkUnread(id) => self.act(cx, |app| app.mark_unread(&id)),
+            UiAction::MarkNetworkRead(conn) => self.act(cx, |app| app.mark_network_read(&conn)),
+            UiAction::MarkAllRead => self.act(cx, |app| app.mark_all_read()),
+            UiAction::SetPinned(id, pinned) => self.act(cx, |app| app.set_pinned(&id, pinned)),
             UiAction::SetNotify(id, level) => self.act(cx, |app| app.set_notify(&id, level)),
             UiAction::OpenNick(nick) => self.open_nick(&nick, window, cx),
             UiAction::JoinChannel(name) => {

@@ -114,6 +114,12 @@ pub struct Settings {
     pub aliases: BTreeMap<String, String>,
     /// Not acted on yet (the composer has no spellchecker); kept so a saved choice survives.
     pub spellcheck: bool,
+    /// Buffers listed first in their network, by `Buffer::pref_key`.
+    pub pinned: Vec<String>,
+    /// Networks folded in the sidebar, by `Conn::pref_key`.
+    pub collapsed: Vec<String>,
+    /// Unsent composer text, by `Buffer::pref_key`.
+    pub drafts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -149,6 +155,9 @@ impl Default for Settings {
             network_highlights: BTreeMap::new(),
             aliases: BTreeMap::new(),
             spellcheck: true,
+            pinned: Vec::new(),
+            collapsed: Vec::new(),
+            drafts: BTreeMap::new(),
         }
     }
 }

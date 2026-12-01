@@ -199,13 +199,13 @@ impl RenderOnce for BufferHeader {
                         )
                     })
                     .when(v.kind != BufferKind::Server, |d| {
-                        let (id, kind, joined, level, dispatch) = (v.id.clone(), v.kind, v.joined, v.level, dispatch.clone());
+                        let (id, kind, joined, level, pinned, dispatch) = (v.id.clone(), v.kind, v.joined, v.level, v.pinned, dispatch.clone());
                         d.child(
                             Button::new("header-more")
                                 .ghost()
                                 .small()
                                 .icon(icon("ellipsis", 16., muted))
-                                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level }, &dispatch, w, cx)),
+                                .dropdown_menu(move |m, w, cx| buffer_menu(m, &id, BufferFacts { kind, joined, level, pinned }, &dispatch, w, cx)),
                         )
                     }),
             );

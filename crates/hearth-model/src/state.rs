@@ -382,6 +382,7 @@ impl App {
             }
             Timer::ToastExpire { id } => self.dismiss_toast(id),
             Timer::SaveSettings => self.env.emit(Effect::SaveSettings { settings: self.settings.clone() }),
+            Timer::SaveDrafts => self.save_drafts(),
             Timer::SearchDebounce { run } => crate::search_panel::debounce_fired(self, run),
             Timer::ClearFlash { line } => {
                 if self.flash == Some(line) {
@@ -564,7 +565,7 @@ impl App {
         for id in self.ordered_conn_ids() {
             if let Some(c) = self.conns.get(&id) {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -577,7 +578,7 @@ impl App {
             let c = if id == conn.id { Some(conn) } else { self.conns.get(&id) };
             if let Some(c) = c {
                 out.push(BufId::server(&c.id));
-                out.extend(c.channel_buffers().iter().map(|b| b.id()));
+                out.extend(self.ordered_buffers(c).iter().map(|b| b.id()));
             }
         }
         out
@@ -632,12 +633,14 @@ impl App {
         }
         if let Some(prev) = self.active.clone() {
             if let Some(b) = self.buffer_in(conn, &prev) {
+                b.hold_unread = false;
                 b.divider = 0;
                 b.touch();
             }
         }
         let prev = self.active.replace(id.clone());
         self.nav.opened(prev, &id);
+        crate::saved::restore_draft(self, conn, key);
         let b = conn.buf_mut(key).unwrap();
         b.divider = if b.unread() > 0 { b.read_marker } else { 0 };
         b.touch();
@@ -685,6 +688,32 @@ impl App {
         let key = id.key.clone();
         if let Some(c) = self.conns.get_mut(&id.conn) {
             crate::unread::mark_read(c, &key);
+        }
+    }
+
+    /// The newest lines are on screen: they count as read, unless the user just marked the buffer unread.
+    pub fn mark_seen(&mut self, id: &BufId) {
+        if !self.buffer(id).is_some_and(|b| b.hold_unread) {
+            self.mark_read(id);
+        }
+    }
+
+    pub fn mark_unread(&mut self, id: &BufId) {
+        if let Some(c) = self.conns.get_mut(&id.conn) {
+            crate::unread::mark_unread(c, &id.key);
+        }
+    }
+
+    /// Mark everything on one network read.
+    pub fn mark_network_read(&mut self, conn: &str) {
+        if let Some(c) = self.conns.get_mut(conn) {
+            crate::unread::mark_conn_read(c);
+        }
+    }
+
+    pub fn mark_all_read(&mut self) {
+        for c in self.conns.values_mut() {
+            crate::unread::mark_conn_read(c);
         }
     }
 
@@ -752,6 +781,11 @@ impl App {
         let list = self.all_buffer_ids_in(conn);
         let id = conn.buf_id(key);
         let i = list.iter().position(|x| *x == id);
+        if let Some(pref) = conn.buf(key).map(|b| b.pref_key()).filter(|p| self.settings.drafts.contains_key(p)) {
+            self.update_settings(|s| {
+                s.drafts.remove(&pref);
+            });
+        }
         conn.remove_buffer(key);
         self.timeline_cache.borrow_mut().remove(&id);
         if kind == BufferKind::Query && conn.can_monitor() && !crate::monitor::is_watched(self, conn, &name) {
@@ -1481,7 +1515,8 @@ impl App {
         match ev {
             IrcEvent::ConnAdded { conn, server, parent, netid } => {
                 if !self.conns.contains_key(conn) {
-                    let c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    let mut c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
+                    c.collapsed = self.settings.collapsed.contains(&c.pref_key());
                     self.conns.insert(conn.clone(), c);
                     self.refresh_names();
                 }

@@ -63,6 +63,8 @@ pub fn sidebar(h: &Hearth) -> SidebarView {
             online: n.online,
             typing: n.typing,
             picture,
+            pinned: n.pinned,
+            draft: n.draft,
         });
     }
 
@@ -122,6 +124,7 @@ pub fn header(h: &Hearth) -> Option<HeaderView> {
         member_count: b.member_count(),
         show_members: app.settings.show_members,
         picture: if b.kind == BufferKind::Query { nick_pic(h, c, &b.name) } else { Pic(None) },
+        pinned: app.is_pinned(b),
     })
 }
 

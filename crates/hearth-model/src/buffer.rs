@@ -181,6 +181,10 @@ pub struct Buffer {
     pub join_key: String,
     pub composer: Composer,
     pub(crate) names_acc: Option<BTreeMap<String, Member>>,
+    /// The saved draft has been put in the composer (on first open), so the composer is now the truth.
+    pub(crate) draft_restored: bool,
+    /// Marked unread by hand while open: seeing it doesn't mark it read until it is left.
+    pub(crate) hold_unread: bool,
     /// We just joined: the end of NAMES asks WHO for the members' details.
     pub(crate) who_after_names: bool,
     pub(crate) last_typing_sent: i64,
@@ -230,6 +234,8 @@ impl Buffer {
             join_key: String::new(),
             composer: Composer::default(),
             names_acc: None,
+            draft_restored: false,
+            hold_unread: false,
             who_after_names: false,
             last_typing_sent: 0,
             pending: None,

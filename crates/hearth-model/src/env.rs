@@ -18,6 +18,7 @@ pub enum Timer {
     MetadataSync { conn: String, target: String },
     ToastExpire { id: u64 },
     SaveSettings,
+    SaveDrafts,
     SearchDebounce { run: u64 },
     ClearFlash { line: u64 },
 }
@@ -91,6 +92,8 @@ impl Env {
     /// Marks a change to a draft alone (typing, moving the caret): only the composer shows it.
     pub fn touch_draft(&self) {
         self.0.rev.fetch_add(1, Ordering::Relaxed);
+        // Kept for the next launch once typing pauses.
+        self.schedule(1000, Timer::SaveDrafts);
     }
 
     /// Like [`Env::revision`], but still while only a draft changes.

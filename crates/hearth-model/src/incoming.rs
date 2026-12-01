@@ -678,7 +678,13 @@ fn on_rename(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
     if let Some(level) = app.settings.buffer_notify.get(&old_pref).copied() {
         app.update_settings(|s| {
             s.buffer_notify.remove(&old_pref);
-            s.buffer_notify.insert(new_pref, level);
+            s.buffer_notify.insert(new_pref.clone(), level);
+        });
+    }
+    if app.settings.pinned.contains(&old_pref) {
+        app.update_settings(|s| {
+            s.pinned.retain(|p| *p != old_pref);
+            s.pinned.push(new_pref.clone());
         });
     }
     if app.active.as_ref() == Some(&conn.buf_id(&new_key)) {

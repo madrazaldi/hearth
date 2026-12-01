@@ -223,7 +223,7 @@ impl App {
             self.fetch_history(id, crate::history::HistMode::Before);
         }
         if at_bottom && self.focused {
-            self.mark_read(id);
+            self.mark_seen(id);
         }
     }
 }

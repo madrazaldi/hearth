@@ -13,6 +13,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("join", "/join <#channel> [key]", "Join a channel"),
     ("part", "/part [#channel] [reason]", "Leave a channel"),
     ("close", "/close", "Close this buffer (parts channels)"),
+    ("markread", "/markread [network|all]", "Mark this buffer, its network, or everything as read"),
+    ("markunread", "/markunread", "Mark this buffer as unread"),
+    ("pin", "/pin", "Keep this buffer at the top of its network"),
+    ("unpin", "/unpin", "Stop keeping this buffer at the top"),
     ("msg", "/msg <target> <text>", "Send a private message"),
     ("query", "/query <nick> [text]", "Open a conversation"),
     ("me", "/me <action>", "Send an action"),
@@ -187,6 +191,27 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
             ctx.conn.send(if reason.is_empty() { format!("PART {chan}") } else { format!("PART {chan} :{reason}") });
         }
         "close" => ctx.app.close_buffer_in(ctx.conn, ctx.key),
+        "markread" => match a0.to_lowercase().as_str() {
+            "" => crate::unread::mark_read(ctx.conn, ctx.key),
+            "network" => crate::unread::mark_conn_read(ctx.conn),
+            "all" => {
+                crate::unread::mark_conn_read(ctx.conn);
+                ctx.app.mark_all_read();
+            }
+            _ => return Err(Usage("/markread [network|all]".into())),
+        },
+        "markunread" => crate::unread::mark_unread(ctx.conn, ctx.key),
+        "pin" | "unpin" => {
+            need(ctx.kind() != BufferKind::Server, "Only channels and conversations can be pinned")?;
+            let pref = ctx.conn.buf(ctx.key).map(|b| b.pref_key()).unwrap_or_default();
+            let pin = name == "pin";
+            ctx.app.update_settings(|s| {
+                s.pinned.retain(|p| *p != pref);
+                if pin {
+                    s.pinned.push(pref);
+                }
+            });
+        }
         "msg" => {
             need(ctx.args.len() >= 2, "/msg <target> <text>")?;
             let target = ctx.conn.ensure(&a0, None);

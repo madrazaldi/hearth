@@ -354,6 +354,8 @@ impl App {
             b.composer.completion = None;
             b.touch();
         }
+        // The saved draft goes too.
+        self.env.schedule(1000, crate::env::Timer::SaveDrafts);
         self.send_typing(id, TypingState::Done);
         true
     }
