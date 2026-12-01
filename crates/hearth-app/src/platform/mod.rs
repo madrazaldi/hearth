@@ -8,6 +8,7 @@
 // Much of this is API for the code that wires the model into the shell to call.
 #![allow(dead_code)]
 
+mod geometry;
 pub mod instance;
 mod menus;
 mod notify;
@@ -20,6 +21,7 @@ mod mac;
 
 use gpui_kit::{App, Application, AsyncApp, FutureExt as _, Global, QuitMode, Window};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,6 +66,8 @@ pub struct Config {
     pub on_open_link: OpenLink,
     /// The tray's Mark All Read.
     pub on_mark_all_read: Rc<dyn Fn(&mut App)>,
+    /// Where the main window's size and place are kept; `None` keeps nothing (mock runs).
+    pub window_state: Option<PathBuf>,
 }
 
 /// What the tray menu and notification clicks ask of the app. They come from
@@ -92,6 +96,7 @@ struct State {
     on_notification_click: NotificationClick,
     on_open_link: OpenLink,
     on_mark_all_read: Rc<dyn Fn(&mut App)>,
+    window_state: Option<PathBuf>,
     shutdown: ShutdownHook,
     close_to_tray: bool,
     /// Windows and Linux cannot hide a GPUI window, so closing to the tray
@@ -119,6 +124,7 @@ pub fn init(cx: &mut App, config: Config) {
         on_notification_click: config.on_notification_click,
         on_open_link: config.on_open_link,
         on_mark_all_read: config.on_mark_all_read,
+        window_state: config.window_state,
         shutdown: config.shutdown,
         close_to_tray: config.close_to_tray,
         in_tray: false,
@@ -139,6 +145,7 @@ pub fn init(cx: &mut App, config: Config) {
     // The Dock menu's Quit and a logout end the process through the OS, which
     // gives these handlers only a moment. `quit` has normally been through here already.
     cx.on_app_quit(|cx| {
+        save_window_state(cx);
         let state = cx.global_mut::<State>();
         let hook = (!state.shutdown_done).then(|| state.shutdown.clone());
         state.shutdown_done = true;
@@ -207,7 +214,25 @@ pub fn serve_instance(primary: instance::Primary, at_launch: Vec<instance::Reque
 
 /// Call on the main window as it opens, so closing it can hide to the tray.
 pub fn attach_window(window: &mut Window, cx: &mut App) {
-    window.on_window_should_close(cx, |_, cx| should_close(cx));
+    window.on_window_should_close(cx, |window, cx| {
+        if let Some(path) = &cx.global::<State>().window_state {
+            geometry::save(path, window, cx);
+        }
+        should_close(cx)
+    });
+}
+
+/// Where the main window was last time, to open it there; `None` for the default place.
+pub fn saved_window_bounds(cx: &App, min: gpui_kit::Size<gpui_kit::Pixels>) -> Option<(gpui_kit::WindowBounds, Option<gpui_kit::DisplayId>)> {
+    let path = cx.try_global::<State>()?.window_state.as_ref()?;
+    geometry::restore(path, min, cx)
+}
+
+fn save_window_state(cx: &mut App) {
+    let Some(path) = cx.global::<State>().window_state.clone() else { return };
+    if let Some(window) = cx.windows().first() {
+        window.update(cx, |_, window, cx| geometry::save(&path, window, cx)).ok();
+    }
 }
 
 /// Whether the window may really close. Also what the Window menu's Close does.
@@ -257,6 +282,7 @@ pub fn quit(cx: &mut App) {
         return;
     }
     state.quitting = true;
+    save_window_state(cx);
     cx.spawn(async move |cx| {
         shutdown_connections(cx).await;
         cx.update(|cx| cx.quit());

@@ -501,3 +501,31 @@ fn check_for_updates_from_the_menu_opens_general_settings_and_checks() {
         assert_eq!(h.updates.phase, UpdatePhase::Checking);
     });
 }
+
+#[test]
+fn a_window_reopened_from_the_tray_keeps_the_open_buffer_and_panel() {
+    // Windows and Linux close the window to the tray and open a new one on Show; what the
+    // user had open lives in the model, so the new window finds it there.
+    let (mut cx, window, id) = open();
+    let other = cx.update(|app| host(app).app.all_buffer_ids().into_iter().find(|b| *b != id && !b.is_server()).unwrap());
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open(&other))));
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |a| a.open_settings("appearance", None))));
+    draw(&mut cx, window);
+    cx.update_window(window, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|app| app.windows().is_empty()));
+
+    let window = cx.update(|app| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        gpui_kit::open_window(options, app, |window, cx| cx.new(|cx| ChatWindow::new(window, cx))).unwrap().0
+    });
+    advance(&mut cx, window, 200);
+    cx.update(|app| {
+        let a = &host(app).app;
+        assert_eq!(a.active(), Some(&other));
+        assert_eq!(a.settings_open.as_ref().map(|s| s.tab.as_str()), Some("appearance"));
+    });
+    let shown = cx.update_window(window, |_, w, cx| gpui_kit::component::WindowExt::has_active_dialog(w, cx)).unwrap();
+    assert!(shown, "the new window shows the settings again");
+}
