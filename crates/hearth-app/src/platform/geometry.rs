@@ -46,7 +46,7 @@ impl Saved {
 
     /// The bounds to open with, and the display (by its index in `displays`) to open them on.
     /// `None` when they no longer make sense: their display is gone, or the size is absurd.
-    fn restore(&self, min: Size<Pixels>, displays: &[(String, Bounds<Pixels>)]) -> Option<(WindowBounds, Option<usize>)> {
+    fn restore(&self, min: Size<Pixels>, displays: &[(String, Bounds<Pixels>)], wayland: bool) -> Option<(WindowBounds, Option<usize>)> {
         let on = match &self.display {
             Some(uuid) => Some(displays.iter().position(|(d, _)| d == uuid)?),
             None => None,
@@ -60,10 +60,10 @@ impl Saved {
         // places a window relative to its display; elsewhere GPUI uses desktop coordinates.
         let relative = |d: &Bounds<Pixels>| Bounds::new(point(px(0.), px(0.)), d.size).intersects(&b);
         let shows = match on {
-            Some(i) if cfg!(target_os = "macos") => relative(&displays[i].1),
             // Wayland gives no global position (a window may come back at 0,0 on any output);
             // the size was checked above and the compositor places it.
-            Some(_) if cfg!(target_os = "linux") => true,
+            _ if wayland => true,
+            Some(i) if cfg!(target_os = "macos") => relative(&displays[i].1),
             Some(i) => displays[i].1.intersects(&b),
             None => displays.is_empty() || displays.iter().any(|(_, d)| d.intersects(&b)),
         };
@@ -89,7 +89,7 @@ pub(crate) fn restore(path: &Path, min: Size<Pixels>, cx: &App) -> Option<(Windo
     let saved = read(path)?;
     let displays: Vec<_> = cx.displays();
     let named: Vec<(String, Bounds<Pixels>)> = displays.iter().map(|d| (d.uuid().map(|u| u.to_string()).unwrap_or_default(), d.bounds())).collect();
-    let (bounds, on) = saved.restore(min, &named)?;
+    let (bounds, on) = saved.restore(min, &named, cx.compositor_name() == "Wayland")?;
     Some((bounds, on.map(|i| displays[i].id())))
 }
 
@@ -130,26 +130,27 @@ mod tests {
     #[test]
     fn comes_back_on_its_display_and_maximized() {
         let displays = [screen("A"), screen("B")];
-        let (bounds, on) = saved(Some("B"), true).restore(min(), &displays).unwrap();
+        let (bounds, on) = saved(Some("B"), true).restore(min(), &displays, false).unwrap();
         assert_eq!(on, Some(1));
         assert_eq!(bounds, WindowBounds::Maximized(Bounds::new(point(px(40.), px(50.)), size(px(1000.), px(700.)))));
-        let (bounds, _) = saved(None, false).restore(min(), &displays).unwrap();
+        let (bounds, _) = saved(None, false).restore(min(), &displays, false).unwrap();
         assert!(matches!(bounds, WindowBounds::Windowed(_)));
     }
 
     #[test]
     fn a_vanished_display_or_odd_size_means_the_default_place() {
-        assert_eq!(saved(Some("gone"), false).restore(min(), &[screen("A")]), None);
+        assert_eq!(saved(Some("gone"), false).restore(min(), &[screen("A")], false), None);
         let mut tiny = saved(Some("A"), false);
         tiny.width = 0.;
-        assert_eq!(tiny.restore(min(), &[screen("A")]), None);
+        assert_eq!(tiny.restore(min(), &[screen("A")], false), None);
         let mut small = saved(Some("A"), false);
         small.width = 300.;
-        let (bounds, _) = small.restore(min(), &[screen("A")]).unwrap();
+        let (bounds, _) = small.restore(min(), &[screen("A")], false).unwrap();
         assert_eq!(bounds.get_bounds().size.width, px(720.), "never below the minimum size");
         let mut lost = saved(Some("A"), false);
         lost.x = 1e9;
-        assert_eq!(lost.restore(min(), &[screen("A")]), None, "off every display");
+        assert_eq!(lost.restore(min(), &[screen("A")], false), None, "off every display");
+        assert!(lost.restore(min(), &[screen("A")], true).is_some(), "Wayland reports no position to check");
     }
 
     #[test]
