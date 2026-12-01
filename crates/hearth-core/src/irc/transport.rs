@@ -107,7 +107,7 @@ pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
         let trust = match &ep.pinned_cert {
             Some(pin) => Trust::Pin(parse_pin(pin)?),
             None if ep.accept_invalid_certs => Trust::Anything,
-            None => Trust::Chain(Arc::new(rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()))),
+            None => Trust::Chain(system_roots().await),
         };
         Some((trust, identity))
     } else {
@@ -417,6 +417,30 @@ fn parse_pin(hex: &str) -> Result<[u8; 32]> {
         *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
     }
     Ok(pin)
+}
+
+/// The bundled roots plus the ones this machine trusts, so a company or
+/// home-made authority installed in the system works here too.
+fn roots_with(native: impl IntoIterator<Item = CertificateDer<'static>>) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(native);
+    roots
+}
+
+/// Read once: on some systems the store is slow to enumerate.
+async fn system_roots() -> Arc<rustls::RootCertStore> {
+    static ROOTS: tokio::sync::OnceCell<Arc<rustls::RootCertStore>> = tokio::sync::OnceCell::const_new();
+    let load = || async {
+        let native = tokio::task::spawn_blocking(|| {
+            let found = rustls_native_certs::load_native_certs();
+            for e in &found.errors {
+                log::debug!("reading the system's root certificates: {e}");
+            }
+            found.certs
+        });
+        Arc::new(roots_with(native.await.unwrap_or_default()))
+    };
+    ROOTS.get_or_init(load).await.clone()
 }
 
 fn tls_config(trust: Trust, identity: Option<Identity>) -> Result<(Arc<rustls::ClientConfig>, Arc<Verifier>)> {
@@ -833,6 +857,21 @@ mod tests {
             ep.pinned_cert = Some("abc".into());
             let err = format!("{:#}", connect(&ep).await.err().expect("no usable pin"));
             assert!(err.contains("not a SHA-256 hash"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn roots_the_system_trusts_are_trusted_alongside_the_bundled_ones() {
+            let (listener, ep) = tls_listen().await;
+            let (acceptor, cert) = acceptor_and_cert(false);
+            greet(listener, acceptor);
+            let bundled = roots_with([]);
+            assert_eq!(bundled.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+            assert!(connect_with(&ep, Some((Trust::Chain(Arc::new(bundled)), None))).await.is_err());
+            // What cannot be parsed is skipped rather than failing every connection.
+            let roots = roots_with([cert, CertificateDer::from(vec![1, 2, 3])]);
+            assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 1);
+            let (mut reader, _writer) = connect_with(&ep, Some((Trust::Chain(Arc::new(roots)), None))).await.unwrap();
+            assert_eq!(reader.next_line().await.unwrap().as_deref(), Some(":srv NOTICE * :hello"));
         }
 
         #[tokio::test]
