@@ -38,7 +38,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 - `paths.rs`: config/data directories; `HEARTH_CONFIG_DIR`/`HEARTH_DATA_DIR` override them.
 
 **Client state (`crates/hearth-model`)**
-- `state.rs`: `App`, with `Conn` (`conn.rs`) and `Buffer` (`buffer.rs`). The host loop is `handle_events` → `take_effects` → execute → `resolve(req, result)`, plus `set_now`/`tick`/`next_wakeup` for timers. `revision()` and the per-buffer `rev()`/`lines_rev()` tell views what changed.
+- `state.rs`: `App`, with `Conn` (`conn.rs`) and `Buffer` (`buffer.rs`). The host loop is `handle_events` → `take_effects` → execute → `resolve(req, result)`, plus `set_now`/`tick`/`next_wakeup` for timers. `revision()` and the per-buffer `rev()`/`lines_rev()` tell views what changed; `chrome_revision()` holds still while only a draft changes, and a member list goes by `Buffer::members_rev()` with `Conn::roster_rev()`.
 - `effect.rs`: every side effect the model asks for. Request effects carry a `ReqId`.
 - `incoming.rs`: turns each server message into state changes.
 - `history.rs`: CHATHISTORY paging with the local-log fallback, history dedupe, and gaps for jumps.

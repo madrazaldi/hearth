@@ -57,7 +57,8 @@ impl Render for ChannelBrowser {
         let conn = h.app.browser_conn.clone().unwrap_or_default();
         let (network, connected) =
             h.app.conn(&conn).map(|c| (c.name().to_string(), c.status == hearth_model::types::ConnStatus::Connected)).unwrap_or_default();
-        let (sort, descending) = (h.app.browser.sort, h.app.browser.descending);
+        let sort = h.app.browser.sort;
+        let sorts = [ChannelSort::Users, ChannelSort::Name].map(|s| (s, h.app.browser.sort_label(s)));
         let query = self.filter.read(cx).value().to_string();
         let height = (window.viewport_size().height.as_f32() * 0.88).min(640.);
 
@@ -76,8 +77,9 @@ impl Render for ChannelBrowser {
                 .into_any_element()
         };
 
-        let rows = std::rc::Rc::new(view.items.clone());
-        let list = if rows.is_empty() {
+        // The model keeps the view until the list, the filter or the sort changes; the rows are shared, not copied.
+        let rows = view.clone();
+        let list = if rows.items.is_empty() {
             if view.loading {
                 div().into_any_element()
             } else {
@@ -96,7 +98,7 @@ impl Render for ChannelBrowser {
                     .into_any_element()
             }
         } else {
-            let n = rows.len();
+            let n = rows.items.len();
             let capped = view.total > BROWSER_SHOWN;
             let total = view.total;
             let conn = conn.clone();
@@ -108,7 +110,7 @@ impl Render for ChannelBrowser {
                         let p = cx.hearth().clone();
                         range
                             .map(|i| {
-                                let c = &rows[i];
+                                let c = &rows.items[i];
                                 let name = c.name.clone();
                                 let joined = host(cx).app.conn(&conn).is_some_and(|k| k.buffer(&c.name).is_some());
                                 let hover = p.accent;
@@ -192,18 +194,8 @@ impl Render for ChannelBrowser {
             })
         };
 
-        let sort_bar = segmented(
-            "sort",
-            &[(ChannelSort::Users, "Most users"), (ChannelSort::Name, "Name")],
-            sort,
-            move |s, _, cx| {
-                if s != sort {
-                    hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.browser_set_sort(s)))
-                }
-            },
-            cx,
-        );
-        let _ = descending;
+        // Choosing the column already sorted by reverses it; the label says which way it goes now.
+        let sort_bar = segmented("sort", &sorts, sort, move |s, _, cx| hearth(cx).update(cx, |h, cx| h.act(cx, |app| app.browser_set_sort(s))), cx);
 
         v_flex()
             .relative()

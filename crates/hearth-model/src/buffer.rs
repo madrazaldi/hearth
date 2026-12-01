@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 /// Rows are windowed by the UI, so the cap is about memory and the O(n)
-/// derivations per new line (unread counts, msgid index, timeline).
+/// derivations per new line (unread counts, timeline).
 pub const MAX_LINES: usize = 20_000;
 /// Trimmed in chunks so a busy channel doesn't shift the array on every line.
 pub const TRIM_TO: usize = 18_000;
@@ -115,6 +115,24 @@ pub(crate) fn collate(a: &str, b: &str) -> Ordering {
     a.chars().map(key).cmp(b.chars().map(key))
 }
 
+/// Where each msgid is in `lines`, kept up as lines arrive at the end.
+#[derive(Default)]
+struct MsgidIndex {
+    /// False until built, and after lines moved (history merged, a late line slotted in).
+    valid: bool,
+    /// Lines trimmed off the front since the positions were recorded.
+    base: usize,
+    at: HashMap<String, usize>,
+    builds: u32,
+}
+
+/// The order of `members` by rank then name, as positions in the map.
+struct SortedMembers {
+    rev: u64,
+    symbols: String,
+    order: Vec<u32>,
+}
+
 pub struct Buffer {
     pub(crate) env: Env,
     pub conn_id: String,
@@ -124,7 +142,7 @@ pub struct Buffer {
     pub name: String,
     pub(crate) fold: Fold,
     lines: Vec<Line>,
-    pub(crate) members: BTreeMap<String, Member>,
+    members: BTreeMap<String, Member>,
     pub topic: String,
     pub topic_by: String,
     pub topic_time: i64,
@@ -155,8 +173,11 @@ pub struct Buffer {
     pub(crate) jump_after_pending: Option<(i64, Option<String>)>,
     rev: u64,
     lines_rev: u64,
+    members_rev: u64,
     counts: Cell<Option<(u64, i64, Counts)>>,
-    msgid_index: RefCell<(u64, HashMap<String, usize>)>,
+    msgid_index: RefCell<MsgidIndex>,
+    sorted: RefCell<Option<SortedMembers>>,
+    sorts: Cell<u32>,
 }
 
 impl Buffer {
@@ -194,8 +215,11 @@ impl Buffer {
             jump_after_pending: None,
             rev: 1,
             lines_rev: 1,
+            members_rev: 1,
             counts: Cell::new(None),
-            msgid_index: RefCell::new((0, HashMap::new())),
+            msgid_index: RefCell::new(MsgidIndex::default()),
+            sorted: RefCell::new(None),
+            sorts: Cell::new(0),
         }
     }
 
@@ -229,9 +253,25 @@ impl Buffer {
         self.lines_rev
     }
 
+    /// Bumps when who is here changes, or a member's prefix, away state or account.
+    pub fn members_rev(&self) -> u64 {
+        self.members_rev
+    }
+
     pub(crate) fn touch(&mut self) {
         self.rev += 1;
         self.env.touch();
+    }
+
+    /// The draft changed and nothing else: see [`Env::touch_draft`].
+    pub(crate) fn touch_draft(&mut self) {
+        self.rev += 1;
+        self.env.touch_draft();
+    }
+
+    fn touch_members(&mut self) {
+        self.members_rev += 1;
+        self.touch();
     }
 
     fn touch_lines(&mut self) {
@@ -250,6 +290,7 @@ impl Buffer {
     /// Replaces every line (tests, `/clear`).
     pub fn set_lines(&mut self, lines: Vec<Line>) {
         self.lines = lines;
+        self.msgid_index.get_mut().valid = false;
         self.touch_lines();
     }
 
@@ -259,21 +300,34 @@ impl Buffer {
     }
 
     pub(crate) fn set_fold(&mut self, fold: Fold) {
+        if self.fold == fold {
+            return;
+        }
         self.fold = fold;
+        // Members are filed under their folded nick.
+        self.members = std::mem::take(&mut self.members).into_values().map(|m| (fold.apply(&m.nick), m)).collect();
+        self.members_rev += 1;
     }
 
     pub fn find_msgid(&self, msgid: &str) -> Option<&Line> {
         let mut idx = self.msgid_index.borrow_mut();
-        if idx.0 != self.lines_rev {
-            idx.1.clear();
+        if !idx.valid {
+            idx.at.clear();
             for (i, l) in self.lines.iter().enumerate() {
                 if let Some(m) = &l.msgid {
-                    idx.1.insert(m.clone(), i);
+                    idx.at.insert(m.clone(), i);
                 }
             }
-            idx.0 = self.lines_rev;
+            idx.base = 0;
+            idx.valid = true;
+            idx.builds += 1;
         }
-        idx.1.get(msgid).and_then(|i| self.lines.get(*i))
+        idx.at.get(msgid).and_then(|i| self.lines.get(*i - idx.base))
+    }
+
+    /// How often the msgid index was built from scratch (tests).
+    pub fn msgid_index_builds(&self) -> u32 {
+        self.msgid_index.borrow().builds
     }
 
     pub fn line_by_id(&self, id: u64) -> Option<&Line> {
@@ -327,9 +381,24 @@ impl Buffer {
             Some(last) if last.time > line.time => self.lines.partition_point(|l| l.time <= line.time),
             _ => self.lines.len(),
         };
+        let idx = self.msgid_index.get_mut();
+        if idx.valid {
+            if at < self.lines.len() {
+                // Every later line moves.
+                idx.valid = false;
+            } else if let Some(m) = &line.msgid {
+                idx.at.insert(m.clone(), idx.base + at);
+            }
+        }
         self.lines.insert(at, line);
         if self.lines.len() > MAX_LINES {
-            self.lines.drain(..self.lines.len() - TRIM_TO);
+            let cut = self.lines.len() - TRIM_TO;
+            self.lines.drain(..cut);
+            if idx.valid {
+                idx.base += cut;
+                let base = idx.base;
+                idx.at.retain(|_, i| *i >= base);
+            }
             self.history = HistoryState::Idle;
             // Paging back from the new oldest line covers a gap that was cut off.
             if let Some(first) = self.lines.first().map(|l| l.time) {
@@ -346,6 +415,7 @@ impl Buffer {
         }
         if let Some(next) = merge_lines(&self.lines, incoming) {
             self.lines = next;
+            self.msgid_index.get_mut().valid = false;
             self.touch_lines();
         }
     }
@@ -398,14 +468,24 @@ impl Buffer {
     }
 
     pub fn set_member(&mut self, m: Member) {
-        self.members.insert(self.fold.apply(&m.nick), m);
-        self.touch();
+        let key = self.fold.apply(&m.nick);
+        if self.members.get(&key) == Some(&m) {
+            return self.touch();
+        }
+        self.members.insert(key, m);
+        self.touch_members();
+    }
+
+    /// Replace everyone (the end of a NAMES reply). Keys are folded nicks.
+    pub(crate) fn set_members(&mut self, members: BTreeMap<String, Member>) {
+        self.members = members;
+        self.touch_members();
     }
 
     pub fn remove_member(&mut self, nick: &str) -> bool {
         let had = self.members.remove(&self.fold.apply(nick)).is_some();
         if had {
-            self.touch();
+            self.touch_members();
         }
         had
     }
@@ -413,7 +493,7 @@ impl Buffer {
     pub fn clear_members(&mut self) {
         if !self.members.is_empty() {
             self.members.clear();
-            self.touch();
+            self.touch_members();
         }
     }
 
@@ -427,10 +507,28 @@ impl Buffer {
     }
 
     /// Members by rank, then name.
+    /// The order is kept until the members or the server's prefixes change.
     pub fn sorted_members(&self, prefix: &PrefixMap) -> Vec<&Member> {
-        let rank = |m: &Member| m.top_prefix().and_then(|c| prefix.rank(c)).unwrap_or(prefix.symbols.chars().count());
-        let mut v: Vec<&Member> = self.members.values().collect();
-        v.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| collate(&self.fold.apply(&a.nick), &self.fold.apply(&b.nick))));
-        v
+        let mut cache = self.sorted.borrow_mut();
+        if !cache.as_ref().is_some_and(|c| c.rev == self.members_rev && c.symbols == prefix.symbols) {
+            let unranked = prefix.symbols.chars().count();
+            // The map's keys are the folded nicks, so comparing them allocates nothing.
+            let mut keyed: Vec<(usize, &str, u32)> = self
+                .members
+                .iter()
+                .enumerate()
+                .map(|(i, (key, m))| (m.top_prefix().and_then(|c| prefix.rank(c)).unwrap_or(unranked), key.as_str(), i as u32))
+                .collect();
+            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| collate(a.1, b.1)));
+            *cache = Some(SortedMembers { rev: self.members_rev, symbols: prefix.symbols.clone(), order: keyed.into_iter().map(|k| k.2).collect() });
+            self.sorts.set(self.sorts.get() + 1);
+        }
+        let all: Vec<&Member> = self.members.values().collect();
+        cache.as_ref().map(|c| c.order.iter().map(|&i| all[i as usize]).collect()).unwrap_or_default()
+    }
+
+    /// How often the members were sorted (tests).
+    pub fn member_sorts(&self) -> u32 {
+        self.sorts.get()
     }
 }

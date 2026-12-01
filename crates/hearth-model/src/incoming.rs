@@ -269,7 +269,9 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
 
         "QUIT" => {
             let fk = conn.fold(&nick);
-            conn.metadata.remove(&fk);
+            if conn.metadata.remove(&fk).is_some() {
+                conn.touch_roster();
+            }
             for key in conn.keys() {
                 let line = {
                     let mut l = base.line(app, LineType::Quit);
@@ -295,6 +297,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             let (old_fold, new_fold) = (conn.fold(&nick), conn.fold(&next));
             if let Some(meta) = conn.metadata.remove(&old_fold) {
                 conn.metadata.insert(new_fold, meta);
+                conn.touch_roster();
             }
             // Keys snapshot: renaming a query re-files it under another key.
             for key in conn.keys() {
@@ -639,6 +642,7 @@ fn on_rename(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
         // A stale buffer under the new name (e.g. parted earlier) gives way.
         let id = conn.buf_id(&clash);
         conn.remove_buffer(&clash);
+        app.timeline_cache.borrow_mut().remove(&id);
         if app.active.as_ref() == Some(&id) {
             app.active = Some(conn.buf_id(&old_key));
         }
@@ -870,8 +874,7 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         "366" => {
             if let Some(b) = conn.buffer_mut(at(1)) {
                 if let Some(acc) = b.names_acc.take() {
-                    b.members = acc;
-                    b.touch();
+                    b.set_members(acc);
                 }
             }
         }
@@ -959,18 +962,18 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
         "321" => {
             conn.list_acc = Some(Vec::new());
             let items = conn.channel_list.take().map(|l| l.items).unwrap_or_default();
-            conn.channel_list = Some(ChannelList { loading: true, items, at: app.now() });
+            conn.channel_list = Some(ChannelList::new(true, items, app.now()));
         }
         "322" => {
             let acc = conn.list_acc.get_or_insert_with(Vec::new);
             acc.push(ChannelInfo { name: at(1).into(), users: at(2).parse().unwrap_or(0), topic: trailing });
             // Publish progress in steps; a big network lists tens of thousands.
             if acc.len().is_multiple_of(1000) {
-                conn.channel_list = Some(ChannelList { loading: true, items: acc.clone(), at: app.now() });
+                conn.channel_list = Some(ChannelList::new(true, acc.clone(), app.now()));
             }
         }
         "323" => {
-            conn.channel_list = Some(ChannelList { loading: false, items: conn.list_acc.take().unwrap_or_default(), at: app.now() });
+            conn.channel_list = Some(ChannelList::new(false, conn.list_acc.take().unwrap_or_default(), app.now()));
         }
 
         // MONITOR

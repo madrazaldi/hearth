@@ -268,3 +268,82 @@ fn mutes_and_escalates_per_buffer() {
     feed(&mut app, &[":ann!a@h PRIVMSG #a :anything"]);
     assert_eq!(notifications(&mut app).len(), 1);
 }
+
+fn status(app: &mut crate::App, status: crate::types::ConnStatus) {
+    app.handle_events(&[crate::types::IrcEvent::Status { conn: CONN.into(), status, error: None, retry_in: None }]);
+}
+
+/// Long after [`NOW`], and after the day the tests run on.
+const LATER: i64 = NOW + 20 * 365 * 86_400_000;
+
+fn auto_away_app(caps: &[&str]) -> crate::App {
+    let mut app = new_app();
+    connect(&mut app, caps, &[]);
+    app.settings.auto_away_minutes = 5;
+    app.set_focused(false);
+    // The idle check is paced from when the app was made, by the real clock.
+    app.set_now(LATER);
+    app.tick();
+    assert!(sent(&mut app).contains(&"AWAY :Away from keyboard".to_string()));
+    feed(&mut app, &[":srv 306 me :You have been marked as being away"]);
+    assert!(conn(&app).away && conn(&app).auto_away);
+    app
+}
+
+#[test]
+fn coming_back_while_offline_still_clears_the_away_the_engine_remembers() {
+    use crate::types::ConnStatus;
+    let mut app = auto_away_app(&["draft/pre-away"]);
+    status(&mut app, ConnStatus::Disconnected);
+    sent(&mut app);
+    app.set_focused(true);
+    assert_eq!(sent(&mut app), ["AWAY"], "the engine drops it but forgets the away message");
+    assert!(!conn(&app).auto_away);
+}
+
+#[test]
+fn an_automatic_away_restored_on_reconnect_is_still_cleared_on_focus() {
+    use crate::types::ConnStatus;
+    let mut app = auto_away_app(&["draft/pre-away"]);
+    status(&mut app, ConnStatus::Disconnected);
+    status(&mut app, ConnStatus::Connected);
+    assert!(!conn(&app).away, "until the server confirms it");
+    feed(&mut app, &[":srv 306 me :You have been marked as being away"]);
+    sent(&mut app);
+    app.set_focused(true);
+    assert!(sent(&mut app).contains(&"AWAY".to_string()));
+}
+
+#[test]
+fn without_pre_away_a_reconnect_starts_out_present() {
+    use crate::types::ConnStatus;
+    let mut app = auto_away_app(&[]);
+    status(&mut app, ConnStatus::Disconnected);
+    status(&mut app, ConnStatus::Connected);
+    assert!(!conn(&app).away && !conn(&app).auto_away);
+    // So the idle timer marks it away again.
+    sent(&mut app);
+    app.set_now(LATER + 60_000);
+    app.tick();
+    assert!(sent(&mut app).contains(&"AWAY :Away from keyboard".to_string()));
+}
+
+#[test]
+fn lag_is_kept_while_connected_and_labelled_only_when_it_is_high() {
+    use crate::types::{ConnStatus, IrcEvent};
+    let mut app = new_app();
+    connect(&mut app, &[], &[]);
+    let lag = |app: &mut crate::App, ms| app.handle_events(&[IrcEvent::Lag { conn: CONN.into(), ms }]);
+    let label = |app: &crate::App| crate::panels::status_label(conn(app), NOW);
+    assert_eq!((conn(&app).lag_ms, label(&app)), (None, String::new()));
+    let rev = app.revision();
+    lag(&mut app, 180);
+    assert_eq!((conn(&app).lag_ms, label(&app)), (Some(180), String::new()));
+    assert_ne!(app.revision(), rev, "views are told");
+    lag(&mut app, 4400);
+    assert_eq!(label(&app), "lag 4s");
+    // A measurement says nothing about the next link.
+    status(&mut app, ConnStatus::Disconnected);
+    assert_eq!(conn(&app).lag_ms, None);
+    assert_eq!(label(&app), "offline");
+}

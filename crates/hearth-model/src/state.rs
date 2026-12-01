@@ -185,6 +185,7 @@ pub struct App {
     pub(crate) searches: HashMap<u64, crate::search::Job>,
     pub(crate) search_pages: HashMap<u64, crate::search::SearchPage>,
     pub(crate) timeline_cache: std::cell::RefCell<HashMap<BufId, (crate::timeline::TimelineKey, Arc<crate::timeline::Timeline>)>>,
+    pub(crate) browser_cache: crate::panels::BrowserCache,
     /// The line to flash after a jump (its id).
     pub(crate) flash: Option<u64>,
     previews: HashSet<String>,
@@ -193,6 +194,8 @@ pub struct App {
     avatar_cache: ByteLru<Option<Arc<str>>>,
     last_prune: i64,
     last_away_check: i64,
+    /// The seconds the reconnect countdowns showed at the last tick, folded into one number.
+    last_countdown: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +247,7 @@ impl App {
             searches: HashMap::new(),
             search_pages: HashMap::new(),
             timeline_cache: std::cell::RefCell::new(HashMap::new()),
+            browser_cache: Default::default(),
             flash: None,
             previews: HashSet::new(),
             preview_cache: ByteLru::new(500, 48 * 1024 * 1024),
@@ -251,6 +255,7 @@ impl App {
             avatar_cache: ByteLru::new(1000, 16 * 1024 * 1024),
             last_prune: now,
             last_away_check: now,
+            last_countdown: 0,
         }
     }
 
@@ -285,6 +290,14 @@ impl App {
         self.env.revision()
     }
 
+    /// Like [`App::revision`], but still while only a draft changes (typing,
+    /// the caret, completion). Everything but the composer can go by this one;
+    /// a member list goes by [`Buffer::members_rev`] and [`Conn::roster_rev`],
+    /// a message list by [`Buffer::lines_rev`].
+    pub fn chrome_revision(&self) -> u64 {
+        self.env.chrome_revision()
+    }
+
     /// When [`App::tick`] next has work, in epoch milliseconds, if ever.
     /// Also wakes once a second while a reconnect countdown is showing.
     pub fn next_wakeup(&self) -> Option<i64> {
@@ -298,8 +311,9 @@ impl App {
         if self.settings.auto_away_minutes > 0 && !self.focused {
             consider(self.last_away_check + 30_000);
         }
-        if self.conns.values().any(|c| c.retry_at > now) {
-            consider(now + 1000);
+        // The countdown shows whole seconds, rounded: wake when the nearest one changes.
+        for c in self.conns.values().filter(|c| c.retry_at > now) {
+            consider(now + (c.retry_at - now + 500).rem_euclid(1000) + 1);
         }
         if !self.toasts.is_empty() {
             // Toasts have their own timers.
@@ -314,6 +328,16 @@ impl App {
             self.run_timer(t);
         }
         let now = self.now();
+        // The sidebar counts the seconds down to a reconnect: a new number is a change to show.
+        let countdown = self
+            .conns
+            .values()
+            .filter(|c| c.retry_at > 0)
+            .fold(0i64, |acc, c| acc.wrapping_mul(31).wrapping_add((c.retry_at - now + 500).div_euclid(1000).max(0)));
+        if countdown != self.last_countdown {
+            self.last_countdown = countdown;
+            self.env.touch();
+        }
         if now - self.last_prune >= 2000 {
             self.last_prune = now;
             self.prune_typing();
@@ -725,6 +749,7 @@ impl App {
         let id = conn.buf_id(key);
         let i = list.iter().position(|x| *x == id);
         conn.remove_buffer(key);
+        self.timeline_cache.borrow_mut().remove(&id);
         if kind == BufferKind::Query && conn.can_monitor() && !crate::monitor::is_watched(self, conn, &name) {
             conn.send(format!("MONITOR - {name}"));
         }
@@ -800,6 +825,7 @@ impl App {
             return;
         }
         self.meta.remove(id);
+        self.timeline_cache.borrow_mut().retain(|b, _| b.conn != id);
         if self.active.as_ref().is_some_and(|a| a.conn == id) {
             self.active = None;
             if let Some(first) = self.all_buffer_ids().into_iter().next() {
@@ -932,9 +958,8 @@ impl App {
         for c in self.conns.values_mut() {
             if c.auto_away {
                 c.auto_away = false;
-                if c.away && c.status == ConnStatus::Connected {
-                    c.send("AWAY");
-                }
+                // Offline too: the engine remembers it for the next registration.
+                c.send("AWAY");
             }
         }
     }
@@ -1159,7 +1184,7 @@ impl App {
         };
         if stale && conn.status == ConnStatus::Connected {
             let items = conn.channel_list.take().map(|l| l.items).unwrap_or_default();
-            conn.channel_list = Some(crate::conn::ChannelList { loading: true, items, at: now });
+            conn.channel_list = Some(crate::conn::ChannelList::new(true, items, now));
             conn.send("LIST");
         }
         self.env.touch();
@@ -1462,6 +1487,7 @@ impl App {
             | IrcEvent::Registered { conn, .. }
             | IrcEvent::Caps { conn, .. }
             | IrcEvent::Isupport { conn, .. }
+            | IrcEvent::Lag { conn, .. }
             | IrcEvent::Message { conn, .. } => {
                 let ev = ev.clone();
                 self.with_conn(conn, |app, c| app.handle_conn_event(c, ev));
@@ -1474,6 +1500,7 @@ impl App {
             IrcEvent::Status { status, error, retry_in, .. } => {
                 let was = conn.status;
                 conn.status = status;
+                conn.lag_ms = None;
                 conn.error = error.clone();
                 conn.retry_at = match retry_in {
                     Some(s) if s > 0 => self.now() + s as i64 * 1000,
@@ -1488,6 +1515,7 @@ impl App {
                     }
                     conn.online.clear();
                     conn.metadata.clear();
+                    conn.touch_roster();
                     if was == ConnStatus::Connected || error.is_some() {
                         let mut text = String::from("Disconnected");
                         if let Some(e) = &error {
@@ -1519,6 +1547,7 @@ impl App {
                 conn.set_isupport(isupport);
                 self.refresh_name_in(conn);
             }
+            IrcEvent::Lag { ms, .. } => conn.lag_ms = Some(ms),
             IrcEvent::Message { msg, .. } => {
                 let bouncer = msg.command == "BOUNCER";
                 crate::incoming::handle_message(self, conn, &msg);
@@ -1553,7 +1582,12 @@ impl App {
 
     fn on_connected(&mut self, conn: &mut Conn) {
         conn.error = None;
-        conn.auto_away = false;
+        // A new session starts out present, unless the engine restored the
+        // away message (draft/pre-away), which the server confirms with 306.
+        conn.away = false;
+        if !conn.has("draft/pre-away") {
+            conn.auto_away = false;
+        }
         self.maybe_restore_active(conn, "");
         if self.active.is_none() {
             self.open_in(conn, "");

@@ -9,6 +9,8 @@ use crate::search::{dedupe_hits, hit_time, parse_query, SearchScope};
 use crate::state::{App, ToastKind};
 use crate::types::SearchHit;
 use regex::Regex;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// How long typing must pause before a search starts.
@@ -86,6 +88,17 @@ pub struct SearchPanel {
     /// The panel was reopened onto its last results: don't search again, and
     /// select the text so typing replaces it.
     pub resumed: bool,
+    /// What marks the query's words in a hit, compiled once per query and day
+    /// (rows ask for it on every paint).
+    marker: RefCell<Marker>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Marker {
+    /// The query, zone and day `re` was made for.
+    key: Option<(String, crate::time::Zone, (i32, u32, u32))>,
+    re: Option<Regex>,
+    built: u32,
 }
 
 /// A hit, laid out for a row.
@@ -319,8 +332,9 @@ impl App {
             _ => self.conns.values().collect(),
         };
         let mut names: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut add = |n: &str| {
-            if !n.is_empty() && !names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            if !n.is_empty() && seen.insert(n.to_ascii_lowercase()) {
                 names.push(n.to_string());
             }
         };
@@ -422,7 +436,7 @@ impl App {
             buffer,
             network: network.unwrap_or_default(),
             nick: h.msg.source.as_ref().map(|s| s.nick.clone()).unwrap_or_default(),
-            parts: marked(&text, &self.search_panel.q, self.now(), self.zone),
+            parts: self.search_panel.mark(&text, self.now(), self.zone),
             text,
             time,
             stamp: crate::time::format_short(time, self.zone),
@@ -448,8 +462,28 @@ impl App {
     }
 }
 
-/// Split text into plain and matched parts for highlighting the query's words.
-pub fn marked(s: &str, q: &str, now: i64, zone: crate::time::Zone) -> Vec<(String, bool)> {
+impl SearchPanel {
+    /// [`marked`] for the panel's query.
+    fn mark(&self, s: &str, now: i64, zone: crate::time::Zone) -> Vec<(String, bool)> {
+        // `on:today` is a filter, not a word, and which day that is moves with the clock.
+        let day = crate::time::day_key(now, zone);
+        let mut m = self.marker.borrow_mut();
+        if !m.key.as_ref().is_some_and(|(q, z, d)| *q == self.q && *z == zone && *d == day) {
+            m.key = Some((self.q.clone(), zone, day));
+            m.re = marker(&self.q, now, zone);
+            m.built += 1;
+        }
+        mark_with(s, m.re.as_ref())
+    }
+
+    /// How often the query's marker was compiled (tests).
+    pub fn marker_builds(&self) -> u32 {
+        self.marker.borrow().built
+    }
+}
+
+/// The pattern matching any of the query's words, if it has words.
+fn marker(q: &str, now: i64, zone: crate::time::Zone) -> Option<Regex> {
     let words: Vec<String> = parse_query(q, now, zone)
         .text
         .split_whitespace()
@@ -458,9 +492,18 @@ pub fn marked(s: &str, q: &str, now: i64, zone: crate::time::Zone) -> Vec<(Strin
         .map(|w| regex::escape(&w))
         .collect();
     if words.is_empty() {
-        return vec![(s.to_string(), false)];
+        return None;
     }
-    let Ok(re) = Regex::new(&format!("(?i)({})", words.join("|"))) else { return vec![(s.to_string(), false)] };
+    Regex::new(&format!("(?i)({})", words.join("|"))).ok()
+}
+
+/// Split text into plain and matched parts for highlighting the query's words.
+pub fn marked(s: &str, q: &str, now: i64, zone: crate::time::Zone) -> Vec<(String, bool)> {
+    mark_with(s, marker(q, now, zone).as_ref())
+}
+
+fn mark_with(s: &str, re: Option<&Regex>) -> Vec<(String, bool)> {
+    let Some(re) = re else { return vec![(s.to_string(), false)] };
     let (mut out, mut at) = (Vec::new(), 0);
     for m in re.find_iter(s) {
         if m.start() > at {

@@ -138,7 +138,7 @@ impl App {
         let b = self.buffer_mut(id)?;
         let r = f(&mut b.composer, &aliases);
         b.composer.refresh_selection(&aliases);
-        b.touch();
+        b.touch_draft();
         Some(r)
     }
 
@@ -250,7 +250,7 @@ impl App {
         let Some(b) = self.buffer_mut(id) else { return KeyOutcome::Ignored };
         let pre = key_pre(&mut b.composer, key, shift, &history, &aliases);
         b.composer.refresh_selection(&aliases);
-        b.touch();
+        b.touch_draft();
         match pre {
             KeyPre::Done(o) => o,
             KeyPre::Tab => self.composer_tab(id, shift),
@@ -328,7 +328,7 @@ impl App {
         comp.end = comp.start + insert.len();
         c.set_text(text, comp.end);
         c.completion = Some(comp);
-        self.env.touch();
+        self.env.touch_draft();
         KeyOutcome::Handled
     }
 
