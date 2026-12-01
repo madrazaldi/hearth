@@ -485,3 +485,17 @@ fn a_measured_row_that_grows_off_screen_is_measured_again() {
     let after = cx.update(|app| list.read(app).item_bounds(ix)).map(|b| b.size.height);
     assert!(after.is_some_and(|h| h > before), "the row grew from {before:?} to {after:?}");
 }
+#[test]
+fn typing_does_not_notify_the_message_list() {
+    let (mut cx, window, _, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = notified.clone();
+    let _sub = cx.update(|app| app.observe(&list, move |_, _| n.set(n.get() + 1)));
+    cx.simulate_input(window, "hello");
+    draw(&mut cx, window);
+    assert_eq!(notified.get(), 0, "the composer's revisions leave the list alone");
+    cx.simulate_keystrokes(window, "enter");
+    advance(&mut cx, window, 300);
+    assert!(notified.get() > 0, "a sent line changes it");
+}

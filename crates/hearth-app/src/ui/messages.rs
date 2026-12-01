@@ -127,6 +127,7 @@ impl MessageList {
     /// Bind new data. The rows that did not change keep their measured heights and the
     /// scroll position; a different buffer resets and jumps to the newest line.
     pub fn set_view(&mut self, view: MessagesView, settings: MessageSettings, cx: &mut Context<Self>) {
+        let unchanged = self.settings == settings && self.view.as_ref().is_some_and(|v| same_view(v, &view));
         // A new filter is a different list: start again from its end.
         let same_buffer = self.view.as_ref().is_some_and(|v| v.buffer == view.buffer);
         let same_list = same_buffer && self.view.as_ref().is_some_and(|v| v.filter == view.filter);
@@ -158,10 +159,12 @@ impl MessageList {
         }
         self.view = Some(Rc::new(view));
         self.settings = settings;
-        if same_list {
-            self.remeasure_changed(cx);
+        let remeasured = same_list && self.remeasure_changed(cx);
+        // The host syncs on every model revision, most of which (typing, the member list) leave
+        // the list as it was.
+        if !unchanged || remeasured {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Measure again the watched rows whose content changed since they were painted:
@@ -344,6 +347,19 @@ impl Render for MessageList {
             })
             .into_any_element()
     }
+}
+
+/// Whether two bindings would draw the same rows (the lines themselves are compared by `lines_rev`).
+fn same_view(a: &MessagesView, b: &MessagesView) -> bool {
+    a.buffer == b.buffer
+        && std::sync::Arc::ptr_eq(&a.timeline, &b.timeline)
+        && a.lines_rev == b.lines_rev
+        && a.me == b.me
+        && a.channel == b.channel
+        && a.can_react == b.can_react
+        && a.flash == b.flash
+        && a.unread == b.unread
+        && a.filter == b.filter
 }
 
 // ── Rows ────────────────────────────────────────────────────
