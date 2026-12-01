@@ -242,6 +242,29 @@ impl MessageList {
         cx.notify();
     }
 
+    /// Page Up/Down by most of the visible height, so a line of context stays; Home/End to either end.
+    pub fn scroll_by_key(&mut self, to: Scroll, cx: &mut Context<Self>) {
+        let page = self.state.viewport_bounds().size.height * 0.85;
+        match to {
+            Scroll::PageUp => {
+                self.state.set_follow_mode(FollowMode::Normal);
+                self.state.scroll_by(-page);
+            }
+            Scroll::PageDown => self.state.scroll_by(page),
+            Scroll::Top => {
+                self.state.set_follow_mode(FollowMode::Normal);
+                self.state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            }
+            Scroll::Bottom => return self.scroll_to_end(cx),
+        }
+        cx.notify();
+    }
+
+    /// The first row on screen (tests).
+    pub fn first_visible(&self) -> usize {
+        self.state.logical_scroll_top().item_ix
+    }
+
     fn scrolled_up(&self) -> bool {
         self.state.max_offset_for_scrollbar().y > px(0.) && !self.state.is_following_tail() && !self.state.is_scrolled_to_end().unwrap_or(false)
     }

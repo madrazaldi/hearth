@@ -551,6 +551,36 @@ fn clicking_a_reply_quote_jumps_to_the_quoted_message() {
     advance(&mut cx, window, 100);
     assert_eq!(cx.update(|app| host(app).app.flash_line()), Some(parent), "the quoted message is shown and highlighted");
 }
+
+#[test]
+fn page_keys_scroll_the_messages_from_the_composer() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let list = cx.update(|app| chat.read(app).message_list());
+    let top = |cx: &TestAppContext| cx.update(|app| list.read(app).first_visible());
+    let at_end = top(&cx);
+    cx.simulate_keystrokes(window, "pageup");
+    draw(&mut cx, window);
+    let up = top(&cx);
+    assert!(up < at_end, "Page Up scrolled from row {at_end} to {up}");
+    cx.simulate_keystrokes(window, "pagedown");
+    draw(&mut cx, window);
+    assert!(top(&cx) > up, "Page Down scrolls back");
+    cx.simulate_keystrokes(window, "home");
+    draw(&mut cx, window);
+    assert_eq!(top(&cx), 0, "Home goes to the oldest line from an empty box");
+    cx.simulate_keystrokes(window, "end");
+    draw(&mut cx, window);
+    assert!(top(&cx) >= at_end, "End returns to the newest");
+
+    // With text in the box Home and End move the caret instead.
+    cx.simulate_input(window, "draft");
+    cx.simulate_keystrokes(window, "home");
+    draw(&mut cx, window);
+    assert!(top(&cx) >= at_end, "the list stayed");
+    cx.simulate_input(window, ">");
+    assert_eq!(draft(&cx, &id), ">draft");
+}
+
 #[test]
 fn typing_does_not_notify_the_message_list() {
     let (mut cx, window, _, chat) = open_with(MockOptions::default());

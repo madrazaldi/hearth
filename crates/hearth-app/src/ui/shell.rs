@@ -669,6 +669,7 @@ impl ChatWindow {
                     self.act(cx, |app| app.react(&buf, &line, &emoji));
                 }
             }
+            UiAction::ScrollMessages(to) => self.messages.update(cx, |m, cx| m.scroll_by_key(to, cx)),
             UiAction::JumpToReply(id) => {
                 if let Some((buf, line)) = self.line(id, cx)
                     && let Some(msgid) = line.reply_to

@@ -52,6 +52,27 @@ impl Composer {
             if m.control || m.alt || m.platform || m.function {
                 return;
             }
+            // The paging keys scroll the conversation. Home and End move the caret while there is
+            // text, so they scroll only from an empty box.
+            let scroll = match k.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                "home" => Some(Scroll::Top),
+                "end" => Some(Scroll::Bottom),
+                _ => None,
+            };
+            if let Some(scroll) = scroll.filter(|_| !m.shift) {
+                let (focused, empty, dispatch) = {
+                    let c = this.read(cx);
+                    let input = c.input.read(cx);
+                    (input.focus_handle(cx).is_focused(window), input.value().is_empty(), c.dispatch.clone())
+                };
+                if focused && (empty || matches!(scroll, Scroll::PageUp | Scroll::PageDown)) {
+                    dispatch(UiAction::ScrollMessages(scroll), window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
             let key = match k.key.as_str() {
                 "up" => ComposerKey::Up,
                 "down" => ComposerKey::Down,

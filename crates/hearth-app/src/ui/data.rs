@@ -212,6 +212,8 @@ pub enum UiAction {
     CopyLine(u64),
     DeleteLine(u64),
     ToggleMembers,
+    /// Page Up/Down, Home and End from the composer.
+    ScrollMessages(Scroll),
     OpenSearch,
     /// Show the filter box in the header (Cmd/Ctrl+F does too).
     OpenFilter,
@@ -241,6 +243,16 @@ pub enum UiAction {
 
     /// The dialog on screen was dismissed (Escape, the backdrop, its close button).
     DialogClosed(u64),
+}
+
+/// Where the keyboard scrolls the message list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    PageUp,
+    PageDown,
+    /// The oldest loaded line (which asks for older history).
+    Top,
+    Bottom,
 }
 
 /// Receives user intent from any view.
