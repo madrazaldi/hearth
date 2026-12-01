@@ -10,6 +10,7 @@
 
 mod geometry;
 pub mod instance;
+pub(crate) mod login;
 mod menus;
 mod notify;
 mod open;

@@ -32,6 +32,8 @@ url = "2"
 # gif and webp: the first frame of an animation is drawn while it is not playing.
 image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
+# The "Open at login" setting: LaunchAgent, Run key or XDG autostart.
+auto-launch = "0.6"
 # On Linux the StatusNotifierItem backend talks D-Bus on its own thread, so the
 # tray needs neither GTK nor an event loop of ours; elsewhere the platform's
 # own loop (the one GPUI runs) drives it.

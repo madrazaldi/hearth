@@ -45,6 +45,8 @@ pub struct Hearth {
     platform: bool,
     last_rev: u64,
     close_to_tray: bool,
+    /// The launch-at-login entry as last set this run; `None` before the settings are first seen.
+    launch_at_login: Option<bool>,
     wake: Option<(i64, Task<()>)>,
     /// Remembers the open buffer between runs.
     remember: Option<PathBuf>,
@@ -174,6 +176,7 @@ impl Hearth {
             platform,
             last_rev: u64::MAX,
             close_to_tray: false,
+            launch_at_login: None,
             wake: None,
             remember,
             notified: VecDeque::new(),
@@ -303,6 +306,22 @@ impl Hearth {
             self.close_to_tray = on;
             if self.platform {
                 crate::platform::set_close_to_tray(cx, on);
+            }
+        }
+        // Mock runs and tests never touch the real login items.
+        if self.platform && matches!(self.backend, Backend::Real(_)) {
+            let wanted = self.app.settings.launch_at_login;
+            let change = crate::platform::login::change(self.launch_at_login, wanted);
+            self.launch_at_login = Some(wanted);
+            if let Some(on) = change {
+                let done = cx.background_spawn(async move { crate::platform::login::set(on) });
+                cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
+                    if let Err(e) = done.await {
+                        log::warn!("{e}");
+                        let _ = this.update(cx, |h, cx| h.act(cx, |app| app.toast_error(e)));
+                    }
+                })
+                .detach();
             }
         }
     }

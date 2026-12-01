@@ -416,6 +416,14 @@ impl SettingsView {
                     Self::setter(&this, |s, v| s.close_to_tray = v),
                     &p,
                 ),
+                switch_row(
+                    "launch-at-login",
+                    "Open at login",
+                    Some("Start Hearth when you log in to this computer."),
+                    s.launch_at_login,
+                    Self::setter(&this, |s, v| s.launch_at_login = v),
+                    &p,
+                ),
                 setting_row(
                     "Mark me away",
                     Some("When Hearth has been in the background this long. You're marked back when you return."),

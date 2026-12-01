@@ -97,6 +97,8 @@ pub struct Settings {
     /// Play animated images without hovering.
     pub autoplay_animations: bool,
     pub close_to_tray: bool,
+    /// Start Hearth when the user logs in.
+    pub launch_at_login: bool,
     /// Check the release feed on launch and every few hours.
     pub check_updates: bool,
     /// Mark away after this many minutes with the window in the background; 0 disables.
@@ -139,6 +141,7 @@ impl Default for Settings {
             inline_images: true,
             autoplay_animations: false,
             close_to_tray: false,
+            launch_at_login: false,
             check_updates: true,
             auto_away_minutes: 0,
             ignores: Vec::new(),
