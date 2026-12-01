@@ -56,6 +56,12 @@ impl Saved {
             return None;
         }
         let b = Bounds::new(point(px(self.x), px(self.y)), size(px(self.width).max(min.width), px(self.height).max(min.height)));
+        // Displays rearranged, or a hand-edited file: never open where nothing can show it.
+        // (Checked as global and as display-relative coordinates, to be safe either way.)
+        let shows = |d: &Bounds<Pixels>| d.intersects(&b) || Bounds::new(point(px(0.), px(0.)), d.size).intersects(&b);
+        if !displays.is_empty() && !displays.iter().any(|(_, d)| shows(d)) {
+            return None;
+        }
         Some((if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }, on))
     }
 }
@@ -133,6 +139,9 @@ mod tests {
         small.width = 300.;
         let (bounds, _) = small.restore(min(), &[screen("A")]).unwrap();
         assert_eq!(bounds.get_bounds().size.width, px(720.), "never below the minimum size");
+        let mut lost = saved(Some("A"), false);
+        lost.x = 1e9;
+        assert_eq!(lost.restore(min(), &[screen("A")]), None, "off every display");
     }
 
     #[test]

@@ -135,7 +135,7 @@ pub fn secret_input(line: &str) -> bool {
     let services =
         |w: &str| matches!(w, "nickserv" | "ns" | "chanserv" | "cs" | "saslserv" | "operserv" | "os" | "x@channels.undernet.org" | "q@cserve.quakenet.org");
     match cmd {
-        "register" | "verify" | "oper" | "pass" | "nickserv" | "ns" | "identify" | "auth" | "authenticate" => true,
+        "register" | "verify" | "oper" | "pass" | "nickserv" | "ns" | "chanserv" | "cs" | "operserv" | "os" | "identify" | "auth" | "authenticate" => true,
         // A services command may carry a password (IDENTIFY, REGISTER, SET PASSWORD, GHOST…).
         "msg" | "query" | "notice" | "privmsg" | "squery" => words.next().is_some_and(services),
         "raw" | "quote" => match words.next() {
@@ -178,6 +178,8 @@ pub struct App {
     pub channel_info_open: bool,
     /// A server for the add-server form to start from (set by an `irc://` link to an unknown host).
     pub server_draft: Option<ServerConfig>,
+    /// `irc://` links for a server whose connection has not been added yet, by server id.
+    pub(crate) pending_urls: Vec<(String, crate::irc_url::IrcUrl)>,
     /// Latched by the first-run flow so it can show connection progress after the first save.
     pub onboarding: bool,
     pub welcome: WelcomeFlow,
@@ -253,6 +255,7 @@ impl App {
             mentions_open: false,
             channel_info_open: false,
             server_draft: None,
+            pending_urls: Vec::new(),
             onboarding: false,
             welcome: WelcomeFlow::default(),
             toasts: Vec::new(),
@@ -716,8 +719,14 @@ impl App {
     }
 
     pub fn mark_unread(&mut self, id: &BufId) {
+        let open = self.active.as_ref() == Some(id);
         if let Some(c) = self.conns.get_mut(&id.conn) {
             crate::unread::mark_unread(c, &id.key);
+            // Held only while it stays open; one marked from the sidebar is read when next opened.
+            if let Some(b) = c.buf_mut(&id.key) {
+                b.hold_unread = open;
+                b.touch();
+            }
         }
     }
 
@@ -1565,6 +1574,9 @@ impl App {
                     c.collapsed = self.settings.collapsed.contains(&c.pref_key());
                     self.conns.insert(conn.clone(), c);
                     self.refresh_names();
+                    if parent.is_none() {
+                        self.open_pending_urls(server, conn);
+                    }
                 }
             }
             IrcEvent::ConnRemoved { conn } => self.remove_conn(conn),

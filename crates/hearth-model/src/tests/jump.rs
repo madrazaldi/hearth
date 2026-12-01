@@ -118,6 +118,22 @@ fn missed_lines_are_paged_until_a_page_comes_back_short() {
 }
 
 #[test]
+fn a_full_page_that_adds_nothing_is_not_asked_for_again() {
+    let mut app = new_app();
+    connect(&mut app, &["draft/chathistory", "server-time"], &[("CHATHISTORY", "2")]);
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    pump(&mut app, |_| Ok(vec![at(10, "before we left", "#a")]));
+    feed(&mut app, &[":me!u@h JOIN #a"]);
+    // Both lines are already there, so the buffer's last line, where the next page would start, stays put.
+    let mut left = 5;
+    let asked = pump(&mut app, |_| {
+        left -= 1;
+        Ok(if left > 0 { vec![at(10, "before we left", "#a"), at(10, "before we left", "#a")] } else { Vec::new() })
+    });
+    assert_eq!(asked, [format!("CHATHISTORY AFTER #a timestamp={} 2", iso(10))]);
+}
+
+#[test]
 fn pages_up_into_a_gap_from_the_present() {
     let mut app = history_app();
     feed(&mut app, &[":me!u@h JOIN #a", &format!("@time={} :bob!b@h PRIVMSG #a :now", iso(1000))]);

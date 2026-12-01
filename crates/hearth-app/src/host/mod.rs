@@ -182,7 +182,8 @@ impl Hearth {
             wake: None,
             remember,
             notified: VecDeque::new(),
-            next_tag: 0,
+            // From the clock, so a notification left over from an earlier run matches nothing in this one.
+            next_tag: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             title: String::new(),
             _on_wake: on_wake,
         };
@@ -335,7 +336,8 @@ impl Hearth {
             let change = crate::platform::login::change(self.launch_at_login, wanted);
             self.launch_at_login = Some(wanted);
             if let Some(on) = change {
-                let done = cx.background_spawn(async move { crate::platform::login::set(on) });
+                crate::platform::login::want(on);
+                let done = cx.background_spawn(async move { crate::platform::login::apply() });
                 cx.spawn(async move |this: WeakEntity<Hearth>, cx| {
                     if let Err(e) = done.await {
                         log::warn!("{e}");

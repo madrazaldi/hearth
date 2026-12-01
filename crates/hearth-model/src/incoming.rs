@@ -219,6 +219,8 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                 }
                 b.clear_members();
                 b.lists.clear();
+                // Modes from before we left may be stale; 324 brings the current set after NAMES.
+                b.reset_modes(Vec::new());
                 b.who_after_names = true;
                 b.touch();
                 if app.pending_active.get(&conn.id) == Some(&conn.fold(chan)) {
@@ -944,7 +946,7 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
             let entry = ListEntry {
                 mask: at(i).to_string(),
                 set_by: at(i + 1).split('!').next().unwrap_or("").to_string(),
-                set_at: at(i + 2).parse::<i64>().unwrap_or(0) * 1000,
+                set_at: at(i + 2).parse::<i64>().ok().and_then(|s| s.checked_mul(1000)).unwrap_or(0),
             };
             conn.buf_mut(&key).unwrap().list_acc.entry(mode).or_default().push(entry);
         }
@@ -1020,7 +1022,11 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
                 b.set_members(acc);
             }
             // One WHO per join, for the details NAMES lacks; a huge channel would flood us.
-            let ask = std::mem::take(&mut b.who_after_names) && b.member_count() <= WHO_MAX_MEMBERS;
+            let joined_now = std::mem::take(&mut b.who_after_names);
+            let ask = joined_now && b.member_count() <= WHO_MAX_MEMBERS;
+            if joined_now {
+                conn.send(format!("MODE {chan}"));
+            }
             if ask {
                 conn.who_pending.insert(conn.fold(&chan));
                 if conn.isupport.contains_key("WHOX") {

@@ -130,6 +130,10 @@ pub enum LineWriter {
 pub async fn connect(ep: &Endpoint) -> Result<(LineReader, LineWriter)> {
     // A certificate that cannot be read is the user's to fix; say so before
     // opening a connection that would only be dropped.
+    // A pin is a promise about who answers; over plaintext nothing could keep it.
+    if !ep.tls && ep.pinned_cert.is_some() {
+        bail!("a pinned certificate needs TLS; turn TLS on for this server or remove the pin");
+    }
     let tls = if ep.tls {
         let identity = match &ep.client_cert {
             Some(path) => Some(load_identity(path)?),
@@ -587,6 +591,14 @@ mod tests {
         let mut got = String::new();
         sock.read_to_string(&mut got).await.unwrap();
         assert_eq!(got, "NICK me\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_pin_without_tls_does_not_connect_in_plaintext() {
+        let (_listener, mut ep) = listen().await;
+        ep.pinned_cert = Some("ab".repeat(32));
+        let err = connect(&ep).await.err().expect("refused");
+        assert!(err.to_string().contains("needs TLS"), "{err}");
     }
 
     #[tokio::test]

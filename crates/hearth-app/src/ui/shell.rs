@@ -71,9 +71,10 @@ struct MemberCache {
     everyone: usize,
 }
 
-/// What surrounds the conversation, as of the model's `chrome_revision`.
+/// What surrounds the conversation, as of the model's `chrome_revision` and the decoded images
+/// (a query's avatar in the sidebar and header arrives without the model changing).
 struct Chrome {
-    rev: u64,
+    rev: (u64, u64),
     sidebar: SidebarView,
     header: Option<HeaderView>,
     notice: Option<(String, bool)>,
@@ -320,9 +321,10 @@ impl ChatWindow {
             self.rebuilds.composer += 1;
             self.composer.update(cx, |comp, cx| comp.set_view(c, window, cx));
         }
-        if !self.chrome.as_ref().is_some_and(|c| c.rev == rev) {
+        let chrome_at = (rev, self.hearth.read(cx).images.ready());
+        if !self.chrome.as_ref().is_some_and(|c| c.rev == chrome_at) {
             let h = self.hearth.read(cx);
-            let chrome = Chrome { rev, sidebar: bind::sidebar(h), header: bind::header(h), notice: bind::connection_notice(h) };
+            let chrome = Chrome { rev: chrome_at, sidebar: bind::sidebar(h), header: bind::header(h), notice: bind::connection_notice(h) };
             self.chrome = Some(chrome);
             self.rebuilds.chrome += 1;
         }

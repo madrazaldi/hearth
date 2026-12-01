@@ -132,6 +132,7 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
             b.pending = None;
         }
         let mut more = false;
+        let last_before = b.last_line().map(|l| l.time);
         match result {
             Ok(Reply::Messages(msgs)) => {
                 apply_history(app, conn, &id.key, &msgs);
@@ -148,7 +149,9 @@ pub(crate) fn history_done(app: &mut App, req: ReqId, id: BufId, mode: HistMode,
                                 b.gaps.sort_by_key(|g| g.after);
                             }
                         }
-                        None => more = true,
+                        // The next page starts from the last line, so only ask if this one moved it
+                        // (a page of ignored senders or reactions adds none, and would come back again).
+                        None => more = b.last_line().map(|l| l.time) > last_before,
                     }
                 }
             }

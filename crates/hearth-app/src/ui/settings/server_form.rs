@@ -280,6 +280,9 @@ impl ServerForm {
             "" => String::new(),
             pin => normalize_fingerprint(pin).ok_or("The pinned certificate is a SHA-256 fingerprint: 64 hex digits.")?,
         };
+        if !c.pinned_cert_sha256.is_empty() && !c.tls {
+            return Err("A pinned certificate needs TLS.");
+        }
         c.fallback_encoding = text(&self.encoding, cx).trim().to_string();
         if Fallback::for_label(&c.fallback_encoding).is_none() {
             return Err("Unknown fallback encoding. Try windows-1252, windows-1251, KOI8-R, ISO-8859-15, Shift_JIS or GBK.");

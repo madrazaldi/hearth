@@ -147,6 +147,7 @@ pub fn init(cx: &mut App, config: Config) {
     // gives these handlers only a moment. `quit` has normally been through here already.
     cx.on_app_quit(|cx| {
         save_window_state(cx);
+        flush_saves(cx);
         let state = cx.global_mut::<State>();
         let hook = (!state.shutdown_done).then(|| state.shutdown.clone());
         state.shutdown_done = true;
@@ -284,11 +285,19 @@ pub fn quit(cx: &mut App) {
     }
     state.quitting = true;
     save_window_state(cx);
+    flush_saves(cx);
     cx.spawn(async move |cx| {
         shutdown_connections(cx).await;
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// Drafts and settings still waiting on a timer, written before the process ends.
+fn flush_saves(cx: &mut App) {
+    if let Some(h) = cx.try_global::<crate::host::HearthHandle>().map(|h| h.0.clone()) {
+        h.update(cx, |h, cx| h.act(cx, |app| app.flush_saves()));
+    }
 }
 
 /// Runs the shutdown hook, bounded even if the engine's runtime is stuck.

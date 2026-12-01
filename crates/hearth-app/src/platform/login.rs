@@ -2,6 +2,24 @@
 //! autostart entry on Linux (through `auto-launch`).
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, MacOSLaunchMode, WindowsEnableMode};
+use std::sync::Mutex;
+
+/// The value last asked for. Jobs run one at a time and each applies this rather than its own,
+/// so a quick on-then-off ends off whichever job finishes last.
+static WANTED: Mutex<Option<bool>> = Mutex::new(None);
+static APPLYING: Mutex<()> = Mutex::new(());
+
+/// Record the value to apply; call on the main thread, in order, before spawning [`apply`].
+pub(crate) fn want(on: bool) {
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+}
+
+/// Bring the system in line with the latest [`want`]. Blocking, so call it off the main thread.
+pub(crate) fn apply() -> Result<(), String> {
+    let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(on) = *WANTED.lock().unwrap_or_else(|e| e.into_inner()) else { return Ok(()) };
+    set(on)
+}
 
 /// What to do when the setting is `wanted` and `applied` is what was last done this run
 /// (`None`: nothing yet). On at launch is applied again, so the entry follows the app if it
@@ -13,8 +31,8 @@ pub(crate) fn change(applied: Option<bool>, wanted: bool) -> Option<bool> {
     }
 }
 
-/// Adds or removes the entry. Blocking (files, the registry), so call it off the main thread.
-pub(crate) fn set(on: bool) -> Result<(), String> {
+/// Adds or removes the entry. Blocking (files, the registry).
+fn set(on: bool) -> Result<(), String> {
     let entry = entry().map_err(|e| format!("Could not set up launching at login: {e}"))?;
     let result = if on {
         entry.enable()

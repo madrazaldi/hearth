@@ -122,6 +122,14 @@ impl App {
         !b.composer.text.trim().is_empty() || (!b.draft_restored && self.settings.drafts.contains_key(&b.pref_key()))
     }
 
+    /// Quitting: write now what the draft and settings timers were still waiting to save.
+    pub fn flush_saves(&mut self) {
+        self.save_drafts();
+        self.env.cancel(&crate::env::Timer::SaveDrafts);
+        self.env.cancel(&crate::env::Timer::SaveSettings);
+        self.env.emit(crate::effect::Effect::SaveSettings { settings: self.settings.clone() });
+    }
+
     /// Write the composers' text into the settings, for the next launch.
     pub(crate) fn save_drafts(&mut self) {
         let mut drafts = self.settings.drafts.clone();
@@ -131,7 +139,8 @@ impl App {
                 if !b.draft_restored && b.composer.text.is_empty() {
                     continue;
                 }
-                if b.composer.text.trim().is_empty() {
+                // A half-typed /msg NickServ IDENTIFY must not land in the config file.
+                if b.composer.text.trim().is_empty() || crate::state::secret_input(&b.composer.text) {
                     drafts.remove(&b.pref_key());
                 } else {
                     drafts.insert(b.pref_key(), b.composer.text.clone());

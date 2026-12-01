@@ -85,7 +85,8 @@ fn percent_decode(s: &str) -> Option<String> {
 impl App {
     /// The saved server a link points at: same host, and same port when it names one.
     pub fn server_for_url(&self, url: &IrcUrl) -> Option<&ServerConfig> {
-        let matches = |s: &&ServerConfig| s.host.eq_ignore_ascii_case(&url.host) && url.port.is_none_or(|p| p == s.port);
+        // An ircs: link never settles for a plaintext connection.
+        let matches = |s: &&ServerConfig| s.host.eq_ignore_ascii_case(&url.host) && url.port.is_none_or(|p| p == s.port) && (s.tls || !url.tls);
         // Prefer the server that also agrees on TLS, then any on that host.
         self.servers.iter().filter(matches).max_by_key(|s| s.tls == url.tls)
     }
@@ -101,12 +102,33 @@ impl App {
         // The network's own connection, not one of a bouncer's children.
         let conn_id = self.conns.values().find(|c| c.server_id == server.id && c.netid.is_none()).map(|c| (c.id.clone(), c.status));
         let Some((conn_id, status)) = conn_id else {
+            // Its connection does not exist until the engine adds it; the link waits for that.
+            self.pending_urls.push((server.id.clone(), url));
             self.env.emit(crate::effect::Effect::Connect { server: server.id.clone() });
             return true;
         };
+        self.open_url_on(&conn_id, status, &url);
+        if status == ConnStatus::Disconnected {
+            self.env.emit(crate::effect::Effect::Connect { server: server.id });
+        }
+        self.env.touch();
+        true
+    }
+
+    /// Links that were waiting for this server's connection.
+    pub(crate) fn open_pending_urls(&mut self, server: &str, conn_id: &str) {
+        let (ready, rest) = std::mem::take(&mut self.pending_urls).into_iter().partition::<Vec<_>, _>(|(s, _)| s == server);
+        self.pending_urls = rest;
+        let Some(status) = self.conns.get(conn_id).map(|c| c.status) else { return };
+        for (_, url) in ready {
+            self.open_url_on(conn_id, status, &url);
+        }
+    }
+
+    fn open_url_on(&mut self, conn_id: &str, status: ConnStatus, url: &IrcUrl) {
         let connected = status == ConnStatus::Connected;
         let key = url.key.clone();
-        self.with_conn(&conn_id, |app, conn| {
+        self.with_conn(conn_id, |app, conn| {
             match &url.target {
                 Some(nick) if url.is_nick => {
                     app.query_in(conn, nick);
@@ -123,11 +145,6 @@ impl App {
                 None => app.open_in(conn, ""),
             }
         });
-        if status == ConnStatus::Disconnected {
-            self.env.emit(crate::effect::Effect::Connect { server: server.id });
-        }
-        self.env.touch();
-        true
     }
 
     /// A new server for the link, with the nick and name from the first saved server.
@@ -241,6 +258,24 @@ mod app_tests {
         assert!(effects.iter().any(|e| matches!(e, Effect::Connect { server } if server == CONN)), "{effects:?}");
         assert!(buf(&app, "#rust").want_joined);
         assert_eq!(app.active_key().as_deref(), Some("c||#rust"));
+    }
+
+    #[test]
+    fn a_link_to_a_server_not_connected_yet_joins_once_its_connection_exists() {
+        let mut app = new_app();
+        app.servers.push(ServerConfig { id: CONN.into(), host: "irc.example.org".into(), port: 6697, tls: true, nick: "me".into(), ..Default::default() });
+        assert!(app.open_irc_url("ircs://irc.example.org/rust"));
+        assert!(effects(&mut app).iter().any(|e| matches!(e, Effect::Connect { server } if server == CONN)));
+        app.handle_events(&[crate::types::IrcEvent::ConnAdded { conn: CONN.into(), server: CONN.into(), parent: None, netid: None }]);
+        assert!(buf(&app, "#rust").want_joined);
+    }
+
+    #[test]
+    fn an_ircs_link_does_not_use_a_plaintext_server() {
+        let mut app = new_app();
+        app.servers.push(ServerConfig { id: CONN.into(), host: "irc.example.org".into(), port: 6667, tls: false, nick: "me".into(), ..Default::default() });
+        assert!(app.open_irc_url("ircs://irc.example.org/rust"));
+        assert!(app.server_draft.as_ref().is_some_and(|d| d.tls), "set up a TLS server instead");
     }
 
     #[test]

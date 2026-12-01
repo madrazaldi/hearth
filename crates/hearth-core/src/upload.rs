@@ -63,11 +63,15 @@ fn within(name: &str, len: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// Whether the upload endpoint is on the machine the IRC connection goes to.
+/// Whether the upload endpoint is on the machine the IRC connection goes to. Only for a host
+/// no one else's DNS can answer for (an address, or a LAN-only name): a public name could be
+/// re-pointed at the user's network between the IRC connection and the upload.
 fn is_irc_host(endpoint: &reqwest::Url, server: &ServerConfig) -> bool {
     let tidy = |h: &str| h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
     let irc = tidy(&server.host);
-    !irc.is_empty() && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
+    let local_name =
+        irc.parse::<std::net::IpAddr>().is_ok() || !irc.contains('.') || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|t| irc.ends_with(t));
+    !irc.is_empty() && local_name && endpoint.host_str().is_some_and(|h| tidy(h) == irc)
 }
 
 pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_type: &str, body: impl Into<Payload>) -> Result<String> {
@@ -87,7 +91,13 @@ pub async fn upload(server: &ServerConfig, url: &str, filename: &str, content_ty
         "http" => return Err(anyhow!("the server's upload address is not encrypted, so your password was not sent to it")),
         other => return Err(anyhow!("the server's upload address uses {other}, which is not supported")),
     }
+    // The upload would leave from this machine's own address, which is what the proxy hides.
+    if !server.proxy.is_none() {
+        return Err(anyhow!("uploads do not go through this server's proxy yet, so nothing was sent"));
+    }
     let mut client = reqwest::Client::builder()
+        // A proxy from the environment would resolve the address itself, past the check below.
+        .no_proxy()
         .danger_accept_invalid_certs(server.accept_invalid_certs)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -234,6 +244,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_behind_a_proxy_does_not_upload_around_it() {
+        let (url, seen) = host(CREATED).await;
+        let mut s = cfg();
+        s.proxy.kind = crate::config::ProxyKind::Socks5;
+        let err = upload(&s, &url, "a.txt", "", b"hi".to_vec()).await.unwrap_err();
+        assert!(err.to_string().contains("proxy"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_endpoint_on_a_private_address_is_refused_unless_it_is_the_irc_server_itself() {
         let (url, seen) = host(CREATED).await;
         let elsewhere = ServerConfig { host: "irc.example".into(), sasl_password: "pw".into(), ..cfg() };
@@ -256,6 +276,10 @@ mod tests {
         assert!(is_irc_host(&at("http://[fd00::1]/up"), &named("fd00::1")));
         assert!(!is_irc_host(&at("http://files.lan/up"), &named("bouncer.lan")));
         assert!(!is_irc_host(&at("http://10.0.0.1/up"), &named("")));
+        // A public name could be answered with a LAN address by whoever runs its DNS.
+        assert!(!is_irc_host(&at("http://irc.example.com:6379/up"), &named("irc.example.com")));
+        assert!(is_irc_host(&at("http://bouncer/up"), &named("bouncer")));
+        assert!(is_irc_host(&at("http://10.0.0.5/up"), &named("10.0.0.5")));
     }
 
     #[tokio::test]

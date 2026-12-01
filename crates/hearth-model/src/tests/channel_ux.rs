@@ -45,6 +45,16 @@ fn mode_changes_keep_the_channel_modes_in_sync() {
 }
 
 #[test]
+fn joining_asks_for_the_modes_and_a_rejoin_forgets_the_old_ones() {
+    let mut app = setup(&[], &[]);
+    join_with(&mut app, "#a", "@me");
+    assert!(sent(&mut app).contains(&"MODE #a".to_string()));
+    feed(&mut app, &[":srv 324 me #a +im"]);
+    feed(&mut app, &[":me!u@h PART #a", ":me!u@h JOIN #a"]);
+    assert_eq!(buf(&app, "#a").modes, "", "nothing until the new 324");
+}
+
+#[test]
 fn a_hidden_key_keeps_the_one_we_know() {
     let mut app = setup(&[], &[]);
     join_with(&mut app, "#a", "@me");
@@ -117,6 +127,27 @@ fn kickban_bans_by_host_when_known_then_kicks() {
     assert_eq!(sent(&mut app), ["MODE #a +b *!*@ann.example", "KICK #a ann :spam"]);
     assert!(app.run_input(&id, "/kickban zed", None));
     assert_eq!(sent(&mut app), ["MODE #a +b zed!*@*", "KICK #a zed"]);
+    assert!(app.run_input(&id, "/kickban *!*@evil.example", None));
+    assert_eq!(sent(&mut app), ["MODE #a +b *!*@evil.example"], "a mask is banned, not kicked");
+}
+
+#[test]
+fn a_buffer_marked_unread_from_elsewhere_is_read_once_opened() {
+    let mut app = setup(&[], &[]);
+    for c in ["#a", "#b"] {
+        join_with(&mut app, c, "@me ann");
+    }
+    app.set_now(1_000_000);
+    chat(&mut app, "#b", 2);
+    let (a, b) = (id_of(&app, "#a"), id_of(&app, "#b"));
+    app.open(&b);
+    app.mark_seen(&b);
+    app.open(&a);
+    app.mark_unread(&b);
+    assert_eq!(app.summary(&b).unread, 1);
+    app.open(&b);
+    app.mark_seen(&b);
+    assert_eq!(app.summary(&b).unread, 0);
 }
 
 #[test]
@@ -376,6 +407,30 @@ fn drafts_stay_per_buffer_flag_the_sidebar_and_come_back_after_a_restart() {
     assert!(again.composer_submit(&a));
     advance(&mut again, 1500);
     assert!(again.settings.drafts.is_empty());
+}
+
+#[test]
+fn quitting_saves_a_draft_its_timer_had_not_saved_yet() {
+    let (mut app, id) = chan_app(&[]);
+    effects(&mut app);
+    app.composer_set_text(&id, "just typed");
+    app.flush_saves();
+    let saved = effects(&mut app).into_iter().find_map(|e| match e {
+        crate::Effect::SaveSettings { settings } => Some(settings),
+        _ => None,
+    });
+    assert_eq!(saved.expect("saved now").drafts.values().collect::<Vec<_>>(), ["just typed"]);
+}
+
+#[test]
+fn a_draft_holding_a_password_is_never_saved() {
+    let (mut app, id) = chan_app(&[]);
+    app.composer_set_text(&id, "hello");
+    advance(&mut app, 1500);
+    assert_eq!(app.settings.drafts.values().collect::<Vec<_>>(), ["hello"]);
+    app.composer_set_text(&id, "/msg NickServ identify hunter2");
+    advance(&mut app, 1500);
+    assert!(app.settings.drafts.is_empty(), "{:?}", app.settings.drafts);
 }
 
 // ── Composer ──────────────────────────────────────────────────

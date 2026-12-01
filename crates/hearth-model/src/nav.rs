@@ -85,7 +85,8 @@ impl App {
         let target = list[i].clone();
         self.open_quietly(&target);
         // As if only the last buffer of the walk was opened.
-        if let Some(prev) = list.first().filter(|p| **p != target) {
+        // One step per walk: later taps would push the same origin again.
+        if let Some(prev) = list.first().filter(|p| **p != target && self.nav.back.last() != Some(*p)) {
             self.nav.back.push(prev.clone());
             self.nav.forward.clear();
         }

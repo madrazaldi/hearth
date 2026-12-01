@@ -292,14 +292,18 @@ fn run_command(name: &str, ctx: &mut Ctx) -> Run {
             let chan = ctx.chan_of(None)?;
             // Ban the host when we know it, so a nick change doesn't get them back in.
             let host = ctx.conn.buf(ctx.key).and_then(|b| b.member(&a0)).and_then(|m| m.host.clone());
-            let mask = match host {
-                _ if a0.contains('!') || a0.contains('@') => a0.clone(),
+            let is_mask = a0.contains(['!', '@', '*']);
+            let mask = match host.filter(|h| !h.is_empty()) {
+                _ if is_mask => a0.clone(),
                 Some(h) => format!("*!*@{h}"),
                 None => format!("{a0}!*@*"),
             };
             let reason = ctx.args[1..].join(" ");
             ctx.conn.send(format!("MODE {chan} +b {mask}"));
-            ctx.conn.send(format!("KICK {chan} {a0}{}", if reason.is_empty() { String::new() } else { format!(" :{reason}") }));
+            // A mask names no one to kick; the server would only answer "no such nick".
+            if !is_mask {
+                ctx.conn.send(format!("KICK {chan} {a0}{}", if reason.is_empty() { String::new() } else { format!(" :{reason}") }));
+            }
         }
         "banlist" => {
             let chan = ctx.chan_of(Some(a0.as_str()).filter(|a| !a.is_empty()))?;
