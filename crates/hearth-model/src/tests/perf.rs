@@ -4,7 +4,7 @@
 use crate::buffer::{collate, MAX_LINES, TRIM_TO};
 use crate::irc::iso_time;
 use crate::testing::*;
-use crate::types::{ConnStatus, IrcEvent, Line, LineType, ServerConfig};
+use crate::types::{ConnStatus, IrcEvent, IrcMessage, Line, LineType, SearchHit, ServerConfig, Source};
 use crate::App;
 
 fn nick(i: usize) -> String {
@@ -37,6 +37,13 @@ fn big(members: usize, lines: usize) -> App {
     app.open(&id_of(&app, "#big"));
     sent(&mut app);
     app
+}
+
+fn hit(i: usize) -> SearchHit {
+    let mut msg = IrcMessage::new("PRIVMSG", &["#big", &format!("the deploy failed again, attempt {i}, see the deploy log")]);
+    msg.source = Some(Source { nick: "ann".into(), user: Some("a".into()), host: Some("h".into()) });
+    msg.tags.insert("time".into(), iso_time(NOW - i as i64 * 1000));
+    SearchHit { network: CONN.into(), target: "#big".into(), msg }
 }
 
 // ── Revisions ─────────────────────────────────────────────────
@@ -218,4 +225,46 @@ fn the_msgid_index_follows_the_trim_at_the_line_cap() {
         assert_eq!(b.find_msgid(&format!("m{i}")).map(|l| l.id), Some(i as u64 + 1), "m{i}");
     }
     assert_eq!(b.msgid_index_builds(), builds, "and trimming did not rebuild it");
+}
+
+// ── Search ────────────────────────────────────────────────────
+
+#[test]
+fn the_search_marker_is_compiled_once_per_query() {
+    let mut app = big(3, 3);
+    app.search_open();
+    app.search_set_query("deploy log from:ann");
+    let hits: Vec<SearchHit> = (0..30).map(hit).collect();
+    for _ in 0..3 {
+        for h in &hits {
+            let v = app.search_hit_view(h);
+            assert_eq!(v.parts.iter().filter(|(_, on)| *on).map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["deploy", "deploy", "log"]);
+        }
+    }
+    assert_eq!(app.search_panel().marker_builds(), 1, "90 rows, one pattern");
+    app.search_set_query("attempt");
+    assert_eq!(
+        app.search_hit_view(&hits[4]).parts,
+        [("the deploy failed again, ".into(), false), ("attempt".into(), true), (" 4, see the deploy log".into(), false)]
+    );
+    assert_eq!(app.search_panel().marker_builds(), 2);
+    app.search_set_query("from:ann");
+    assert_eq!(app.search_hit_view(&hits[0]).parts.len(), 1, "a query of filters marks nothing");
+}
+
+#[test]
+fn search_suggestions_list_each_name_once_recent_speakers_first() {
+    let mut app = big(40, 0);
+    feed(&mut app, &[":user_1!u@h PRIVMSG #big :one", ":User0!u@h PRIVMSG #big :two", ":USER_1!u@h PRIVMSG #big :three", ":user_4!u@h PRIVMSG me :psst"]);
+    app.search_open();
+    app.search_set_query("x from:user");
+    let got = app.search_suggestions();
+    assert_eq!(&got[..2], ["USER_1", "User0"], "the latest speakers lead, once each whatever their case");
+    assert_eq!(got.len(), 8);
+    let mut unique: Vec<String> = got.iter().map(|n| n.to_ascii_lowercase()).collect();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 8);
+    app.search_set_query("x from:user_4");
+    assert!(app.search_suggestions().is_empty(), "nothing to offer once the only match is typed out");
 }
