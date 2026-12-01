@@ -20,6 +20,11 @@ actions!(
         PrevUnread,
         NextUnread,
         CloseBuffer,
+        RecentNext,
+        RecentPrev,
+        GoBack,
+        GoForward,
+        ToggleSidebar,
         GoTo1,
         GoTo2,
         GoTo3,
@@ -76,7 +81,10 @@ fn on<A: Action>(cx: &mut App, f: impl Fn(&mut ChatWindow, &mut Window, &mut Con
 /// platform layer); Windows and Linux have no such key, so Ctrl+W closes the buffer.
 pub fn init(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([k("ctrl-w", CloseBuffer)]);
+    cx.bind_keys([k("ctrl-w", CloseBuffer), k("alt-left", GoBack), k("alt-right", GoForward)]);
+    // Option+arrows move by word on macOS, so back and forward are Cmd+[ and Cmd+] there.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([k("cmd-[", GoBack), k("cmd-]", GoForward)]);
     cx.bind_keys([
         k(m!("-k"), ToggleSwitcher),
         k(m!("-shift-f"), ToggleSearch),
@@ -84,6 +92,10 @@ pub fn init(cx: &mut App) {
         k(m!("-/"), ToggleShortcuts),
         k(m!("-,"), OpenSettingsPanel),
         k(m!("-shift-m"), ToggleMemberList),
+        k(m!("-shift-d"), ToggleSidebar),
+        k(m!("-shift-w"), CloseBuffer),
+        k("ctrl-tab", RecentNext),
+        k("ctrl-shift-tab", RecentPrev),
         k("alt-up", PrevBuffer),
         k("alt-down", NextBuffer),
         k("alt-shift-up", PrevUnread),
@@ -109,6 +121,11 @@ pub fn init(cx: &mut App) {
     on::<PrevUnread>(cx, |s, w, cx| s.step_buffer(-1, true, w, cx));
     on::<NextUnread>(cx, |s, w, cx| s.step_buffer(1, true, w, cx));
     on::<CloseBuffer>(cx, ChatWindow::close_current);
+    on::<RecentNext>(cx, |s, w, cx| s.navigate(w, cx, |app| app.cycle_recent(1)));
+    on::<RecentPrev>(cx, |s, w, cx| s.navigate(w, cx, |app| app.cycle_recent(-1)));
+    on::<GoBack>(cx, |s, w, cx| s.navigate(w, cx, |app| app.go_back()));
+    on::<GoForward>(cx, |s, w, cx| s.navigate(w, cx, |app| app.go_forward()));
+    on::<ToggleSidebar>(cx, ChatWindow::toggle_sidebar);
     on::<GoTo1>(cx, |s, w, cx| s.go_nth(1, w, cx));
     on::<GoTo2>(cx, |s, w, cx| s.go_nth(2, w, cx));
     on::<GoTo3>(cx, |s, w, cx| s.go_nth(3, w, cx));

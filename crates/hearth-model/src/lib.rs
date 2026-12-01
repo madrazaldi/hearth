@@ -32,6 +32,7 @@ pub mod media;
 pub mod mock;
 pub mod monitor;
 pub mod multiline;
+pub mod nav;
 pub mod nickcolor;
 pub mod notify;
 pub mod onboarding;

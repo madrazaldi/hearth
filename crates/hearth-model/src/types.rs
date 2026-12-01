@@ -84,6 +84,7 @@ pub struct Settings {
     pub send_typing: bool,
     pub show_typing: bool,
     pub sidebar_width: u32,
+    pub show_sidebar: bool,
     /// Keep a local copy of messages (offline scrollback and search).
     pub store_logs: bool,
     /// Delete saved messages older than this many days; 0 keeps everything.
@@ -132,6 +133,7 @@ impl Default for Settings {
             send_typing: true,
             show_typing: true,
             sidebar_width: 248,
+            show_sidebar: true,
             store_logs: true,
             log_retention_days: 0,
             link_previews: false,

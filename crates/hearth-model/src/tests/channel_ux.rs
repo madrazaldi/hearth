@@ -188,3 +188,75 @@ fn without_whox_a_plain_who_and_none_for_a_huge_channel() {
     feed(&mut app, &[":srv 352 me #big u1 h srv u1 H :0 U", ":srv 315 me #big :End of WHO list"]);
     assert!(buf(&app, "#a").lines().iter().chain(app.conn(CONN).unwrap().server.lines()).any(|l| l.text.contains("End of WHO list")));
 }
+
+// ── Navigation ────────────────────────────────────────────────
+
+fn three_channels() -> App {
+    let mut app = setup(&[], &[]);
+    for c in ["#a", "#b", "#c"] {
+        join_with(&mut app, c, "@me");
+    }
+    app.set_now(1_000_000);
+    for c in ["#a", "#b", "#c"] {
+        let id = id_of(&app, c);
+        app.open(&id);
+    }
+    app
+}
+
+fn active_name(app: &App) -> String {
+    app.active().unwrap().key.clone()
+}
+
+#[test]
+fn ctrl_tab_walks_buffers_by_recent_use() {
+    let mut app = three_channels();
+    assert_eq!(active_name(&app), "#c");
+    app.cycle_recent(1);
+    assert_eq!(active_name(&app), "#b");
+    // Held Ctrl, tapped again: further back in the same order.
+    app.cycle_recent(1);
+    assert_eq!(active_name(&app), "#a");
+    app.cycle_recent(-1);
+    assert_eq!(active_name(&app), "#b");
+    // A fresh press later starts over from the new order: #b was used last, then #c.
+    advance(&mut app, 5_000);
+    app.cycle_recent(1);
+    assert_eq!(active_name(&app), "#c");
+    advance(&mut app, 5_000);
+    app.cycle_recent(1);
+    assert_eq!(active_name(&app), "#b");
+}
+
+#[test]
+fn back_and_forward_retrace_opened_buffers() {
+    let mut app = three_channels();
+    assert!(!app.can_go_forward());
+    app.go_back();
+    assert_eq!(active_name(&app), "#b");
+    app.go_back();
+    assert_eq!(active_name(&app), "#a");
+    app.go_forward();
+    assert_eq!(active_name(&app), "#b");
+    // Opening something new drops the forward history.
+    let a = id_of(&app, "#a");
+    app.open(&a);
+    assert!(!app.can_go_forward());
+    // Closed buffers are skipped.
+    let b = id_of(&app, "#b");
+    app.close_buffer(&b);
+    let a = id_of(&app, "#a");
+    app.open(&a);
+    app.go_back();
+    assert_ne!(active_name(&app), "#b");
+}
+
+#[test]
+fn the_sidebar_toggle_is_a_saved_setting() {
+    let mut app = setup(&[], &[]);
+    assert!(app.settings.show_sidebar);
+    app.toggle_sidebar();
+    assert!(!app.settings.show_sidebar);
+    advance(&mut app, 400);
+    assert!(effects(&mut app).iter().any(|e| matches!(e, crate::Effect::SaveSettings { .. })));
+}

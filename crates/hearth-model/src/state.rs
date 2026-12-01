@@ -188,6 +188,7 @@ pub struct App {
     pub(crate) browser_cache: crate::panels::BrowserCache,
     /// The line to flash after a jump (its id).
     pub(crate) flash: Option<u64>,
+    pub(crate) nav: crate::nav::Nav,
     previews: HashSet<String>,
     preview_cache: ByteLru<Option<Arc<Preview>>>,
     avatars: HashSet<String>,
@@ -249,6 +250,7 @@ impl App {
             timeline_cache: std::cell::RefCell::new(HashMap::new()),
             browser_cache: Default::default(),
             flash: None,
+            nav: Default::default(),
             previews: HashSet::new(),
             preview_cache: ByteLru::new(500, 48 * 1024 * 1024),
             avatars: HashSet::new(),
@@ -634,7 +636,8 @@ impl App {
                 b.touch();
             }
         }
-        self.active = Some(id);
+        let prev = self.active.replace(id.clone());
+        self.nav.opened(prev, &id);
         let b = conn.buf_mut(key).unwrap();
         b.divider = if b.unread() > 0 { b.read_marker } else { 0 };
         b.touch();
@@ -719,6 +722,7 @@ impl App {
             *k = new.to_string();
         }
         self.timeline_cache.borrow_mut().remove(&BufId::new(conn_id, old));
+        self.nav.rekey(conn_id, old, new);
         for p in self.pending.values_mut() {
             match p {
                 Pending::History { buf, .. } | Pending::Around { buf, .. } | Pending::Gap { buf, .. } | Pending::Upload { buf } if same(buf) => to(buf),

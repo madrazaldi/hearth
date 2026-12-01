@@ -482,6 +482,10 @@ impl App {
     pub fn toggle_members(&mut self) {
         self.update_settings(|s| s.show_members = !s.show_members);
     }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.update_settings(|s| s.show_sidebar = !s.show_sidebar);
+    }
 }
 
 // ── Member list ───────────────────────────────────────────────

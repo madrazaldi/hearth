@@ -114,9 +114,24 @@ fn the_switcher_opens_from_the_composer() {
 #[test]
 fn only_windows_and_linux_close_a_buffer_with_the_primary_w() {
     let (cx, _, _) = open();
-    let bound = cx.update(|app| app.key_bindings().borrow().bindings().any(|b| b.action().name().ends_with("CloseBuffer")));
-    // macOS keeps Cmd+W for the window menu's Close.
-    assert_eq!(bound, !cfg!(target_os = "macos"));
+    let keys: Vec<String> = cx.update(|app| {
+        let bindings = app.key_bindings();
+        let bindings = bindings.borrow();
+        bindings
+            .bindings()
+            .filter(|b| b.action().name().ends_with("CloseBuffer"))
+            .flat_map(|b| {
+                b.keystrokes().iter().map(|k| {
+                    let (m, key) = (&k.inner().modifiers, &k.inner().key);
+                    [(m.platform, "cmd-"), (m.control, "ctrl-"), (m.alt, "alt-"), (m.shift, "shift-")].iter().filter(|x| x.0).map(|x| x.1).collect::<String>()
+                        + key
+                })
+            })
+            .collect()
+    });
+    // macOS keeps Cmd+W for the window menu's Close, and closes buffers with Cmd+Shift+W.
+    assert_eq!(keys.iter().any(|k| k == &primary("w")), !cfg!(target_os = "macos"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == &primary("shift-w")), "{keys:?}");
 }
 
 fn primary(key: &str) -> String {
@@ -568,4 +583,32 @@ fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     draw(&mut cx, window);
     let after = cx.update_window(window, |_, w, cx| TextSelection::selected_text(w, cx)).unwrap();
     assert_eq!(after, "", "a click clears the selection without starting one");
+}
+
+fn active(cx: &TestAppContext) -> Option<BufId> {
+    cx.update(|app| host(app).app.active().cloned())
+}
+
+#[test]
+fn ctrl_tab_back_and_the_sidebar_toggle_reach_the_model_from_the_composer() {
+    let (mut cx, window, first, _) = open_with(MockOptions::default());
+    cx.simulate_keystrokes(window, "alt-down");
+    advance(&mut cx, window, 100);
+    let second = active(&cx).unwrap();
+    assert_ne!(second, first);
+
+    cx.simulate_keystrokes(window, "ctrl-tab");
+    advance(&mut cx, window, 100);
+    assert_eq!(active(&cx), Some(first.clone()), "Ctrl+Tab goes to the buffer used before");
+
+    let back = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
+    cx.simulate_keystrokes(window, back);
+    advance(&mut cx, window, 100);
+    assert_eq!(active(&cx), Some(second));
+
+    let shown = |cx: &TestAppContext| cx.update(|app| host(app).app.settings.show_sidebar);
+    assert!(shown(&cx));
+    cx.simulate_keystrokes(window, &primary("shift-d"));
+    advance(&mut cx, window, 100);
+    assert!(!shown(&cx));
 }
