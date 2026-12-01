@@ -21,6 +21,19 @@ pub struct ChannelList {
     pub items: Vec<ChannelInfo>,
     /// When the list was started or finished (ms).
     pub at: i64,
+    /// Differs for every list made, so a view built from one knows when it is stale.
+    stamp: u64,
+}
+
+impl ChannelList {
+    pub fn new(loading: bool, items: Vec<ChannelInfo>, at: i64) -> ChannelList {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        ChannelList { loading, items, at, stamp: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
 }
 
 /// What someone has published about themselves with draft/metadata-2.
@@ -87,6 +100,7 @@ pub struct Conn {
     name: String,
     prefix: PrefixMap,
     fold: Fold,
+    roster_rev: u64,
 }
 
 impl Conn {
@@ -130,6 +144,7 @@ impl Conn {
             name: id.into(),
             prefix: PrefixMap::default(),
             fold,
+            roster_rev: 0,
         }
     }
 
@@ -163,6 +178,17 @@ impl Conn {
         for b in self.buffers.values_mut() {
             b.set_fold(fold);
         }
+        self.touch_roster();
+    }
+
+    /// Bumps when what a member list shows besides the members changes: the
+    /// server's prefixes, or anyone's display name.
+    pub fn roster_rev(&self) -> u64 {
+        self.roster_rev
+    }
+
+    pub(crate) fn touch_roster(&mut self) {
+        self.roster_rev += 1;
         self.env.touch();
     }
 
@@ -398,7 +424,7 @@ impl Conn {
         } else {
             self.metadata.insert(k, next);
         }
-        self.env.touch();
+        self.touch_roster();
     }
 
     /// Whether a buffer key is still bound (used to validate remembered labels).

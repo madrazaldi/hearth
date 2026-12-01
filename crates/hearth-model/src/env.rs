@@ -26,6 +26,7 @@ struct Inner {
     manual: AtomicBool,
     now: AtomicI64,
     rev: AtomicU64,
+    chrome: AtomicU64,
     seq: AtomicU64,
     effects: Mutex<Vec<Effect>>,
     timers: Mutex<Vec<(i64, Timer)>>,
@@ -46,6 +47,7 @@ impl Env {
             manual: AtomicBool::new(false),
             now: AtomicI64::new(0),
             rev: AtomicU64::new(1),
+            chrome: AtomicU64::new(1),
             seq: AtomicU64::new(0),
             effects: Mutex::new(Vec::new()),
             timers: Mutex::new(Vec::new()),
@@ -83,6 +85,17 @@ impl Env {
     /// Marks the state as changed, so the UI knows to redraw.
     pub fn touch(&self) {
         self.0.rev.fetch_add(1, Ordering::Relaxed);
+        self.0.chrome.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks a change to a draft alone (typing, moving the caret): only the composer shows it.
+    pub fn touch_draft(&self) {
+        self.0.rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Like [`Env::revision`], but still while only a draft changes.
+    pub fn chrome_revision(&self) -> u64 {
+        self.0.chrome.load(Ordering::Relaxed)
     }
 
     pub fn revision(&self) -> u64 {

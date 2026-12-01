@@ -8,4 +8,5 @@ mod incoming;
 mod ircv3;
 mod jump;
 mod modules;
+mod perf;
 mod state;

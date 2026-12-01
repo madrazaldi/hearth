@@ -415,6 +415,123 @@ fn stress_frames_stay_cheap() {
 }
 
 #[test]
+fn typing_rebuilds_the_composer_and_nothing_else() {
+    let (mut cx, window, id, chat) = open_with(MockOptions::default());
+    let rebuilds = |cx: &TestAppContext| cx.update(|app| chat.read(app).rebuilds());
+    // The first key also tells the channel we are typing, which goes out over the connection.
+    cx.simulate_input(window, "h");
+    advance(&mut cx, window, 100);
+    let before = rebuilds(&cx);
+    assert!(before.chrome > 0 && before.messages > 0 && before.members > 0, "everything was built once: {before:?}");
+
+    for key in "ello there".chars() {
+        cx.simulate_input(window, &key.to_string());
+        draw(&mut cx, window);
+    }
+    cx.simulate_keystrokes(window, "left left");
+    draw(&mut cx, window);
+    assert_eq!(draft(&cx, &id), "hello there");
+    let typed = rebuilds(&cx);
+    assert!(typed.composer >= before.composer + 10, "the composer follows every key: {typed:?}");
+    assert_eq!(
+        (typed.chrome, typed.messages, typed.members),
+        (before.chrome, before.messages, before.members),
+        "the rest of the window has nothing new to show"
+    );
+
+    // A line arriving is for the sidebar and the messages, not the member list.
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |app| app.say(&id, hearth_model::types::LineType::Info, "a note"))));
+    draw(&mut cx, window);
+    let said = rebuilds(&cx);
+    assert!(said.chrome > typed.chrome && said.messages > typed.messages, "{said:?}");
+    assert_eq!(said.members, typed.members);
+    assert_eq!(draft(&cx, &id), "hello there", "and the draft is as it was");
+}
+
+#[test]
+fn the_member_list_follows_the_find_text_not_the_fields_cursor() {
+    use hearth_model::mock::Stress;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    // `#stress` has enough members for the find field to show.
+    let (mut cx, window, _, chat) = open_with(MockOptions { stress: Stress::On, ..MockOptions::default() });
+    let field = cx.update(|app| chat.read(app).member_filter());
+    let notified = Rc::new(Cell::new(0));
+    let _watch = cx.update(|app| {
+        let n = notified.clone();
+        app.observe(&chat, move |_, _| n.set(n.get() + 1))
+    });
+    cx.update_window(window, |_, window, cx| field.update(cx, |s, cx| s.focus(window, cx))).unwrap();
+    cx.run_until_parked();
+    draw(&mut cx, window);
+    let (quiet, built) = (notified.get(), cx.update(|app| chat.read(app).rebuilds().members));
+
+    // What the field does for each blink of its cursor.
+    for _ in 0..5 {
+        cx.update(|app| field.update(app, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        draw(&mut cx, window);
+    }
+    assert_eq!(notified.get(), quiet, "a blink is not news for the window");
+
+    cx.simulate_input(window, "zz");
+    cx.run_until_parked();
+    draw(&mut cx, window);
+    assert_eq!(cx.update(|app| field.read(app).value().to_string()), "zz");
+    assert!(notified.get() > quiet, "new find text is");
+    assert_eq!(cx.update(|app| chat.read(app).rebuilds().members), built + 2, "and the rows were narrowed for each key");
+}
+
+#[test]
+fn the_channel_browsers_sort_buttons_reverse_on_a_second_click() {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use hearth_model::mock::View;
+    use hearth_model::panels::ChannelSort;
+    let (mut cx, window, _, _) = open_with(MockOptions { view: Some(View::Channels), ..MockOptions::default() });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(window, &cx);
+    let mut click = |cx: &mut TestAppContext, x: f32| {
+        let position = point(px(x), px(164.));
+        vcx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+        vcx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1 });
+        advance(cx, window, 100);
+    };
+    let state = |cx: &TestAppContext| {
+        cx.update(|app| {
+            let a = &host(app).app;
+            let first = a.browser_view().and_then(|v| v.items.first().map(|c| c.name.clone())).unwrap_or_default();
+            (a.browser.sort, a.browser.descending, first)
+        })
+    };
+    // The buttons sit right of the filter field: "Most users", then "Name".
+    let (users, name) = (856., 929.);
+    assert_eq!(state(&cx), (ChannelSort::Users, true, "#libera".into()));
+    click(&mut cx, users);
+    assert_eq!(state(&cx), (ChannelSort::Users, false, "#hearth".into()), "the button already chosen turns the order round");
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, false, "#hearth".into()));
+    click(&mut cx, name);
+    assert_eq!(state(&cx), (ChannelSort::Name, true, "#rust".into()));
+}
+
+/// Typing in `#stress` (10k lines, 5k members) should cost the same as typing anywhere:
+/// run with `cargo test -p hearth-app --test host_mock stress_typing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing; run by hand"]
+fn stress_typing_stays_cheap() {
+    use hearth_model::mock::Stress;
+    let (mut cx, window, id, _) = open_with(MockOptions { stress: Stress::On, ..MockOptions::default() });
+    let keys = 60;
+    let started = std::time::Instant::now();
+    for _ in 0..keys {
+        cx.simulate_input(window, "x");
+        draw(&mut cx, window);
+    }
+    let per = started.elapsed() / keys;
+    assert_eq!(draft(&cx, &id).len(), keys as usize);
+    eprintln!("keystroke and frame in #stress: {per:?}");
+}
+
+#[test]
 fn dragging_across_messages_selects_their_text_and_the_primary_c_copies_it() {
     use gpui_kit::base::TextSelection;
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};

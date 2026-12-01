@@ -913,16 +913,16 @@ impl MockBackend {
             Some(View::Channels) => {
                 if let Some(c) = app.conn_mut("soju/1") {
                     let item = |name: &str, users, topic: &str| ChannelInfo { name: name.into(), users, topic: topic.into() };
-                    c.channel_list = Some(ChannelList {
-                        loading: false,
-                        at: self.t0,
-                        items: vec![
+                    c.channel_list = Some(ChannelList::new(
+                        false,
+                        vec![
                             item("#libera", 2210, "Welcome to Libera.Chat | https://libera.chat"),
                             item("#linux", 1874, "Linux help and discussion"),
                             item("#rust", 1203, "The Rust programming language | https://rust-lang.org"),
                             item("#hearth", 16, "Hearth \u{2014} a quiet IRC client"),
                         ],
-                    });
+                        self.t0,
+                    ));
                     app.browser_conn = Some("soju/1".into());
                 }
             }

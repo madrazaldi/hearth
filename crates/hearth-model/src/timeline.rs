@@ -95,6 +95,11 @@ pub struct TimelineOpts<'a> {
 
 /// Turn lines into rows. `keep` picks which lines take part (a text filter, hidden membership lines).
 pub fn build_items(lines: &[Line], keep: impl Fn(&Line) -> bool, o: &TimelineOpts) -> Vec<Item> {
+    items_of(lines, lines.iter().enumerate().filter(|(_, l)| keep(l)).map(|(i, _)| i), o)
+}
+
+/// Rows for the lines at `kept` (indices into `lines`, ascending).
+fn items_of(lines: &[Line], kept: impl Iterator<Item = usize>, o: &TimelineOpts) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     let mut prev: Option<&Line> = None;
     let mut run: Vec<usize> = Vec::new();
@@ -117,7 +122,7 @@ pub fn build_items(lines: &[Line], keep: impl Fn(&Line) -> bool, o: &TimelineOpt
         run.clear();
     }
 
-    for (i, l) in lines.iter().enumerate().filter(|(_, l)| keep(l)) {
+    for (i, l) in kept.map(|i| (i, &lines[i])) {
         while g < o.gaps.len() && o.gaps[g].before <= l.time {
             flush(&mut run, lines, o.membership, &mut out);
             out.push(Item::Gap { key: format!("g{}", o.gaps[g].after), time: o.gaps[g].after, gap: o.gaps[g] });
@@ -271,8 +276,9 @@ fn build_timeline(b: &Buffer, key: &TimelineKey, membership: &Membership, now: i
         q.is_empty() || format!("{} {}", l.nick, strip_formatting(&l.text)).to_lowercase().contains(q)
     };
     let opts = TimelineOpts { divider: b.divider, channel: b.kind == BufferKind::Channel, membership: *membership, gaps: &b.gaps, zone, now };
-    let kept = b.lines().iter().enumerate().filter(|(_, l)| keep(l)).map(|(i, _)| i).collect();
-    Timeline { items: build_items(b.lines(), keep, &opts), kept }
+    // The filter runs once per line; the rows are then built from what it kept.
+    let kept: Vec<usize> = b.lines().iter().enumerate().filter(|(_, l)| keep(l)).map(|(i, _)| i).collect();
+    Timeline { items: items_of(b.lines(), kept.iter().copied(), &opts), kept }
 }
 
 #[cfg(test)]

@@ -58,10 +58,29 @@ struct Shown {
 
 struct MemberCache {
     buffer: BufId,
-    rev: u64,
+    /// The buffer's `members_rev` and its connection's `roster_rev`.
+    rev: (u64, u64),
     query: String,
     rows: Rc<Vec<MemberRow>>,
     everyone: usize,
+}
+
+/// What surrounds the conversation, as of the model's `chrome_revision`.
+struct Chrome {
+    rev: u64,
+    sidebar: SidebarView,
+    header: Option<HeaderView>,
+    notice: Option<(String, bool)>,
+}
+
+/// How often each part of the window was built from the model (tests).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Rebuilds {
+    /// The sidebar, the header and the connection strip.
+    pub chrome: u32,
+    pub messages: u32,
+    pub members: u32,
+    pub composer: u32,
 }
 
 pub struct ChatWindow {
@@ -81,6 +100,10 @@ pub struct ChatWindow {
     filter: Entity<InputState>,
     filter_open: bool,
     members: Option<MemberCache>,
+    chrome: Option<Chrome>,
+    /// The `chrome_revision` and filter the message list was last given.
+    messages_at: Option<(u64, String)>,
+    rebuilds: Rebuilds,
     topic_open: bool,
     last_active: Option<BufId>,
     theme: Theme,
@@ -112,7 +135,12 @@ impl ChatWindow {
         let escape_to = cx.weak_entity();
         let subs = vec![
             cx.observe_in(&model, window, |this, _, window, cx| this.sync(window, cx)),
-            cx.observe(&member_filter, |_, _, cx| cx.notify()),
+            // Not `observe`: the field also notifies for every blink of its cursor.
+            cx.subscribe(&member_filter, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&filter, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.sync(window, cx);
@@ -162,6 +190,9 @@ impl ChatWindow {
             filter,
             filter_open: false,
             members: None,
+            chrome: None,
+            messages_at: None,
+            rebuilds: Rebuilds::default(),
             topic_open: false,
             last_active: None,
             theme,
@@ -199,6 +230,16 @@ impl ChatWindow {
         self.sync(window, cx);
     }
 
+    /// The "Find member" field of the member list.
+    pub fn member_filter(&self) -> Entity<InputState> {
+        self.member_filter.clone()
+    }
+
+    /// How often each part was rebuilt so far.
+    pub fn rebuilds(&self) -> Rebuilds {
+        self.rebuilds
+    }
+
     /// How many rows the message list shows (after the filter).
     pub fn visible_rows(&self, cx: &App) -> usize {
         self.messages.read(cx).row_count()
@@ -230,19 +271,36 @@ impl ChatWindow {
             }
         }
         let filter = self.filter_text(cx);
-        let (theme, view, composer, st, welcoming) = {
+        // Typing moves only the model's `revision`: everything but the composer goes by
+        // `chrome_revision`, so a keystroke rebuilds the composer's view and nothing else.
+        let rev = self.hearth.read(cx).app.chrome_revision();
+        let messages_at = Some((rev, filter.clone()));
+        let messages_stale = self.messages_at != messages_at;
+        let (theme, view, composer, welcoming) = {
             let h = self.hearth.read(cx);
-            (h.app.settings.theme, bind::messages(h, &filter), bind::composer(h), MessageSettings::from(&h.app.settings), h.app.welcoming())
+            let view = if messages_stale { bind::messages(h, &filter).map(|v| (v, MessageSettings::from(&h.app.settings))) } else { None };
+            (h.app.settings.theme, view, bind::composer(h), h.app.welcoming())
         };
         if theme != self.theme {
             self.theme = theme;
             theme::apply(ThemePref::from(theme), Some(window), cx);
         }
-        if let Some(v) = view {
+        if messages_stale {
+            self.messages_at = messages_at;
+            self.rebuilds.messages += 1;
+        }
+        if let Some((v, st)) = view {
             self.messages.update(cx, |m, cx| m.set_view(v, st, cx));
         }
         if let Some(c) = composer {
+            self.rebuilds.composer += 1;
             self.composer.update(cx, |comp, cx| comp.set_view(c, window, cx));
+        }
+        if !self.chrome.as_ref().is_some_and(|c| c.rev == rev) {
+            let h = self.hearth.read(cx);
+            let chrome = Chrome { rev, sidebar: bind::sidebar(h), header: bind::header(h), notice: bind::connection_notice(h) };
+            self.chrome = Some(chrome);
+            self.rebuilds.chrome += 1;
         }
         // A jump (search result, reply link) left a request to scroll to a line.
         if let Some(id) = active.clone()
@@ -763,9 +821,11 @@ impl Render for ChatWindow {
             (s.show_members, s.sidebar_width as f32)
         };
 
-        let sidebar = Sidebar::new(bind::sidebar(host(cx)), d.clone());
-        let header = bind::header(host(cx));
-        let notice = bind::connection_notice(host(cx));
+        // Built in `sync`, when the model last changed something they show.
+        let Some((sidebar, header, notice)) = self.chrome.as_ref().map(|c| (c.sidebar.clone(), c.header.clone(), c.notice.clone())) else {
+            return div().size_full().bg(p.sidebar).into_any_element();
+        };
+        let sidebar = Sidebar::new(sidebar, d.clone());
         if host(cx).images.pending() {
             request_flush(cx);
         }
@@ -885,17 +945,19 @@ impl Render for ChatWindow {
 }
 
 impl ChatWindow {
-    /// The member list for the open channel, rebuilt only when the buffer or the find text changed.
+    /// The member list for the open channel, rebuilt only when its members or the find text changed.
     fn member_list(&mut self, d: &Dispatch, cx: &mut Context<Self>) -> MemberList {
         let query = self.member_filter.read(cx).value().trim().to_lowercase();
         let h = self.hearth.read(cx);
         let Some(b) = h.app.active_buffer() else { return MemberList::new(BufId::server(""), Rc::new(Vec::new()), 0, d.clone()) };
-        let (id, rev) = (b.id(), b.rev());
+        // Not the buffer's `rev`, which moves with every line and every keystroke in the draft.
+        let (id, rev) = (b.id(), (b.members_rev(), h.app.conn(&b.conn_id).map_or(0, |c| c.roster_rev())));
         let fresh = self.members.as_ref().is_some_and(|m| m.buffer == id && m.rev == rev && m.query == query);
         if !fresh {
             let rows = Rc::new(h.app.member_rows(&id, &query));
             let everyone = b.member_count();
             self.members = Some(MemberCache { buffer: id.clone(), rev, query, rows, everyone });
+            self.rebuilds.members += 1;
         }
         let m = self.members.as_ref().expect("filled above");
         MemberList::new(id, m.rows.clone(), m.everyone, d.clone()).find(self.member_filter.clone())
