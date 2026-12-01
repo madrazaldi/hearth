@@ -746,6 +746,7 @@ impl App {
         let id = conn.buf_id(key);
         let i = list.iter().position(|x| *x == id);
         conn.remove_buffer(key);
+        self.timeline_cache.borrow_mut().remove(&id);
         if kind == BufferKind::Query && conn.can_monitor() && !crate::monitor::is_watched(self, conn, &name) {
             conn.send(format!("MONITOR - {name}"));
         }
@@ -821,6 +822,7 @@ impl App {
             return;
         }
         self.meta.remove(id);
+        self.timeline_cache.borrow_mut().retain(|b, _| b.conn != id);
         if self.active.as_ref().is_some_and(|a| a.conn == id) {
             self.active = None;
             if let Some(first) = self.all_buffer_ids().into_iter().next() {

@@ -642,6 +642,7 @@ fn on_rename(app: &mut App, conn: &mut Conn, m: &IrcMessage, base: &Base) {
         // A stale buffer under the new name (e.g. parted earlier) gives way.
         let id = conn.buf_id(&clash);
         conn.remove_buffer(&clash);
+        app.timeline_cache.borrow_mut().remove(&id);
         if app.active.as_ref() == Some(&id) {
             app.active = Some(conn.buf_id(&old_key));
         }
