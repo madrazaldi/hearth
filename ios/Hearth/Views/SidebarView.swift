@@ -27,7 +27,8 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationTitle("Hearth")
+        // On iPad the column is too narrow for the title beside its buttons.
+        .navigationTitle(UIDevice.current.userInterfaceIdiom == .pad ? "" : "Hearth")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { store.act("toggle_mentions") } label: { Image(systemName: "at") }

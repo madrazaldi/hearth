@@ -184,7 +184,7 @@ ios/scripts/build-rust.sh           # only the Rust library, for devices and the
 cargo test -p hearth-ffi            # the bridge, driven through its JSON calls against the mock
 ```
 
-Xcode builds the Rust library itself (a build phase runs `ios/scripts/build-rust.sh`), so the first build takes a few minutes. The `-mock` launch argument (in the scheme, disabled by default) runs the scripted session; `-mock -empty` shows the first-run screen. `HEARTH_THEME`, `HEARTH_LAYOUT`, `HEARTH_BUFFER`, `HEARTH_QUERY`, `HEARTH_TAB`, `HEARTH_SERVER` and `HEARTH_VIEW` (`settings`, `switcher`, `search`, `channels`, `mentions` or `info`) shape the mock as they do on the desktop, as environment variables or as launch arguments (`-view settings`). To run on a device, put your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` in `ios/Local.xcconfig`, which git ignores. There is no App Store or TestFlight build yet.
+Xcode builds the Rust library itself (a build phase runs `ios/scripts/build-rust.sh`), so the first build takes a few minutes. The `-mock` launch argument (in the scheme, disabled by default) runs the scripted session; `-mock -empty` shows the first-run screen. `HEARTH_THEME`, `HEARTH_LAYOUT`, `HEARTH_BUFFER`, `HEARTH_QUERY`, `HEARTH_TAB`, `HEARTH_SERVER` and `HEARTH_VIEW` (`settings`, `switcher`, `search`, `channels`, `mentions` or `info`) shape the mock as they do on the desktop, as environment variables or as launch arguments (`-view settings`). `-sidebar` starts with the sidebar shown on iPad. To run on a device, put your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` in `ios/Local.xcconfig`, which git ignores. There is no App Store or TestFlight build yet.
 
 ## Releasing
 

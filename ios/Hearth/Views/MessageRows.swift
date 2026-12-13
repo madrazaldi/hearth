@@ -153,6 +153,8 @@ struct TalkRow: View {
         .padding(.horizontal)
         .padding(.top, cont ? 1 : 8)
         .padding(.bottom, 1)
+        // Full width, so a highlight's tint spans the row and the whole row takes the long press.
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(background)
         .contentShape(Rectangle())
         .contextMenu { menu }
@@ -380,15 +382,18 @@ struct PreviewCard: View {
     @ViewBuilder private func picture(maxWidth: Double, maxHeight: Double) -> some View {
         let w = maxWidth > 0 ? maxWidth : 240
         let h = maxHeight > 0 ? maxHeight : 180
-        Group {
-            if let img = store.image(preview.url) {
-                AnimatedImage(image: img, animate: store.snapshot?.settings.autoplayAnimations ?? false || !preview.animated)
-            } else {
-                Palette.muted
+        // The model's box, scaled down to fit a phone's width at the same shape.
+        Color.clear
+            .aspectRatio(w / h, contentMode: .fit)
+            .frame(maxWidth: w)
+            .overlay {
+                if let img = store.image(preview.url) {
+                    AnimatedImage(image: img, animate: store.snapshot?.settings.autoplayAnimations ?? false || !preview.animated)
+                } else {
+                    Palette.muted
+                }
             }
-        }
-        .frame(width: w, height: h)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
         .blur(radius: nsfw && !revealed ? 24 : 0)
         .overlay {
             if nsfw && !revealed {

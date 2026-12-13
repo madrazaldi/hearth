@@ -85,6 +85,8 @@ struct ChatView: View {
                         }
                     }
                     .foregroundStyle(Palette.text)
+                    // A long topic would otherwise run under the toolbar's buttons.
+                    .frame(maxWidth: 200)
                 }
                 .accessibilityLabel(h.title)
                 .accessibilityHint(h.topic == nil ? "" : "Shows the topic")
@@ -224,7 +226,8 @@ struct MessageList: View {
                 .defaultScrollAnchor(.bottom, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .onScrollGeometryChange(for: Bool.self) { g in
-                    g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 60
+                    // In content coordinates, so the bars' insets don't count.
+                    g.visibleRect.maxY >= g.contentSize.height - 60
                 } action: { _, bottom in
                     atBottom = bottom
                     store.act("viewport", ["at_bottom": bottom, "near_top": false, "filtering": m.filtered])
@@ -238,6 +241,12 @@ struct MessageList: View {
                     }
                 }
                 .onChange(of: m.buffer) { _, _ in atBottom = true }
+                // Rows grow after layout (previews, pictures) and a lazy list only estimates the
+                // ones it has not drawn, so a list pinned to the newest line scrolls there again.
+                .onChange(of: tail(m), initial: true) { _, _ in
+                    guard atBottom, store.pendingFocus == nil, let last = m.rows.last?.id else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(last, anchor: .bottom) }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if !atBottom, let last = m.rows.last {
                         Button {
@@ -255,6 +264,18 @@ struct MessageList: View {
         } else {
             Spacer()
         }
+    }
+
+    /// What changes when the newest rows change size or new ones arrive.
+    private func tail(_ m: MessagesView) -> String {
+        let ready = m.rows.suffix(30).reduce(0) { n, row in
+            switch row {
+            case .line(_, _, let l): n + (l.preview?.ready == true ? 1 : 0) + l.reactions.count
+            case .run(_, _, _, let ls): n + ls.count
+            default: n
+            }
+        }
+        return "\(m.buffer.conn)/\(m.buffer.key)/\(m.rows.count)/\(m.rows.last?.id ?? "")/\(ready)/\(store.imageRev)"
     }
 
     /// The top came into view: show rows already loaded, else ask for older history.

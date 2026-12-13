@@ -91,6 +91,7 @@ private struct GeneralPage: View {
             }
         }
         .navigationTitle("General")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -130,6 +131,7 @@ private struct AppearancePage: View {
             }
         }
         .navigationTitle("Appearance")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -189,6 +191,7 @@ private struct NotificationsPage: View {
             }
         }
         .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { words = s.highlightWords.joined(separator: ", ") }
     }
 
@@ -244,6 +247,7 @@ private struct HighlightsPage: View {
             .disabled(!(t?.errors.isEmpty ?? true))
         }
         .navigationTitle(server.name.isEmpty ? server.host : server.name)
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             let f = store.act("highlights", ["server": server.id])
             words = f["words"] as? String ?? ""
@@ -295,6 +299,7 @@ private struct AliasesPage: View {
             }
         }
         .navigationTitle("Aliases")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -329,6 +334,7 @@ private struct PrivacyPage: View {
             }
         }
         .navigationTitle("Privacy & data")
+        .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("Delete every saved message on this device?", isPresented: $confirm, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { store.act("clear_logs") }
         }
@@ -355,6 +361,7 @@ private struct ServersPage: View {
             Button { path.append(.server("new")) } label: { Label("Add a server", systemImage: "plus") }
         }
         .navigationTitle("Servers")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -475,6 +482,7 @@ struct ServerFormPage: View {
             }
         }
         .navigationTitle(isNew ? "Add a server" : "Edit \(s.name.isEmpty ? s.host : s.name)")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button(isNew ? "Connect" : "Save", action: save) } }
         .confirmationDialog("Delete this server?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {

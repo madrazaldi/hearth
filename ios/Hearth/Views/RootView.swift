@@ -49,7 +49,8 @@ struct MainView: View {
     @Environment(Store.self) private var store
     let snap: Snapshot
     @State private var selection: BufID?
-    @State private var visibility = NavigationSplitViewVisibility.automatic
+    // `-sidebar` starts with the sidebar out on iPad, for screenshots.
+    @State private var visibility: NavigationSplitViewVisibility = ProcessInfo.processInfo.arguments.contains("-sidebar") ? .all : .automatic
 
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility) {
