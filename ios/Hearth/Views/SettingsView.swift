@@ -491,7 +491,7 @@ struct ServerFormPage: View {
         loaded = true
         if let row {
             s = row.config
-        } else if let draft = store.snapshot?.serverDraft {
+        } else if let draft = store.read("take_server_draft", as: ServerDraft.self)?.server {
             s = draft
         }
         autojoin = s.autojoin.joined(separator: ", ")
@@ -602,4 +602,8 @@ func switched(_ s: ServerConfig, websocket: Bool?, tls: Bool?) -> ServerConfig {
     args["websocket"] = websocket.map { $0 as Any } ?? NSNull()
     args["tls"] = tls.map { $0 as Any } ?? NSNull()
     return Store.shared.read("server_form_switch", args, as: ServerConfig.self) ?? s
+}
+
+private struct ServerDraft: Decodable {
+    var server: ServerConfig?
 }

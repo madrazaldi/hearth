@@ -49,8 +49,9 @@ struct WelcomeView: View {
             }
         }
         .onAppear {
-            // Back from a failed attempt or a relaunch mid-flow: pick up where the model is.
-            if welcome.step == "connect" || welcome.saving {
+            // An attempt still running or failed: pick up where the model is. A finished one
+            // (the last server deleted after onboarding) starts over.
+            if welcome.step == "connect" && (welcome.saving || welcome.failure != nil) {
                 step = "connect"
                 cfg = welcome.server
                 preset = welcome.presets.first { $0.id == welcome.preset }
@@ -110,13 +111,17 @@ struct WelcomeView: View {
             Toggle("TLS", isOn: $cfg.tls)
             if let serverError { Text(serverError).font(.footnote).foregroundStyle(Palette.destructive) }
             Primary("Continue") {
-                serverError = cfg.host.trimmingCharacters(in: .whitespaces).isEmpty ? "Enter the address of your bouncer." : nil
+                serverError = cfg.host.trimmingCharacters(in: .whitespaces).isEmpty ? "Enter the address of your bouncer." : portError
                 if serverError == nil { go(1) }
             }
         }
     }
 
     private struct NickProblem: Decodable { var problem: String? }
+
+    private var portError: String? {
+        (1...65535).contains(cfg.port) ? nil : "The port is a number from 1 to 65535."
+    }
 
     private var nickProblem: String? {
         store.read("nick_problem", ["nick": cfg.nick, "max_len": preset?.nickLen ?? 30, "network": preset?.label ?? "this network"],
@@ -192,6 +197,8 @@ struct WelcomeView: View {
                     serverError = "A host is required."
                 } else if cfg.nick.trimmingCharacters(in: .whitespaces).isEmpty {
                     serverError = "Choose a nickname."
+                } else if let e = portError {
+                    serverError = e
                 } else {
                     serverError = nil
                     connect(customAutojoin)
@@ -240,11 +247,17 @@ struct WelcomeView: View {
                         step = store.snapshot?.welcome?.step ?? flow.first ?? "network"
                     }
                     .buttonStyle(.bordered)
-                    Primary("Try again") { store.act("welcome_connect", ["server": cfg.json]) }
+                    // The model's copy has the channels the first attempt parsed, and the saved id.
+                    Primary("Try again") { store.act("welcome_connect", ["server": welcome.server.json]) }
                 }
             }
             if let note = welcome.nickNote {
                 Text(note).font(.callout).foregroundStyle(Palette.mutedText)
+            }
+            if welcome.status == "connected" && welcome.failure == nil && welcome.saslFailed {
+                Label("Your account login failed, so you're connected without it. Check the password in Settings.", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(Palette.warn)
             }
             if welcome.status == "connected" && welcome.failure == nil {
                 Primary("Start chatting") { store.act("welcome_done") }
@@ -281,9 +294,12 @@ struct WelcomeView: View {
         } else if preset?.kind == "network" {
             args["channels"] = (preset?.channels.filter { picked.contains($0) } ?? []).joined(separator: " ") + " " + extra
         }
+        if let e = store.act("welcome_connect", args)["error"] as? String {
+            serverError = e
+            return
+        }
         cfg = c
         step = "connect"
-        store.act("welcome_connect", args)
     }
 }
 

@@ -11,6 +11,10 @@ struct ComposerBar: View {
     @State private var text = ""
     @State private var selection: TextSelection?
     @State private var buffer: BufID?
+    /// The text and caret (UTF-16) the model has, so only real changes go back to it:
+    /// an edit resets history recall and completion, and starts a typing notification.
+    @State private var sent = ""
+    @State private var sentCaret = 0
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
     @State private var picking = false
@@ -60,8 +64,8 @@ struct ComposerBar: View {
         .onChange(of: composer.buffer) { _, _ in adopt(composer.draft, composer.caret) }
         // The model changed the text on its own (a reply, a quote, a nick from the menu).
         .onChange(of: composer.draft) { _, d in if d != text { adopt(d, composer.caret) } }
-        .onChange(of: text) { _, t in edit(t) }
-        .onChange(of: selection) { _, _ in edit(text) }
+        .onChange(of: text) { _, _ in sync() }
+        .onChange(of: selection) { _, _ in sync() }
         .onChange(of: photo) { _, item in if let item { upload(item) } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { urls.forEach(upload(file:)) }
@@ -87,29 +91,44 @@ struct ComposerBar: View {
     /// Take the model's text and caret.
     private func adopt(_ draft: String, _ caret: Int) {
         buffer = composer.buffer
+        let caret = min(caret, draft.utf16.count)
+        sent = draft
+        sentCaret = caret
         text = draft
-        let i = draft.utf16.index(draft.startIndex, offsetBy: min(caret, draft.utf16.count))
+        let i = draft.utf16.index(draft.startIndex, offsetBy: caret)
         selection = TextSelection(insertionPoint: i)
     }
 
     private func apply(_ reply: [String: Any]) {
-        if let d = reply["draft"] as? String, d != text {
-            adopt(d, reply["caret"] as? Int ?? d.utf16.count)
+        guard let d = reply["draft"] as? String else { return }
+        let c = reply["caret"] as? Int ?? d.utf16.count
+        if d != text || c != caret {
+            adopt(d, c)
+        } else {
+            sent = d
+            sentCaret = c
         }
     }
 
-    private func edit(_ t: String) {
+    /// Tell the model what changed in the field since it last heard: the text, or only the caret.
+    private func sync() {
         guard buffer == composer.buffer else { return }
-        apply(store.act("composer_edit", ["text": t, "caret": caret]))
+        if text != sent {
+            apply(store.act("composer_edit", ["text": text, "caret": caret]))
+        } else if caret != sentCaret {
+            sentCaret = caret
+            store.act("composer_caret", ["caret": caret])
+        }
     }
 
     private func send() {
-        edit(text)
+        sync()
         apply(store.act("composer_submit"))
     }
 
     private func insert(_ s: String) {
-        apply(store.act("composer_insert", ["text": s]))
+        let (a, b) = selectedRange
+        apply(store.act("composer_insert", ["text": s, "start": a, "end": b]))
     }
 
     private func format(code: String) {
@@ -134,7 +153,7 @@ struct ComposerBar: View {
         default: return .ignored
         }
         if name == "enter" && press.modifiers.contains(.shift) { return .ignored }
-        edit(text)
+        sync()
         let reply = store.act("composer_key", ["key": name, "shift": press.modifiers.contains(.shift)])
         apply(reply)
         switch reply["outcome"] as? String {
@@ -231,12 +250,14 @@ struct ComposerBar: View {
     }
 
     private func upload(_ item: PhotosPickerItem) {
+        // Loading can take a while (iCloud); the photo goes where it was picked, even after a switch.
+        let target = composer.buffer.json
         Task {
             defer { photo = nil }
             guard let data = try? await item.loadTransferable(type: Data.self) else { return }
             let type = item.supportedContentTypes.first ?? .jpeg
             let ext = type.preferredFilenameExtension ?? "jpg"
-            store.act("upload", ["name": "photo.\(ext)", "mime": type.preferredMIMEType ?? "image/jpeg", "data": data.base64EncodedString()])
+            store.act("upload", ["name": "photo.\(ext)", "mime": type.preferredMIMEType ?? "image/jpeg", "data": data.base64EncodedString(), "buffer": target])
         }
     }
 

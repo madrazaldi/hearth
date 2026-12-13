@@ -184,7 +184,7 @@ ios/scripts/build-rust.sh           # only the Rust library, for devices and the
 cargo test -p hearth-ffi            # the bridge, driven through its JSON calls against the mock
 ```
 
-Xcode builds the Rust library itself (a build phase runs `ios/scripts/build-rust.sh`), so the first build takes a few minutes. The `-mock` launch argument (in the scheme, disabled by default) runs the scripted session; `-empty` shows the first-run screen. `HEARTH_THEME`, `HEARTH_LAYOUT`, `HEARTH_VIEW`, `HEARTH_BUFFER`, `HEARTH_QUERY`, `HEARTH_TAB` and `HEARTH_SERVER` shape the mock as they do on the desktop, as environment variables or as launch arguments (`-view settings`). To run on a device, put your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` in `ios/Local.xcconfig`, which git ignores. There is no App Store or TestFlight build yet.
+Xcode builds the Rust library itself (a build phase runs `ios/scripts/build-rust.sh`), so the first build takes a few minutes. The `-mock` launch argument (in the scheme, disabled by default) runs the scripted session; `-mock -empty` shows the first-run screen. `HEARTH_THEME`, `HEARTH_LAYOUT`, `HEARTH_BUFFER`, `HEARTH_QUERY`, `HEARTH_TAB`, `HEARTH_SERVER` and `HEARTH_VIEW` (`settings`, `switcher`, `search`, `channels`, `mentions` or `info`) shape the mock as they do on the desktop, as environment variables or as launch arguments (`-view settings`). To run on a device, put your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` in `ios/Local.xcconfig`, which git ignores. There is no App Store or TestFlight build yet.
 
 ## Releasing
 
@@ -262,7 +262,7 @@ The engine runs on its own tokio runtime and hands event batches (one per burst)
 
 ### iOS (`crates/hearth-ffi`, `ios/`)
 
-- `crates/hearth-ffi` is a static library with four C functions (`include/hearth.h`): `hearth_open` starts the engine and a host thread that runs the model the way the desktop host does, `hearth_call` takes one JSON operation and returns JSON, and a callback tells Swift that something changed. `ops.rs` lists the operations, `views.rs` builds the view data (snapshots, message rows, panels), and `host.rs` is the host loop. OS work (notifications, the badge, opening links, the clipboard, shared files) comes back to Swift in the snapshot's `outbox`.
+- `crates/hearth-ffi` is a static library with four C functions (`include/hearth.h`): `hearth_open` starts the engine and a host thread that runs the model the way the desktop host does, `hearth_call` takes one JSON operation and returns JSON (on the caller's thread, with the model behind a lock), and a callback tells Swift that something changed. `ops.rs` lists the operations, `views.rs` builds the view data (snapshots, message rows, panels), and `host.rs` is the host loop. OS work (notifications, the badge, opening links, the clipboard, shared files) comes back to Swift in the snapshot's `outbox`.
 - `ios/Hearth/Core` holds the bridge (`Bridge.swift`), the Codable mirrors of the view data (`Models.swift`) and `Store`, which refreshes the views when the library reports a change. `ios/Hearth/Views` holds the SwiftUI views. Caret positions cross the bridge as UTF-16 offsets.
 
 Config is stored as JSON in the OS app-config directory with `0600` permissions. Passwords are stored in the OS keychain (service `app.hearth.irc`). If the keychain is unavailable, they stay in the config file instead.

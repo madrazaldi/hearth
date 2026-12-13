@@ -21,8 +21,16 @@ final class Store {
     /// The text filter in the chat header.
     var filter = ""
     var dark = true
-    /// The chat view is on screen (on iPhone the sidebar can cover it).
-    var chatVisible = true
+    /// The chat view is on screen (on iPhone the sidebar can cover it). The model counts the
+    /// open buffer as seen only while it is, so its lines are marked read and not notified.
+    var chatVisible = true {
+        didSet { syncFocus() }
+    }
+    /// Bumped by calls that open a buffer, so an iPhone showing the sidebar follows to it
+    /// even when the model's open buffer did not change.
+    private(set) var jumps = 0
+    @ObservationIgnored private var appActive = true
+    @ObservationIgnored private var focusSent: Bool?
 
     @ObservationIgnored private var bridge: Bridge?
     @ObservationIgnored private var refreshQueued = false
@@ -78,7 +86,19 @@ final class Store {
         request["op"] = op
         let reply = bridge.call(request)
         refresh()
+        if Self.navigating.contains(op) { jumps += 1 }
         return reply
+    }
+
+    private static let navigating: Set<String> = [
+        "switcher_choose", "search_choose", "open_mention", "notification_tapped", "jump_to_reply", "step", "join", "open_query", "open_url",
+    ]
+
+    private func syncFocus() {
+        let focused = appActive && chatVisible
+        guard focused != focusSent else { return }
+        focusSent = focused
+        act("set_focused", ["focused": focused])
     }
 
     /// A read that returns view data.
@@ -118,6 +138,10 @@ final class Store {
         if next?.buffer != messages?.buffer {
             messageLimit = 150
         }
+        // A jump widened the window to reach its row (the model hands the row over once): keep it wide.
+        if let n = next, n.focus != nil {
+            messageLimit = max(messageLimit, n.rows.count)
+        }
         messages = next
     }
 
@@ -144,7 +168,8 @@ final class Store {
         guard isOpen else { return }
         switch phase {
         case .active:
-            act("set_focused", ["focused": true])
+            appActive = true
+            syncFocus()
             // iOS suspends the app in the background, and its sockets rarely survive a long stay.
             if let at = backgroundedAt, Date().timeIntervalSince(at) > 30 {
                 act("resume")
@@ -152,9 +177,13 @@ final class Store {
             backgroundedAt = nil
         case .background:
             backgroundedAt = Date()
-            act("set_focused", ["focused": false])
+            appActive = false
+            syncFocus()
+            // iOS may end a suspended app without warning: write the debounced drafts and settings now.
+            act("flush_saves")
         default:
-            act("set_focused", ["focused": false])
+            appActive = false
+            syncFocus()
         }
     }
 

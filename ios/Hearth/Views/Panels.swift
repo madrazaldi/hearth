@@ -250,8 +250,9 @@ struct SearchPanel: View {
                     if v.origin != nil {
                         Picker("Scope", selection: Binding(get: { v.scope }, set: { store.act("search_scope", ["scope": $0]) })) {
                             Text("Everywhere").tag("all")
-                            Text(v.origin?.last ?? "Network").tag("network")
-                            Text(v.origin?.first ?? "Here").tag("buffer")
+                            // `origin` is (network, buffer).
+                            Text(v.origin?.first ?? "Network").tag("network")
+                            Text(v.origin?.last ?? "Here").tag("buffer")
                         }
                         .pickerStyle(.segmented)
                         .listRowSeparator(.hidden)

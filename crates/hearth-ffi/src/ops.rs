@@ -5,6 +5,8 @@
 use crate::host::Host;
 use crate::views::{self, byte_of, parse_level, Buf};
 use base64::Engine as _;
+use hearth_core::config::{normalize_fingerprint, ProxyKind};
+use hearth_core::irc::transport::Fallback;
 use hearth_model::composer::{ComposerKey, KeyOutcome};
 use hearth_model::history::GapFrom;
 use hearth_model::panels::{AliasForm, ChannelSort, HighlightsForm, NetworkDraft, ServerForm};
@@ -77,6 +79,8 @@ pub enum Op {
     },
     /// Back from the background: sockets rarely survive a suspension.
     Resume,
+    /// Write debounced saves now: iOS may end a suspended app without warning.
+    FlushSaves,
     NotificationTapped {
         tag: u64,
     },
@@ -182,6 +186,10 @@ pub enum Op {
         text: String,
         caret: usize,
     },
+    /// The caret moved without an edit.
+    ComposerCaret {
+        caret: usize,
+    },
     ComposerKey {
         key: String,
         #[serde(default)]
@@ -194,8 +202,11 @@ pub enum Op {
     ComposerPickCommand {
         index: usize,
     },
+    /// Put `text` over the selection (UTF-16 `start..end`), or append it without one.
     ComposerInsert {
         text: String,
+        start: Option<usize>,
+        end: Option<usize>,
     },
     ComposerWrap {
         start: usize,
@@ -214,6 +225,8 @@ pub enum Op {
         name: String,
         mime: String,
         data: String,
+        /// The buffer it was picked in: loading a photo can outlast a switch.
+        buffer: Option<Buf>,
     },
 
     // ── Panels ──
@@ -288,6 +301,8 @@ pub enum Op {
         server: Option<String>,
     },
     CloseSettings,
+    /// The server an `irc://` link to an unknown host left for the add-server form, once.
+    TakeServerDraft,
     /// Merge these keys into the settings.
     UpdateSettings {
         patch: Value,
@@ -375,6 +390,29 @@ fn line(h: &Host, id: u64) -> Option<(BufId, Line)> {
 
 fn active(h: &Host) -> Option<BufId> {
     h.app.active().cloned()
+}
+
+/// What the desktop's server form checks itself (`hearth-app/src/ui/settings/server_form.rs`):
+/// the engine would otherwise save these and fail only when connecting.
+fn check_connection_options(c: &mut ServerConfig) -> Result<(), &'static str> {
+    if c.proxy.kind != ProxyKind::None {
+        c.proxy.host = c.proxy.host.trim().to_string();
+        if c.proxy.host.is_empty() || c.proxy.port == 0 {
+            return Err("The proxy needs a host and a port.");
+        }
+    }
+    c.pinned_cert_sha256 = match c.pinned_cert_sha256.trim() {
+        "" => String::new(),
+        pin => normalize_fingerprint(pin).ok_or("The pinned certificate is a SHA-256 fingerprint: 64 hex digits.")?,
+    };
+    if !c.pinned_cert_sha256.is_empty() && !c.tls {
+        return Err("A pinned certificate needs TLS.");
+    }
+    c.fallback_encoding = c.fallback_encoding.trim().to_string();
+    if Fallback::for_label(&c.fallback_encoding).is_none() {
+        return Err("Unknown fallback encoding. Try windows-1252, windows-1251, KOI8-R, ISO-8859-15, Shift_JIS or GBK.");
+    }
+    Ok(())
 }
 
 fn ok() -> Value {
@@ -475,6 +513,10 @@ fn run(h: &mut Host, op: Op) -> Value {
             app.set_focused(focused);
             ok()
         }
+        Op::FlushSaves => {
+            app.flush_saves();
+            ok()
+        }
         Op::Resume => {
             app.env().emit(hearth_model::Effect::ReconnectAll);
             ok()
@@ -563,6 +605,8 @@ fn run(h: &mut Host, op: Op) -> Value {
             ok()
         }
         Op::Reconnect { server } => {
+            // A bouncer network's connection reconnects through its server, as `/reconnect` does.
+            let server = app.conn(&server).map_or(server, |c| c.server_id.clone());
             app.env().emit(hearth_model::Effect::Reconnect { server });
             ok()
         }
@@ -646,6 +690,13 @@ fn run(h: &mut Host, op: Op) -> Value {
             }
             ok()
         }
+        Op::ComposerCaret { caret } => {
+            if let Some(a) = active(h) {
+                let draft = h.app.composer(&a).map(|c| c.text.clone()).unwrap_or_default();
+                h.app.composer_set_caret(&a, byte_of(&draft, caret));
+            }
+            ok()
+        }
         Op::ComposerKey { key, shift } => {
             let key = match key.as_str() {
                 "up" => ComposerKey::Up,
@@ -680,9 +731,15 @@ fn run(h: &mut Host, op: Op) -> Value {
             }
             ok()
         }
-        Op::ComposerInsert { text } => {
+        Op::ComposerInsert { text, start, end } => {
             if let Some(a) = active(h) {
-                h.app.composer_insert(&a, &text);
+                match (start, end) {
+                    (Some(start), Some(end)) => {
+                        let draft = h.app.composer(&a).map(|c| c.text.clone()).unwrap_or_default();
+                        h.app.composer_insert_at(&a, byte_of(&draft, start), byte_of(&draft, end), &text);
+                    }
+                    _ => h.app.composer_insert(&a, &text),
+                }
             }
             ok()
         }
@@ -706,9 +763,9 @@ fn run(h: &mut Host, op: Op) -> Value {
             }
             ok()
         }
-        Op::Upload { name, mime, data } => {
+        Op::Upload { name, mime, data, buffer } => {
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) else { return json!({ "error": "bad data" }) };
-            if let Some(a) = active(h) {
+            if let Some(a) = buffer.as_ref().map(BufId::from).or_else(|| active(h)) {
                 h.app.upload_bytes(&a, &name, &mime, bytes);
             }
             ok()
@@ -852,6 +909,7 @@ fn run(h: &mut Host, op: Op) -> Value {
             app.open_settings(&tab, server.as_deref());
             ok()
         }
+        Op::TakeServerDraft => json!({ "server": app.server_draft.take() }),
         Op::CloseSettings => {
             app.close_settings();
             ok()
@@ -876,7 +934,10 @@ fn run(h: &mut Host, op: Op) -> Value {
             form.autojoin = autojoin;
             form.perform = perform;
             match form.submit() {
-                Ok(s) => {
+                Ok(mut s) => {
+                    if let Err(e) = check_connection_options(&mut s) {
+                        return json!({ "error": e });
+                    }
                     let req = app.save_server(s, connect);
                     json!({ "ok": true, "req": req })
                 }

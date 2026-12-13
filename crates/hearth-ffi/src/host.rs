@@ -70,6 +70,8 @@ pub struct Host {
     remember: Option<PathBuf>,
     /// The revision Swift was last told about.
     told: u64,
+    /// The buffer the message list last showed.
+    pub(crate) shown: Option<hearth_model::BufId>,
 }
 
 /// What opens the host.
@@ -85,7 +87,8 @@ pub enum Boot {
 pub struct Shared {
     host: Mutex<Host>,
     tx: Sender<Msg>,
-    changed: Box<dyn Fn() + Send + Sync>,
+    /// Cleared by `stop`, under its lock, so no call reaches Swift once `hearth_close` returns.
+    changed: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -118,8 +121,9 @@ impl Shared {
             next_tag: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             remember,
             told: u64::MAX,
+            shown: None,
         };
-        let shared = Arc::new(Shared { host: Mutex::new(host), tx, changed });
+        let shared = Arc::new(Shared { host: Mutex::new(host), tx, changed: Mutex::new(Some(changed)) });
         shared.lock().pump();
         let weak = Arc::downgrade(&shared);
         std::thread::Builder::new().name("hearth-host".into()).spawn(move || run(weak, rx)).map_err(|e| e.to_string())?;
@@ -143,6 +147,7 @@ impl Shared {
     }
 
     pub fn stop(&self) {
+        *self.changed.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.tx.send(Msg::Stop);
         if let Backend::Real(core) = &self.lock().backend {
             core.shutdown();
@@ -179,7 +184,9 @@ fn run(weak: std::sync::Weak<Shared>, rx: Receiver<Msg>) {
             h.take_news()
         };
         if notify {
-            (shared.changed)();
+            if let Some(changed) = shared.changed.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                changed();
+            }
         }
     }
 }

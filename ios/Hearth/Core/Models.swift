@@ -34,7 +34,6 @@ struct Snapshot: Decodable {
     var canSearch: Bool
     var attention: UInt32
     var title: String
-    var serverDraft: ServerConfig?
     var outbox: [OsEffect]
 }
 

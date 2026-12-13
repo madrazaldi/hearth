@@ -67,6 +67,10 @@ struct MainView: View {
             // The model moved (a jump, the switcher, a notification): follow it.
             if a != selection { selection = a }
         }
+        .onChange(of: store.jumps) { _, _ in
+            // A jump within the open buffer leaves `active` as it was; on iPhone, show it anyway.
+            if let a = snap.active { selection = a }
+        }
         .onChange(of: selection) { _, s in
             if let s, s != snap.active { store.act("open_buffer", ["id": s.json]) }
             store.chatVisible = s != nil
@@ -101,7 +105,6 @@ private struct KeyboardShortcuts: ViewModifier {
                 Button("Next buffer") { store.act("step", ["delta": 1]) }.keyboardShortcut(.downArrow, modifiers: .option)
                 Button("Previous unread") { store.act("step", ["delta": -1, "unread_only": true]) }.keyboardShortcut(.upArrow, modifiers: [.option, .shift])
                 Button("Next unread") { store.act("step", ["delta": 1, "unread_only": true]) }.keyboardShortcut(.downArrow, modifiers: [.option, .shift])
-                Button("Members") { store.act("toggle_members") }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Settings") { store.act("open_settings", ["tab": "appearance"]) }.keyboardShortcut(",", modifiers: .command)
             }
             .opacity(0)

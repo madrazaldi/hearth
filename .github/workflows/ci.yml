@@ -60,7 +60,7 @@ jobs:
         run: cargo test --workspace --locked
 
   # The iOS app links crates/hearth-ffi as a static library; building it for the
-  # simulator catches Swift that no longer matches the bridge's JSON.
+  # simulator catches Swift that no longer compiles against the bridge.
   ios:
     runs-on: macos-latest
     steps:

@@ -154,8 +154,6 @@ pub struct Snapshot {
     pub can_search: bool,
     pub attention: u32,
     pub title: String,
-    /// A server for the add-server form to start from (an `irc://` link to an unknown host).
-    pub server_draft: Option<Value>,
     pub outbox: Vec<crate::host::OsEffect>,
 }
 
@@ -454,7 +452,6 @@ fn build_snapshot(h: &mut Host, asks: &mut Asks) -> Snapshot {
         can_search: app.can_search(),
         attention: app.attention(),
         title: app.window_title(),
-        server_draft: app.server_draft.as_ref().and_then(|s| serde_json::to_value(s).ok()),
         outbox,
     }
 }
@@ -727,11 +724,31 @@ pub struct MessagesView {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum RowView {
-    Day { key: String, label: String },
-    Unread { key: String },
-    Line { key: String, cont: bool, line: Box<LineView> },
-    Run { key: String, summary: String, clock: String, lines: Vec<LineView> },
-    Gap { key: String, after: i64, before: i64, can_fill: bool },
+    Day {
+        key: String,
+        label: String,
+    },
+    Unread {
+        key: String,
+    },
+    Line {
+        key: String,
+        cont: bool,
+        line: Box<LineView>,
+    },
+    Run {
+        key: String,
+        summary: String,
+        clock: String,
+        lines: Vec<LineView>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Gap {
+        key: String,
+        after: i64,
+        before: i64,
+        can_fill: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -943,6 +960,18 @@ impl PreviewView {
 pub fn messages(h: &mut Host, limit: usize, filter: &str, dark: bool) -> Option<MessagesView> {
     let app = &mut h.app;
     let id = app.active()?.clone();
+    // The newest lines are on screen and the app is in front: they count as read, whether they
+    // arrived just now, the buffer was just opened or the app came back (as the desktop's sync does).
+    let switched = h.shown.as_ref() != Some(&id);
+    h.shown = Some(id.clone());
+    if filter.trim().is_empty() {
+        if switched {
+            app.at_bottom = true;
+        }
+        if app.focused && app.at_bottom {
+            app.mark_seen(&id);
+        }
+    }
     // A jump asks for a row: take it, and make sure the window reaches it.
     let focus = app.take_focus(&id, filter);
     let mut asks = Asks::default();
@@ -1348,5 +1377,13 @@ mod tests {
         assert_eq!(byte_of(s, 4), 7);
         assert_eq!(byte_of(s, 3), 7, "half a surrogate pair snaps forward");
         assert_eq!(byte_of(s, 99), s.len());
+    }
+
+    #[test]
+    fn names_variant_fields_in_camel_case() {
+        // `rename_all` on a tagged enum renames only the tags; Swift reads `canFill`.
+        let gap = serde_json::to_value(RowView::Gap { key: "g".into(), after: 1, before: 2, can_fill: true }).unwrap();
+        assert_eq!(gap["type"], "gap");
+        assert_eq!(gap["canFill"], true);
     }
 }

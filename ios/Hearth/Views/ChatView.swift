@@ -63,6 +63,12 @@ struct ChatView: View {
             ChannelInfoSheet()
         }
         .sheet(isPresented: $showTopic) { TopicSheet(header: snap.header) }
+        // The filter belongs to the buffer it was typed in, as on the desktop.
+        .onChange(of: filtering) { _, on in if !on { clearFilter() } }
+        .onChange(of: snap.active) { _, _ in
+            filtering = false
+            clearFilter()
+        }
         .fullScreenCover(item: $image) { i in ImageViewer(url: i.url) }
     }
 
@@ -88,7 +94,8 @@ struct ChatView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if h.kind == "channel" {
-                    Button { showMembers = true } label: { Image(systemName: "person.2") }
+                    Button { showMembers.toggle() } label: { Image(systemName: "person.2") }
+                        .keyboardShortcut("m", modifiers: [.command, .shift])
                         .accessibilityLabel("Members, \(h.memberCount)")
                 }
                 Menu {
@@ -110,6 +117,12 @@ struct ChatView: View {
                 .accessibilityLabel("Buffer actions")
             }
         }
+    }
+
+    private func clearFilter() {
+        guard !store.filter.isEmpty else { return }
+        store.filter = ""
+        store.refreshMessages()
     }
 
     private func plainTopic(_ t: String) -> String {
@@ -219,8 +232,9 @@ struct MessageList: View {
                     atBottom = bottom
                     store.act("viewport", ["at_bottom": bottom, "near_top": false, "filtering": m.filtered])
                 }
-                .onChange(of: m.focus) { _, f in
-                    if let f { withAnimation { proxy.scrollTo(f, anchor: .center) } }
+                .onChange(of: m.focus, initial: true) { _, f in
+                    // After this layout pass, so a list that just appeared can scroll.
+                    if let f { DispatchQueue.main.async { withAnimation { proxy.scrollTo(f, anchor: .center) } } }
                 }
                 .onChange(of: m.buffer) { _, _ in atBottom = true }
                 .overlay(alignment: .bottomTrailing) {
