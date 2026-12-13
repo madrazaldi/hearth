@@ -49,9 +49,9 @@ struct WelcomeView: View {
             }
         }
         .onAppear {
-            // An attempt still running or failed: pick up where the model is. A finished one
-            // (the last server deleted after onboarding) starts over.
-            if welcome.step == "connect" && (welcome.saving || welcome.failure != nil) {
+            // An attempt still saving: pick up where the model is. Anything else (the last
+            // server deleted after onboarding) starts over, as the desktop's flow does.
+            if welcome.step == "connect" && welcome.saving {
                 step = "connect"
                 cfg = welcome.server
                 preset = welcome.presets.first { $0.id == welcome.preset }

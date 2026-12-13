@@ -72,6 +72,10 @@ pub struct Host {
     told: u64,
     /// The buffer the message list last showed.
     pub(crate) shown: Option<hearth_model::BufId>,
+    /// Whether the open buffer is on screen. The model's `focused` is the app being in front
+    /// (presence, auto-away); on an iPhone showing the sidebar the open buffer is not, so its
+    /// new lines should still notify and stay unread.
+    pub(crate) chat_visible: bool,
 }
 
 /// What opens the host.
@@ -122,6 +126,7 @@ impl Shared {
             remember,
             told: u64::MAX,
             shown: None,
+            chat_visible: true,
         };
         let shared = Arc::new(Shared { host: Mutex::new(host), tx, changed: Mutex::new(Some(changed)) });
         shared.lock().pump();
@@ -170,7 +175,12 @@ fn run(weak: std::sync::Weak<Shared>, rx: Receiver<Msg>) {
         let notify = {
             let mut h = shared.lock();
             match msg {
-                Some(Msg::Events(batch)) => h.app.handle_events(&batch),
+                Some(Msg::Events(batch)) => {
+                    let present = h.app.focused;
+                    h.app.focused = present && h.chat_visible;
+                    h.app.handle_events(&batch);
+                    h.app.focused = present;
+                }
                 Some(Msg::Resolve(req, result)) => h.app.resolve(req, result),
                 Some(Msg::Toast(text)) => h.app.toast(text, ToastKind::Error),
                 Some(Msg::Os(e)) => h.outbox.push(e),

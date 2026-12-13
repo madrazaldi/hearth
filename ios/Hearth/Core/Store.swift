@@ -21,15 +21,21 @@ final class Store {
     /// The text filter in the chat header.
     var filter = ""
     var dark = true
-    /// The chat view is on screen (on iPhone the sidebar can cover it). The model counts the
-    /// open buffer as seen only while it is, so its lines are marked read and not notified.
+    /// The chat view is on screen (on iPhone the sidebar can cover it). Only then are the open
+    /// buffer's lines marked read and kept from notifying.
     var chatVisible = true {
-        didSet { syncFocus() }
+        didSet {
+            guard chatVisible != oldValue else { return }
+            // Leaving the chat drops its filter, as switching buffers does.
+            if !chatVisible { filter = "" }
+            act("set_chat_visible", ["visible": chatVisible])
+        }
     }
+    /// A row a jump asked for, kept until the message list has scrolled to it.
+    var pendingFocus: String?
     /// Bumped by calls that open a buffer, so an iPhone showing the sidebar follows to it
     /// even when the model's open buffer did not change.
     private(set) var jumps = 0
-    @ObservationIgnored private var appActive = true
     @ObservationIgnored private var focusSent: Bool?
 
     @ObservationIgnored private var bridge: Bridge?
@@ -92,10 +98,11 @@ final class Store {
 
     private static let navigating: Set<String> = [
         "switcher_choose", "search_choose", "open_mention", "notification_tapped", "jump_to_reply", "step", "join", "open_query", "open_url",
+        "browser_join",
     ]
 
-    private func syncFocus() {
-        let focused = appActive && chatVisible
+    /// The app came to the front or left it: presence (auto-away), whatever screen is showing.
+    private func setFocused(_ focused: Bool) {
         guard focused != focusSent else { return }
         focusSent = focused
         act("set_focused", ["focused": focused])
@@ -134,13 +141,19 @@ final class Store {
             messages = nil
             return
         }
+        // The filter belongs to the buffer it was typed in, as on the desktop.
+        if snapshot?.active != messages?.buffer {
+            filter = ""
+        }
         let next = bridge.call(["op": "messages", "limit": messageLimit, "filter": filter, "dark": dark], as: MessagesView.self)
         if next?.buffer != messages?.buffer {
             messageLimit = 150
         }
-        // A jump widened the window to reach its row (the model hands the row over once): keep it wide.
-        if let n = next, n.focus != nil {
+        // A jump widened the window to reach its row; the model hands the row over once, so
+        // keep the window wide and the row until the list has scrolled there.
+        if let n = next, let f = n.focus {
             messageLimit = max(messageLimit, n.rows.count)
+            pendingFocus = f
         }
         messages = next
     }
@@ -168,8 +181,7 @@ final class Store {
         guard isOpen else { return }
         switch phase {
         case .active:
-            appActive = true
-            syncFocus()
+            setFocused(true)
             // iOS suspends the app in the background, and its sockets rarely survive a long stay.
             if let at = backgroundedAt, Date().timeIntervalSince(at) > 30 {
                 act("resume")
@@ -177,13 +189,11 @@ final class Store {
             backgroundedAt = nil
         case .background:
             backgroundedAt = Date()
-            appActive = false
-            syncFocus()
+            setFocused(false)
             // iOS may end a suspended app without warning: write the debounced drafts and settings now.
             act("flush_saves")
         default:
-            appActive = false
-            syncFocus()
+            setFocused(false)
         }
     }
 

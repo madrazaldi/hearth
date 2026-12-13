@@ -958,6 +958,7 @@ impl PreviewView {
 
 /// The newest `limit` rows of the open buffer (more when a jump lands further back).
 pub fn messages(h: &mut Host, limit: usize, filter: &str, dark: bool) -> Option<MessagesView> {
+    let visible = h.chat_visible;
     let app = &mut h.app;
     let id = app.active()?.clone();
     // The newest lines are on screen and the app is in front: they count as read, whether they
@@ -968,7 +969,7 @@ pub fn messages(h: &mut Host, limit: usize, filter: &str, dark: bool) -> Option<
         if switched {
             app.at_bottom = true;
         }
-        if app.focused && app.at_bottom {
+        if app.focused && visible && app.at_bottom {
             app.mark_seen(&id);
         }
     }

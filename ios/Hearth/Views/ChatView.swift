@@ -63,12 +63,9 @@ struct ChatView: View {
             ChannelInfoSheet()
         }
         .sheet(isPresented: $showTopic) { TopicSheet(header: snap.header) }
-        // The filter belongs to the buffer it was typed in, as on the desktop.
+        // The store drops the filter itself when the buffer changes; hide its bar too.
         .onChange(of: filtering) { _, on in if !on { clearFilter() } }
-        .onChange(of: snap.active) { _, _ in
-            filtering = false
-            clearFilter()
-        }
+        .onChange(of: snap.active) { _, _ in filtering = false }
         .fullScreenCover(item: $image) { i in ImageViewer(url: i.url) }
     }
 
@@ -232,9 +229,13 @@ struct MessageList: View {
                     atBottom = bottom
                     store.act("viewport", ["at_bottom": bottom, "near_top": false, "filtering": m.filtered])
                 }
-                .onChange(of: m.focus, initial: true) { _, f in
+                .onChange(of: store.pendingFocus, initial: true) { _, f in
+                    guard let f else { return }
                     // After this layout pass, so a list that just appeared can scroll.
-                    if let f { DispatchQueue.main.async { withAnimation { proxy.scrollTo(f, anchor: .center) } } }
+                    DispatchQueue.main.async {
+                        withAnimation { proxy.scrollTo(f, anchor: .center) }
+                        if store.pendingFocus == f { store.pendingFocus = nil }
+                    }
                 }
                 .onChange(of: m.buffer) { _, _ in atBottom = true }
                 .overlay(alignment: .bottomTrailing) {

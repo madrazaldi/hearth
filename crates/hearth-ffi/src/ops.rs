@@ -77,6 +77,10 @@ pub enum Op {
     SetFocused {
         focused: bool,
     },
+    /// Whether the open buffer is on screen (on iPhone the sidebar can cover it).
+    SetChatVisible {
+        visible: bool,
+    },
     /// Back from the background: sockets rarely survive a suspension.
     Resume,
     /// Write debounced saves now: iOS may end a suspended app without warning.
@@ -392,8 +396,8 @@ fn active(h: &Host) -> Option<BufId> {
     h.app.active().cloned()
 }
 
-/// What the desktop's server form checks itself (`hearth-app/src/ui/settings/server_form.rs`):
-/// the engine would otherwise save these and fail only when connecting.
+/// What the desktop's server form checks itself (`hearth-app/src/ui/settings/server_form.rs`),
+/// so the form can stay open with the problem instead of the save failing out of sight.
 fn check_connection_options(c: &mut ServerConfig) -> Result<(), &'static str> {
     if c.proxy.kind != ProxyKind::None {
         c.proxy.host = c.proxy.host.trim().to_string();
@@ -511,6 +515,10 @@ fn run(h: &mut Host, op: Op) -> Value {
 
         Op::SetFocused { focused } => {
             app.set_focused(focused);
+            ok()
+        }
+        Op::SetChatVisible { visible } => {
+            h.chat_visible = visible;
             ok()
         }
         Op::FlushSaves => {
