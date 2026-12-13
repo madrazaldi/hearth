@@ -4,7 +4,7 @@ Guidance for coding agents working in this repo. See README.md for features and 
 
 ## Stack
 
-Hearth is an IRC client written in Rust. The engine (`crates/hearth-core`) runs connections, storage and the keychain on its own tokio runtime. The client state (`crates/hearth-model`) is a synchronous state machine with no UI toolkit and no async runtime. The app (`crates/hearth-app`) renders it with [GPUI Kit](https://github.com/longbridge/gpui-kit) (`gpui-kit` 0.9, pinned exactly: GPUI snapshots change API between releases, so bump it deliberately). `xtask/` holds repo chores.
+Hearth is an IRC client written in Rust. The engine (`crates/hearth-core`) runs connections, storage and the keychain on its own tokio runtime. The client state (`crates/hearth-model`) is a synchronous state machine with no UI toolkit and no async runtime. The app (`crates/hearth-app`) renders it with [GPUI Kit](https://github.com/longbridge/gpui-kit) (`gpui-kit` 0.9, pinned exactly: GPUI snapshots change API between releases, so bump it deliberately). `crates/hearth-ffi` exposes the same engine and model to the SwiftUI iOS app in `ios/` through a JSON-over-C bridge. `xtask/` holds repo chores.
 
 ## Commands
 
@@ -17,11 +17,12 @@ cargo fmt --all                             # rustfmt.toml: max_width 160
 cargo xtask screenshots                     # regenerate docs/screenshots offscreen
 cargo xtask bump <x.y.z>                    # the version lives only in the workspace Cargo.toml
 HEARTH_HOST=… HEARTH_NICK=… cargo run -p hearth-core --example probe   # headless engine smoke test
+xcodebuild -project ios/Hearth.xcodeproj -scheme Hearth -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build   # the iOS app (builds the Rust library too)
 ```
 
-Run a single test: `cargo test -p hearth-model <name>` (or `-p hearth-core`, `-p hearth-app`).
+Run a single test: `cargo test -p hearth-model <name>` (or `-p hearth-core`, `-p hearth-app`, `-p hearth-ffi`).
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Windows, plus `cargo xtask check-version`. Releases come from `.github/workflows/release.yml` on a `v*` tag (see README "Releasing"): it reruns CI, then builds installers with cargo-packager (config in `[package.metadata.packager]` of `crates/hearth-app/Cargo.toml`) into a draft release with git-cliff notes (`cliff.toml`) and a minisign-signed `latest.json` for the updater. Use conventional commit prefixes; the release notes are grouped by them. Never commit signing material.
+CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Windows, plus `cargo xtask check-version`, and builds the iOS app for the simulator. Releases come from `.github/workflows/release.yml` on a `v*` tag (see README "Releasing"): it reruns CI, then builds installers with cargo-packager (config in `[package.metadata.packager]` of `crates/hearth-app/Cargo.toml`) into a draft release with git-cliff notes (`cliff.toml`) and a minisign-signed `latest.json` for the updater. Use conventional commit prefixes; the release notes are grouped by them. Never commit signing material.
 
 ## Architecture
 
@@ -54,12 +55,17 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 - `ui/`: the views. `ui/data.rs` is the seam (`UiAction`, view structs); `ui/bind.rs` builds view data from the model. Views take plain data and emit `UiAction`s. Keep them small and reuse `ui/widgets.rs` and `ui/controls.rs`.
 - `platform/`: menus, tray, close-to-tray, notifications, dock badge, window geometry (`<data>/window.json`), single instance and `irc://` links, launch at login (`auto-launch`), `open_url` (only http, https, mailto, tel; `irc`/`ircs` are handled in the app), and the updater (cargo-packager-updater; the public key comes from `HEARTH_UPDATER_PUBKEY` at build time).
 
+**iOS (`crates/hearth-ffi`, `ios/`)**
+- `crates/hearth-ffi`: a static library. `lib.rs` is the C ABI (`include/hearth.h`, module `HearthFFI`): `hearth_open`, `hearth_call` (one JSON op in, JSON out), `hearth_free`, `hearth_close`, and a `changed` callback. `host.rs` does what `hearth-app/src/host` does (effects, timers, mock) with the model behind a mutex: calls run on Swift's thread, and a loop thread handles engine events, answers and timers. OS work goes to Swift through the snapshot's `outbox`, and pictures as base64 bytes through the `image` op. `ops.rs` is every operation; `views.rs` builds view data from the model, like `ui/bind.rs`. Carets cross as UTF-16 offsets.
+- `ios/`: a hand-written Xcode project (iOS 18, SwiftUI, `@Observable`). A build phase runs `scripts/build-rust.sh`. `Hearth/Core/Store.swift` owns the bridge and refreshes after each change; `Models.swift` mirrors the JSON in `views.rs`, so change both together. Signing settings go in the git-ignored `ios/Local.xcconfig`. The `-mock` launch argument runs the mock (`-mock -empty` for the first-run flow).
+
 ## Conventions and gotchas
 
 - **Adding a command** takes these steps:
   1. Implement it on `Core` in `crates/hearth-core/src/app.rs` (async work returns `Pending`).
   2. Add an `Effect` variant in `crates/hearth-model/src/effect.rs` (and a `Reply` if it returns data), and queue it from the model.
   3. Execute it in the app's host (`crates/hearth-app/src/host/mod.rs`), and answer it in `mock.rs` so mock mode keeps working.
+  4. Execute it in `crates/hearth-ffi/src/host.rs` too, and add an op in `ops.rs` if the iOS views need to trigger it.
 - **Settings** are a JSON blob owned by the client state (`Settings` in `crates/hearth-model/src/types.rs`, with defaults; unknown keys are dropped, missing ones defaulted). The engine reads only the keys it needs when settings are applied.
 - **The UI never touches the network.** Previews, avatars and inline images are fetched by the engine (with its SSRF guards) and handed to the views as data URLs.
 - **Sending from a buffer** goes through the model so the reply comes back to that buffer; it adds a labeled-response label.
@@ -72,5 +78,6 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Wi
 
 - **Client state:** feed raw IRC lines with `testing.rs` (`connect(app, caps, isupport)`, `feed(app, lines…)`, `sent(app)`), as the suites in `crates/hearth-model/src/tests/` do. Pin time with `set_now`.
 - **Engine:** `crates/hearth-core/tests/*.rs` run the actor against a scripted local TCP server (`tests/common`). Add a test there for protocol changes such as CAP, SASL, batches or labels.
+- **iOS bridge:** `crates/hearth-ffi/tests/mock.rs` drives the bridge through JSON calls against the mock.
 - **App:** `crates/hearth-app/tests/host_mock.rs` drives headless GPUI windows against the mock (typing, keys, overlays); `host_real.rs` runs the real engine against a scripted local server in temp directories.
 - **UI changes:** look at them with `cargo xtask screenshots` (renders offscreen, no window) or `HEARTH_MOCK=1 cargo run`. Mock environment variables: `HEARTH_VIEW=search|channels|settings|switcher|shortcuts|mentions|info|nickmenu` (with `HEARTH_NICK`), `HEARTH_TAB=<settings tab>`, `HEARTH_SERVER=<id>`, `HEARTH_THEME=light`, `HEARTH_LAYOUT=columns|compact`, `HEARTH_UPDATE=available|error`, `HEARTH_EMPTY=1`, `HEARTH_NOAVATARS=1`, `HEARTH_BUFFER=<buffer>`, `HEARTH_QUERY=<search>`, and `HEARTH_STRESS=1|live` (`#stress`, about 10k lines and 5k members, for performance). `HEARTH_BACKGROUND=1` opens the window without taking focus; `HEARTH_BACKGROUND=hidden` starts with no window.

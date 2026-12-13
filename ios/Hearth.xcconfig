@@ -1,0 +1,17 @@
+// Build settings for the iOS app. To sign for a device, put your own
+// DEVELOPMENT_TEAM and PRODUCT_BUNDLE_IDENTIFIER in ios/Local.xcconfig
+// (ignored by git); signing material never goes in the repository.
+PRODUCT_BUNDLE_IDENTIFIER = app.hearth.irc
+CODE_SIGN_STYLE = Automatic
+
+// The static library crates/hearth-ffi builds for this SDK (see scripts/build-rust.sh).
+RUST_TARGET[sdk=iphoneos*] = aarch64-apple-ios
+RUST_TARGET[sdk=iphonesimulator*] = aarch64-apple-ios-sim
+RUST_PROFILE = debug
+LIBRARY_SEARCH_PATHS = $(PROJECT_DIR)/../target/$(RUST_TARGET)/$(RUST_PROFILE)
+SWIFT_INCLUDE_PATHS = $(PROJECT_DIR)/../crates/hearth-ffi/include
+OTHER_LDFLAGS = -lhearth_ffi -framework Security -framework SystemConfiguration
+// The Rust library is built for Apple silicon simulators only.
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64
+
+#include? "Local.xcconfig"

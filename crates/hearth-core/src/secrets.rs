@@ -65,7 +65,7 @@ impl Keychain for SystemKeychain {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod platform {
     use super::keyring_result;
 
@@ -161,7 +161,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows, target_os = "linux")))]
 mod platform {
     const NONE: &str = "no keychain on this platform";
 
@@ -183,7 +183,7 @@ mod platform {
 }
 
 /// A missing entry is an absent value, not a failure.
-#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows, target_os = "linux"))]
 fn keyring_result<T>(r: keyring::Result<T>) -> Result<Option<T>, String> {
     match r {
         Ok(v) => Ok(Some(v)),

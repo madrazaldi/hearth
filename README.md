@@ -173,6 +173,19 @@ To smoke-test the engine headlessly against a real server:
 HEARTH_HOST=irc.libera.chat HEARTH_NICK=someone cargo run -p hearth-core --example probe
 ```
 
+### iOS
+
+`ios/` is a native SwiftUI app for iPhone and iPad (iOS 18 or later) that runs the same engine and client state as the desktop app, through `crates/hearth-ffi`. You need Xcode and the iOS Rust targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`).
+
+```sh
+open ios/Hearth.xcodeproj           # then run the Hearth scheme on a simulator or a device
+xcodebuild -project ios/Hearth.xcodeproj -scheme Hearth -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
+ios/scripts/build-rust.sh           # only the Rust library, for devices and the simulator
+cargo test -p hearth-ffi            # the bridge, driven through its JSON calls against the mock
+```
+
+Xcode builds the Rust library itself (a build phase runs `ios/scripts/build-rust.sh`), so the first build takes a few minutes. The `-mock` launch argument (in the scheme, disabled by default) runs the scripted session; `-mock -empty` shows the first-run screen. `HEARTH_THEME`, `HEARTH_LAYOUT`, `HEARTH_BUFFER`, `HEARTH_QUERY`, `HEARTH_TAB`, `HEARTH_SERVER` and `HEARTH_VIEW` (`settings`, `switcher`, `search`, `channels`, `mentions` or `info`) shape the mock as they do on the desktop, as environment variables or as launch arguments (`-view settings`). `-sidebar` starts with the sidebar shown on iPad. To run on a device, put your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` in `ios/Local.xcconfig`, which git ignores. There is no App Store or TestFlight build yet.
+
 ## Releasing
 
 Versions follow [semver](https://semver.org). The version lives once, in the workspace `Cargo.toml`, and CI fails if a crate or `Cargo.lock` disagrees.
@@ -207,6 +220,8 @@ Dependabot (`.github/dependabot.yml`) opens grouped monthly PRs for Cargo and Gi
 crates/hearth-core    the engine: IRC connections, log store, keychain, previews, uploads, and `Core`, every command the app calls
 crates/hearth-model   the client state: connections, buffers, incoming messages, history, unread counts, slash commands, and the scripted mock
 crates/hearth-app     the GPUI Kit app: views, the host that runs the model against the engine, and desktop integration
+crates/hearth-ffi     the bridge for the iOS app: the same host loop behind a C function that takes and returns JSON
+ios                   the SwiftUI app for iPhone and iPad
 xtask                 version bumps, release staging and screenshots (`cargo xtask`)
 ```
 
@@ -244,6 +259,11 @@ The engine runs on its own tokio runtime and hands event batches (one per burst)
 - `ui/` holds the views. `ui/theme.rs` defines the light and dark themes; `ui/keys.rs` the keyboard shortcuts.
 - `platform/` is the desktop integration: menus, tray, close-to-tray, notifications, the dock badge, opening links, and the updater.
 - `tests/` run the host headlessly against the mock and against a scripted local server; `examples/screenshots.rs` renders the docs screenshots.
+
+### iOS (`crates/hearth-ffi`, `ios/`)
+
+- `crates/hearth-ffi` is a static library with four C functions (`include/hearth.h`): `hearth_open` starts the engine and a host thread that runs the model the way the desktop host does, `hearth_call` takes one JSON operation and returns JSON (on the caller's thread, with the model behind a lock), and a callback tells Swift that something changed. `ops.rs` lists the operations, `views.rs` builds the view data (snapshots, message rows, panels), and `host.rs` is the host loop. OS work (notifications, the badge, opening links, the clipboard, shared files) comes back to Swift in the snapshot's `outbox`.
+- `ios/Hearth/Core` holds the bridge (`Bridge.swift`), the Codable mirrors of the view data (`Models.swift`) and `Store`, which refreshes the views when the library reports a change. `ios/Hearth/Views` holds the SwiftUI views. Caret positions cross the bridge as UTF-16 offsets.
 
 Config is stored as JSON in the OS app-config directory with `0600` permissions. Passwords are stored in the OS keychain (service `app.hearth.irc`). If the keychain is unavailable, they stay in the config file instead.
 

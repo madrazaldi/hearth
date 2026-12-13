@@ -3526,6 +3526,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hearth-ffi"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "hearth-core",
+ "hearth-model",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hearth-model"
 version = "0.2.0"
 dependencies = [
