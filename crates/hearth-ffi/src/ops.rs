@@ -620,7 +620,11 @@ fn run(h: &mut Host, op: Op) -> Value {
         }
 
         Op::Viewport { at_bottom, near_top, filtering } => {
-            views::viewport(app, at_bottom, near_top, filtering);
+            // A late scroll callback from a list that is leaving the screen marks nothing read.
+            if !h.chat_visible {
+                return ok();
+            }
+            views::viewport(&mut h.app, at_bottom, near_top, filtering);
             ok()
         }
         Op::Older => {

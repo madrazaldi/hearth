@@ -92,14 +92,21 @@ final class Store {
         request["op"] = op
         let reply = bridge.call(request)
         refresh()
-        if Self.navigating.contains(op) { jumps += 1 }
+        if Self.navigating.contains(op) || joinedOpen(op, args) { jumps += 1 }
         return reply
     }
 
     private static let navigating: Set<String> = [
-        "switcher_choose", "search_choose", "open_mention", "notification_tapped", "jump_to_reply", "step", "join", "open_query", "open_url",
-        "browser_join",
+        "switcher_choose", "search_choose", "open_mention", "notification_tapped", "jump_to_reply", "step", "open_query",
     ]
+
+    /// A join of the channel already open. A new one becomes the open buffer only once the
+    /// server confirms it, and the change of open buffer navigates then.
+    private func joinedOpen(_ op: String, _ args: [String: Any]) -> Bool {
+        guard op == "join" || op == "browser_join", let name = (args["channel"] ?? args["name"]) as? String,
+              let active = snapshot?.active else { return false }
+        return active.key.caseInsensitiveCompare(name) == .orderedSame
+    }
 
     /// The app came to the front or left it: presence (auto-away), whatever screen is showing.
     private func setFocused(_ focused: Bool) {
