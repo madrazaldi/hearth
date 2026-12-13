@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hearth-core", "crates/hearth-model", "crates/hearth-app", "xtask"]
+members = ["crates/hearth-core", "crates/hearth-model", "crates/hearth-app", "crates/hearth-ffi", "xtask"]
 default-members = ["crates/hearth-app"]
 resolver = "2"
 

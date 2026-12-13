@@ -58,3 +58,20 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  # The iOS app links crates/hearth-ffi as a static library; building it for the
+  # simulator catches Swift that no longer matches the bridge's JSON.
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the iOS app
+        run: xcodebuild -project ios/Hearth.xcodeproj -scheme Hearth -sdk iphonesimulator -configuration Debug -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build

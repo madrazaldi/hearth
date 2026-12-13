@@ -1,0 +1,21 @@
+[package]
+name = "hearth-ffi"
+description = "Hearth's engine and client state behind a C ABI, for the iOS app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hearth_ffi"
+# The static library is what the iOS app links; the rlib lets the tests use it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hearth-core = { path = "../hearth-core" }
+hearth-model = { path = "../hearth-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+log = "0.4"

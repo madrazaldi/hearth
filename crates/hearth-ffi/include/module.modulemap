@@ -1,0 +1,4 @@
+module HearthFFI {
+    header "hearth.h"
+    export *
+}
