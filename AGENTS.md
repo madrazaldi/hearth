@@ -23,7 +23,7 @@ xcodebuild -project ios/Hearth.xcodeproj -scheme Hearth -sdk iphonesimulator COD
 
 Run a single test: `cargo test -p hearth-model <name>` (or `-p hearth-core`, `-p hearth-app`, `-p hearth-ffi`).
 
-CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux/macOS/Windows, plus `cargo xtask check-version`, and builds the iOS app for the simulator. Releases come from `.github/workflows/release.yml` on a `v*` tag (see README "Releasing"): it reruns CI, then builds installers with cargo-packager (config in `[package.metadata.packager]` of `crates/hearth-app/Cargo.toml`) into a draft release with git-cliff notes (`cliff.toml`) and a minisign-signed `latest.json` for the updater. Use conventional commit prefixes; the release notes are grouped by them. Never commit signing material.
+CI (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on Linux (x86-64) and macOS (Apple silicon), plus `cargo xtask check-version`, and builds the iOS app for the simulator. Those are the only platforms CI and releases cover, on purpose: don't add Windows or Intel Mac jobs back. Releases come from `.github/workflows/release.yml` on a `v*` tag (see README "Releasing"): it reruns CI, then builds installers with cargo-packager (config in `[package.metadata.packager]` of `crates/hearth-app/Cargo.toml`) into a draft release with git-cliff notes (`cliff.toml`) and a minisign-signed `latest.json` for the updater. Use conventional commit prefixes; the release notes are grouped by them. Never commit signing material.
 
 ## Architecture
 

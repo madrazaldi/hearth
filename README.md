@@ -5,7 +5,7 @@
 <h1 align="center">Hearth</h1>
 
 <p align="center">
-  A modern, quiet IRC client for macOS, Windows and Linux.<br>
+  A modern, quiet IRC client for macOS, iOS and Linux.<br>
   Full IRCv3, first-class soju bouncer support, searchable local history.
 </p>
 
@@ -27,15 +27,13 @@ Get the latest installer from the [releases page](https://github.com/madrazaldi/
 
 | Platform | File |
 | --- | --- |
-| Windows | `hearth-x.y.z-windows-x86_64-setup.exe` |
 | macOS (Apple silicon) | `hearth-x.y.z-macos-aarch64.dmg` |
-| macOS (Intel) | `hearth-x.y.z-macos-x86_64.dmg` |
-| Linux | `hearth-x.y.z-linux-x86_64.AppImage` or `.deb` |
+| Linux (x86-64) | `hearth-x.y.z-linux-x86_64.AppImage` or `.deb` |
 
-The macOS app, the Windows installer and the AppImage update themselves: new versions show up under Settings › General. The `.deb` updates with your package manager.
+The macOS app and the AppImage update themselves: new versions show up under Settings › General. The `.deb` updates with your package manager. The iOS app has no download yet; [build it with Xcode](#ios). Windows and Intel Macs are neither built nor tested, though Hearth may still build there from source.
 
 > [!NOTE]
-> The macOS build is not notarized yet, so Gatekeeper blocks the first launch. Right-click Hearth in Applications and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/Hearth.app`. On Windows, SmartScreen may warn about an unrecognized app until the installers are code-signed.
+> The macOS build is not notarized yet, so Gatekeeper blocks the first launch. Right-click Hearth in Applications and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/Hearth.app`.
 
 ## Screenshots
 
@@ -165,7 +163,7 @@ cargo xtask screenshots            # regenerate docs/screenshots offscreen (no w
 
 A development run uses the same config and log directories as an installed Hearth (the identifier is still `app.hearth.irc`, and the keychain entries are the ones earlier versions wrote, so existing installs carry over). Set `HEARTH_CONFIG_DIR` and `HEARTH_DATA_DIR` to point it at throwaway data instead.
 
-CI (`.github/workflows/ci.yml`) runs on every push and pull request: formatting, clippy and the tests on Linux, macOS and Windows, and a check that every crate follows the workspace version.
+CI (`.github/workflows/ci.yml`) runs on every push and pull request: formatting, clippy and the tests on Linux (x86-64) and macOS (Apple silicon), a check that every crate follows the workspace version, and a build of the iOS app for the simulator.
 
 To smoke-test the engine headlessly against a real server:
 
@@ -192,7 +190,7 @@ Versions follow [semver](https://semver.org). The version lives once, in the wor
 
 1. Run `cargo xtask bump 0.2.0`.
 2. Commit (`chore(release): v0.2.0`), then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`. The tag must match the version.
-3. `.github/workflows/release.yml` runs CI, then builds macOS (Apple silicon and Intel), Linux and Windows installers with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) into a **draft** GitHub Release, plus the `latest.json` the updater reads. The release notes are generated from the commits since the previous tag by [git-cliff](https://git-cliff.org) (`cliff.toml`), grouped by conventional-commit type, so prefer `feat:`, `fix:` and `perf:` prefixes. The workflow can also be started by hand from the Actions tab.
+3. `.github/workflows/release.yml` runs CI, then builds macOS (Apple silicon) and Linux (x86-64) installers with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager) into a **draft** GitHub Release, plus the `latest.json` the updater reads. The release notes are generated from the commits since the previous tag by [git-cliff](https://git-cliff.org) (`cliff.toml`), grouped by conventional-commit type, so prefer `feat:`, `fix:` and `perf:` prefixes. The workflow can also be started by hand from the Actions tab.
 4. Check the draft, edit the notes if needed, and publish it. The in-app updater reads `https://github.com/madrazaldi/hearth/releases/latest/download/latest.json`, which only sees published releases.
 
 Updates are signed with [minisign](https://jedisct1.github.io/minisign/): the public key is compiled into the app, and an update whose signature does not verify is refused. Builds without a key (development builds, forks) never update themselves.
@@ -208,7 +206,7 @@ Everything below is optional; without a group's secrets the workflow still build
 | `MACOS_DEVELOPER_ID` | For example `Developer ID Application: Name (TEAMID)`. |
 | `MACOS_APPLE_ID`, `MACOS_APPLE_PASSWORD`, `MACOS_TEAM_ID` | Apple ID, app-specific password and team, to notarize. |
 
-The `ELECTROBUN_*` names the macOS secrets had before are still read. Windows and Linux builds are not code-signed, so SmartScreen warns on first run there. Without Apple secrets the macOS app is unsigned and Gatekeeper blocks the first launch (see Download).
+The `ELECTROBUN_*` names the macOS secrets had before are still read. Linux builds are not code-signed. Without Apple secrets the macOS app is unsigned and Gatekeeper blocks the first launch (see Download).
 
 To build an installer locally: `cargo install cargo-packager --locked`, then `cargo packager --release -p hearth-app`.
 
