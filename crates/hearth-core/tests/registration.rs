@@ -305,12 +305,15 @@ async fn someone_away_is_marked_away_again_during_registration() {
 async fn an_away_before_registration_is_not_sent_to_a_server_without_pre_away() {
     let (h, mut p) = start(|_| {}).await;
     p.expect("USER").await;
-    h.mgr.send("t", vec!["AWAY :early".into(), "PRIVMSG #a :still sent".into()]).unwrap();
-    assert_eq!(p.line().await, "PRIVMSG #a :still sent");
+    h.mgr.send("t", vec!["AWAY :early".into(), "PRIVMSG #a :one".into(), "PRIVMSG #a :two".into()]).unwrap();
     p.send(":srv CAP * LS :server-time").await;
     p.expect("CAP REQ").await;
     p.send(":srv CAP * ACK :server-time").await;
     assert_eq!(p.line().await, "CAP END");
+    // The server would answer the rest with a 451, so it waits until we are registered.
+    p.welcome().await;
+    assert_eq!(p.expect("PRIVMSG").await, "PRIVMSG #a :one");
+    assert_eq!(p.expect("PRIVMSG").await, "PRIVMSG #a :two");
     h.mgr.disconnect_all();
 }
 

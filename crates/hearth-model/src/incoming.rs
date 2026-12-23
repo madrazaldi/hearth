@@ -2,7 +2,7 @@
 
 use crate::buffer::{BufferKind, ListEntry, Member};
 use crate::conn::{ChannelInfo, ChannelList};
-use crate::effect::Secret;
+use crate::effect::{Effect, Secret};
 use crate::env::Timer;
 use crate::history;
 use crate::irc::{msg_time, parse_attrs, parse_ctcp, parse_mask, parse_time};
@@ -212,8 +212,9 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             if is_self {
                 let pending = conn.pending_keys.remove(&key);
                 let b = conn.buf_mut(&key).unwrap();
-                b.joined = true;
+                let was_in = std::mem::replace(&mut b.joined, true);
                 b.want_joined = true;
+                b.rejoining = false;
                 if let Some(k) = pending {
                     b.join_key = k;
                 }
@@ -221,17 +222,30 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                 b.lists.clear();
                 // Modes from before we left may be stale; 324 brings the current set after NAMES.
                 b.reset_modes(Vec::new());
-                b.who_after_names = true;
+                b.details_due = true;
+                b.naming = true;
+                let unsent = std::mem::take(&mut b.past.marker_unsent);
+                // Asked for as soon as we were connected, when it is the buffer that was open.
+                let asked = b.past.fresh && !was_in;
                 b.touch();
+                if unsent {
+                    app.env.schedule(2000, Timer::MarkRead { conn: conn.id.clone(), key: key.clone() });
+                }
                 if app.pending_active.get(&conn.id) == Some(&conn.fold(chan)) {
                     app.pending_active.remove(&conn.id);
                     app.open_in(conn, &key);
                 } else {
                     app.maybe_restore_active(conn, &key);
+                    app.leave_the_bouncer(conn, &key);
                 }
                 conn.save_buffers_soon();
-                let mode = if conn.buf(&key).is_some_and(|b| !b.lines().is_empty()) { history::HistMode::After } else { history::HistMode::Latest };
-                history::fetch_history(app, conn, &key, mode);
+                if !asked {
+                    history::queue_catch_up(conn, &key);
+                }
+                // Joined just now rather than restored: the log may know it from before.
+                if conn.buf(&key).is_some_and(|b| b.lines().is_empty()) {
+                    history::read_log(app, conn, &key);
+                }
                 return;
             }
             let account = (conn.has("extended-join") && m.param(1) != "*" && m.params.len() > 1).then(|| m.param(1).to_string());
@@ -265,6 +279,8 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             if is_self {
                 b.joined = false;
                 b.want_joined = false;
+                b.rejoining = false;
+                b.past.fresh = false;
                 b.clear_members();
                 b.touch();
                 conn.save_buffers_soon();
@@ -285,6 +301,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             let b = conn.buf_mut(&key).unwrap();
             if me {
                 b.joined = false;
+                b.past.fresh = false;
                 b.clear_members();
                 b.touch();
             } else {
@@ -298,6 +315,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
             if conn.metadata.remove(&fk).is_some() {
                 conn.touch_roster();
             }
+            let mut shown = Vec::new();
             for key in conn.keys() {
                 let line = {
                     let mut l = base.line(app, LineType::Quit);
@@ -311,8 +329,10 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                     if b.typing.remove(&nick).is_some() {
                         b.touch();
                     }
+                    shown.push(key);
                 }
             }
+            log_event(app, conn, shown, m);
         }
 
         "NICK" => {
@@ -326,6 +346,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                 conn.touch_roster();
             }
             // Keys snapshot: renaming a query re-files it under another key.
+            let mut shown = Vec::new();
             for key in conn.keys() {
                 let (mem, is_query, is_any_query) = {
                     let b = conn.buf(&key).unwrap();
@@ -342,6 +363,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                     let mut l = base.line(app, LineType::Nick);
                     l.target = Some(next.clone());
                     put(conn, &key, l);
+                    shown.push(key.clone());
                 }
                 // A case-only change folds to the same key, so the buffer is still "free".
                 if is_query && free {
@@ -351,6 +373,7 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                     conn.save_buffers_soon();
                 }
             }
+            log_event(app, conn, shown, m);
             if is_self {
                 let mut l = base.line(app, LineType::Nick);
                 l.target = Some(next);
@@ -415,6 +438,11 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
                 let b = conn.buf_mut(&key).unwrap();
                 if ts > b.read_marker {
                     b.set_read_marker(ts);
+                    // Read further on another device than the divider shows: it is placed again with what was missed.
+                    if b.past.divider_unsure && ts > b.divider {
+                        b.divider = 0;
+                    }
+                    conn.save_markers_soon();
                 }
             }
         }
@@ -457,10 +485,39 @@ pub(crate) fn handle_message(app: &mut App, conn: &mut Conn, m: &IrcMessage) {
 
         "REGISTER" | "VERIFY" => on_registration(app, conn, m, &base),
 
+        // The bouncer had joined everything it was going to before it answered.
+        "PONG" if m.params.last().is_some_and(|t| t == crate::saved::JOINED_TOKEN) => crate::saved::joins_done(app, conn),
         "PING" | "PONG" | "CAP" | "AUTHENTICATE" | "BATCH" | "ACK" => {}
 
         cmd if cmd.len() == 3 && cmd.bytes().all(|b| b.is_ascii_digit()) => on_numeric(app, conn, m, time),
         _ => {}
+    }
+}
+
+/// The engine logs what names its buffer; only we know where these lines went.
+fn log_event(app: &App, conn: &Conn, targets: Vec<String>, m: &IrcMessage) {
+    if !targets.is_empty() && app.settings.store_logs {
+        app.env.emit(Effect::LogEvent { conn: conn.id.clone(), targets, msg: m.clone() });
+    }
+}
+
+/// Ask for a channel's modes, and with one WHO for the details NAMES lacks.
+/// Only once it is looked at: a bouncer passes these on to the network, and
+/// for dozens of channels at once they would hold up everything sent after.
+pub(crate) fn ask_details(conn: &mut Conn, key: &str) {
+    let Some(b) = conn.buf_mut(key).filter(|b| b.joined && b.details_due && !b.naming) else { return };
+    b.details_due = false;
+    let chan = b.name.clone();
+    // A huge channel would flood us.
+    let ask = b.member_count() <= WHO_MAX_MEMBERS;
+    conn.send(format!("MODE {chan}"));
+    if ask {
+        conn.who_pending.insert(key.to_string());
+        if conn.isupport.contains_key("WHOX") {
+            conn.send(format!("WHO {chan} %tcuhnfar,{WHOX_TOKEN}"));
+        } else {
+            conn.send(format!("WHO {chan}"));
+        }
     }
 }
 
@@ -1016,24 +1073,16 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
             conn.buf_mut(&key).unwrap().names_acc = Some(acc);
         }
         "366" => {
-            let chan = at(1).to_string();
-            let Some(b) = conn.buffer_mut(&chan) else { return };
+            let Some(b) = conn.buffer_mut(at(1)) else { return };
             if let Some(acc) = b.names_acc.take() {
                 b.set_members(acc);
             }
-            // One WHO per join, for the details NAMES lacks; a huge channel would flood us.
-            let joined_now = std::mem::take(&mut b.who_after_names);
-            let ask = joined_now && b.member_count() <= WHO_MAX_MEMBERS;
-            if joined_now {
-                conn.send(format!("MODE {chan}"));
+            if std::mem::take(&mut b.naming) {
+                b.stamp_prefixes();
             }
-            if ask {
-                conn.who_pending.insert(conn.fold(&chan));
-                if conn.isupport.contains_key("WHOX") {
-                    conn.send(format!("WHO {chan} %tcuhnfar,{WHOX_TOKEN}"));
-                } else {
-                    conn.send(format!("WHO {chan}"));
-                }
+            let id = b.id();
+            if app.active.as_ref() == Some(&id) {
+                ask_details(conn, &id.key);
             }
         }
         // WHO: <client> <channel> <user> <host> <server> <nick> <flags> :<hops> <realname>
@@ -1217,6 +1266,10 @@ fn on_numeric(app: &mut App, conn: &mut Conn, m: &IrcMessage, time: i64) {
                 // Unlabeled errors about a channel or nick belong with that conversation,
                 // not whatever the user happens to be looking at.
                 let about = if label.is_none() && TARGET_ERRORS.contains(&code) { conn.key_of(at(1)) } else { None };
+                // Restored, but we can't get back in.
+                if let Some(b) = about.as_ref().and_then(|k| conn.buf_mut(k)) {
+                    b.rejoining = false;
+                }
                 let key = about.unwrap_or_else(|| app.here_in(conn, label));
                 let n = rest.len();
                 let text = rest.iter().enumerate().filter(|(i, x)| *i + 1 < n || !x.is_empty()).map(|(_, x)| x.as_str()).collect::<Vec<_>>().join(" ");

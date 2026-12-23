@@ -28,6 +28,7 @@ pub(crate) fn mark_read(conn: &mut Conn, key: &str) {
         return;
     }
     b.set_read_marker(last);
+    conn.save_markers_soon();
     if key.is_empty() || !has_marker {
         return;
     }

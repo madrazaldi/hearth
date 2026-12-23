@@ -116,6 +116,8 @@ pub struct ChatWindow {
     rebuilds: Rebuilds,
     topic_open: bool,
     last_active: Option<BufId>,
+    /// A buffer opened while the window was in the back: the composer takes the focus once it is in front.
+    compose_when_active: bool,
     theme: Theme,
     /// The menu on a nick or a message, where it opened.
     popup: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
@@ -184,6 +186,9 @@ impl ChatWindow {
                 // macOS and Windows announce no change to reduced motion; read it again on coming back.
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 this.act(cx, move |app| app.set_focused(active));
+                if active && std::mem::take(&mut this.compose_when_active) && window.focused(cx).is_none() && this.uncovered() {
+                    this.composer.update(cx, |c, cx| c.focus(window, cx));
+                }
             }),
         ];
         cx.set_global(ShellHandle(cx.weak_entity()));
@@ -210,6 +215,7 @@ impl ChatWindow {
             rebuilds: Rebuilds::default(),
             topic_open: false,
             last_active: None,
+            compose_when_active: false,
             theme,
             popup: None,
             pointer: point(px(0.), px(0.)),
@@ -361,8 +367,12 @@ impl ChatWindow {
         }
         self.reconcile(window, cx);
         // Opening a buffer from the sidebar or the switcher leaves typing where it belongs.
-        if switched && self.shown.is_none() && self.welcome.is_none() && self.popup.is_none() && window.is_window_active() {
-            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        // At launch the buffer is there before the window comes to the front, so it waits for that.
+        if switched && self.uncovered() {
+            self.compose_when_active = !window.is_window_active();
+            if !self.compose_when_active {
+                self.composer.update(cx, |c, cx| c.focus(window, cx));
+            }
         }
         cx.notify();
     }
@@ -677,6 +687,11 @@ impl ChatWindow {
             Some(id) if app.can_upload(id) => format!("Drop to upload to {}", app.conn(&id.conn).map(|c| c.name().to_string()).unwrap_or_default()),
             _ => "This server does not accept file uploads".to_string(),
         }
+    }
+
+    /// Nothing lies over the conversation.
+    fn uncovered(&self) -> bool {
+        self.shown.is_none() && self.welcome.is_none() && self.popup.is_none()
     }
 
     /// `typed` was pressed while nothing had the keyboard: the composer takes the focus and the

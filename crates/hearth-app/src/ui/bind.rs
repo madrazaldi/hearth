@@ -118,7 +118,7 @@ pub fn header(h: &Hearth) -> Option<HeaderView> {
         topic,
         topic_note,
         subtitle: subtitle.filter(|s| !s.is_empty()),
-        joined: b.joined,
+        joined: b.is_in(),
         level,
         online: (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten(),
         member_count: b.member_count(),

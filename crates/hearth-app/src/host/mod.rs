@@ -426,6 +426,8 @@ impl Hearth {
             }
             Effect::SaveBuffers { conn, buffers } => self.spawn_unit(core.save_buffers(&conn, buffers), "Couldn't save the buffer list", cx),
             Effect::SaveServer { req, server } => self.spawn_request(req, core.save_server(server.0), Reply::Server, cx),
+            Effect::LoadSessions { req } => self.spawn_request(req, core.load_sessions(), Reply::Sessions, cx),
+            Effect::LogEvent { conn, targets, msg } => core.log_event(&conn, targets, msg),
             Effect::LoadBuffers { req, conn } => self.spawn_request(req, core.load_buffers(&conn), Reply::Buffers, cx),
             Effect::History { req, conn, kind, target, line } => self.spawn_request(req, core.history(&conn, kind.as_str(), target, line), Reply::Messages, cx),
             Effect::LocalHistory { req, conn, target, before, after, limit } => {

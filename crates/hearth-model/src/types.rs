@@ -8,7 +8,7 @@ pub use hearth_core::config::{Config, SaslMechanism, ServerConfig};
 pub use hearth_core::irc::events::{Event as IrcEvent, Status as ConnStatus};
 pub use hearth_core::irc::message::{Message as IrcMessage, Source};
 pub use hearth_core::preview::Preview;
-pub use hearth_core::store::{SavedBuffer, SearchHit, SearchQuery};
+pub use hearth_core::store::{SavedBuffer, SavedSession, SearchHit, SearchQuery, SessionInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

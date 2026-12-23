@@ -11,6 +11,7 @@ use hearth_model::buffer::BufId;
 use hearth_model::types::{ConnStatus, ServerConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 struct Server {
     port: u16,
     received: Arc<Mutex<Vec<String>>>,
+    /// Registrations go unanswered while this is set, like a server that takes its time.
+    stalled: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -26,13 +29,15 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Mutex::new(Vec::new()));
         let log = received.clone();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let stall = stalled.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let log = log.clone();
-                std::thread::spawn(move || serve(stream, log));
+                let (log, stall) = (log.clone(), stall.clone());
+                std::thread::spawn(move || serve(stream, log, stall));
             }
         });
-        Server { port, received }
+        Server { port, received, stalled }
     }
 
     fn said(&self, line: &str) -> bool {
@@ -40,7 +45,7 @@ impl Server {
     }
 }
 
-fn serve(stream: TcpStream, log: Arc<Mutex<Vec<String>>>) {
+fn serve(stream: TcpStream, log: Arc<Mutex<Vec<String>>>, stalled: Arc<AtomicBool>) {
     let mut out = stream.try_clone().unwrap();
     let mut send = move |line: String| {
         let _ = out.write_all(format!("{line}\r\n").as_bytes());
@@ -51,6 +56,9 @@ fn serve(stream: TcpStream, log: Arc<Mutex<Vec<String>>>) {
         match cmd {
             "CAP" if rest.starts_with("LS") => send(":srv CAP * LS :".into()),
             "CAP" if rest.starts_with("END") => {
+                while stalled.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 send(format!(":srv 001 {nick} :Welcome"));
                 send(format!(":srv 005 {nick} CHANTYPES=# PREFIX=(ov)@+ NETWORK=Testnet :are supported by this server"));
                 send(format!(":srv 376 {nick} :End of MOTD"));
@@ -132,23 +140,39 @@ fn connects_chats_and_remembers_across_a_restart() {
     wait(&cx, "our message to reach the server", |_| server.said("PRIVMSG #test :hi from the test"));
     wait(&cx, "our message to echo into the buffer", |h| texts(h, &id).iter().any(|t| t == "hi from the test"));
 
-    // Quit the way the app does: QUIT goes out and the log is flushed and closed.
-    cx.update(|app| host(app).core().expect("real mode").close());
+    // Quit the way the app does: what still waits on a timer is saved, QUIT goes out and the log is flushed and closed.
+    cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |app| app.flush_saves())));
+    let core = cx.update(|app| host(app).core().expect("real mode").clone());
+    let left = hearth_core::runtime::spawn(core.shutdown_gracefully(Duration::from_secs(5)));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !left.is_finished() {
+        assert!(Instant::now() < until, "the engine never shut down");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    core.close();
     drop(cx);
     assert!(data.join("hearth.db").is_file());
     assert!(config.join("config.json").is_file());
 
-    // Second run on the same directories: the saved server reconnects on its own
-    // and the earlier conversation is read back from hearth.db.
+    // Second run on the same directories: the channel and the earlier conversation
+    // are there from hearth.db while the server has yet to answer.
+    server.stalled.store(true, Ordering::SeqCst);
     let cx = TestAppContext::single();
     boot(&cx);
-    wait(&cx, "the saved server to reconnect", |h| h.app.conn(&id).is_some_and(|c| c.status == ConnStatus::Connected));
+    wait(&cx, "the channel from the last run", |h| h.app.conn(&id).is_some_and(|c| c.buffer("#test").is_some()));
     let buf = BufId::new(id.clone(), "#test");
     cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |app| app.open(&buf))));
-    wait(&cx, "history from the local log", |h| {
+    let both = |h: &Hearth| {
         let lines = texts(h, &id);
         lines.iter().any(|t| t == "hello from alice") && lines.iter().any(|t| t == "hi from the test")
-    });
+    };
+    wait(&cx, "history from the local log", both);
+    assert!(cx.update(|app| host(app).app.conn(&id).is_some_and(|c| c.status != ConnStatus::Connected)), "none of it waited for the server");
+
+    server.stalled.store(false, Ordering::SeqCst);
+    wait(&cx, "the saved server to reconnect", |h| h.app.conn(&id).is_some_and(|c| c.status == ConnStatus::Connected));
+    assert!(cx.update(|app| both(host(app))), "the history stays once connected");
+    assert_eq!(cx.update(|app| texts(host(app), &id).iter().filter(|t| *t == "hi from the test").count()), 1);
     cx.update(|app| host(app).core().expect("real mode").close());
     drop(cx);
     let _ = std::fs::remove_dir_all(base);

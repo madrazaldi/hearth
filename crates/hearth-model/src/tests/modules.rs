@@ -122,7 +122,7 @@ fn subscribes_watched_nicks_and_open_queries_on_connect() {
     connect(&mut app, &[], &[("MONITOR", "100")]);
     for e in requests(&mut app) {
         if let Effect::LoadBuffers { req, .. } = e {
-            app.resolve(req, Ok(Reply::Buffers(vec![SavedBuffer { name: "bob".into(), kind: "query".into(), key: String::new() }])));
+            app.resolve(req, Ok(Reply::Buffers(vec![SavedBuffer { name: "bob".into(), kind: "query".into(), key: String::new(), read: 0 }])));
         }
     }
     advance(&mut app, 2000);

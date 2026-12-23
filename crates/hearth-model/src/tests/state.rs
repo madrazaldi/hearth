@@ -164,7 +164,7 @@ fn tracks_monitor_presence_and_announces_watched_nicks() {
 }
 
 fn saved(name: &str, kind: &str, key: &str) -> SavedBuffer {
-    SavedBuffer { name: name.into(), kind: kind.into(), key: key.into() }
+    SavedBuffer { name: name.into(), kind: kind.into(), key: key.into(), read: 0 }
 }
 
 #[test]
@@ -228,12 +228,19 @@ fn falls_back_to_the_local_log_without_chathistory() {
     connect(&mut app, &[], &[]);
     feed(&mut app, &[":me!u@h JOIN #a", "@time=2026-01-01T00:00:10.000Z :ann!a@h PRIVMSG #a :live"]);
     let id = id_of(&app, "#a");
+    // Joining read what the log had; nothing.
+    for e in requests(&mut app) {
+        if let Effect::LocalHistory { req, .. } = e {
+            app.resolve(req, Ok(Reply::Messages(Vec::new())));
+        }
+    }
+    assert_eq!(buf(&app, "#a").history, HistoryState::Done);
+    app.buffer_mut(&id).unwrap().past = Default::default();
     app.buffer_mut(&id).unwrap().history = HistoryState::Idle;
-    requests(&mut app);
     app.fetch_history(&id, HistMode::Before);
     let req = requests(&mut app).into_iter().find_map(|e| match e {
         Effect::LocalHistory { req, conn, target, before, after, limit } => {
-            assert_eq!((conn.as_str(), target.as_str(), before, after, limit), ("c", "#a", parse_time("2026-01-01T00:00:10.000Z"), None, 100));
+            assert_eq!((conn.as_str(), target.as_str(), before, after, limit), ("c", "#a", parse_time("2026-01-01T00:00:10.000Z"), None, 200));
             Some(req)
         }
         _ => None,

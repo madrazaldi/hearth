@@ -11,16 +11,38 @@ use std::sync::{Arc, Mutex};
 /// (a debounce), which is what every use here wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Timer {
-    SaveBuffers { conn: String },
-    MarkRead { conn: String, key: String },
-    Rejoin { conn: String },
-    FetchTargets { conn: String },
-    MetadataSync { conn: String, target: String },
-    ToastExpire { id: u64 },
+    SaveBuffers {
+        conn: String,
+    },
+    MarkRead {
+        conn: String,
+        key: String,
+    },
+    Rejoin {
+        conn: String,
+    },
+    /// Channels restored from last time have had long enough to be rejoined.
+    Settle {
+        conn: String,
+    },
+    FetchTargets {
+        conn: String,
+    },
+    MetadataSync {
+        conn: String,
+        target: String,
+    },
+    ToastExpire {
+        id: u64,
+    },
     SaveSettings,
     SaveDrafts,
-    SearchDebounce { run: u64 },
-    ClearFlash { line: u64 },
+    SearchDebounce {
+        run: u64,
+    },
+    ClearFlash {
+        line: u64,
+    },
 }
 
 struct Inner {
@@ -124,6 +146,17 @@ impl Env {
         let mut timers = self.0.timers.lock().unwrap();
         timers.retain(|(_, x)| *x != t);
         timers.push((due, t));
+    }
+
+    /// Like [`Env::schedule`], but an equal timer already set keeps its time.
+    pub fn schedule_once(&self, delay_ms: i64, t: Timer) {
+        if !self.is_scheduled(&t) {
+            self.schedule(delay_ms, t);
+        }
+    }
+
+    pub fn is_scheduled(&self, t: &Timer) -> bool {
+        self.0.timers.lock().unwrap().iter().any(|(_, x)| x == t)
     }
 
     pub fn cancel(&self, t: &Timer) {

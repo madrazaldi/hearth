@@ -99,6 +99,10 @@ pub struct Conn {
     pub search_per_target: bool,
     pub(crate) ctcp_warned: i64,
     pub registration: Option<Registration>,
+    /// Buffers whose missed lines are about to be asked for, each with the time of its newest line.
+    pub(crate) catch_ups: Vec<(String, Option<i64>)>,
+    /// The bouncer's name for this network as of last time, until it says so again.
+    pub(crate) saved_name: String,
     name: String,
     prefix: PrefixMap,
     fold: Fold,
@@ -144,6 +148,8 @@ impl Conn {
             search_per_target: false,
             ctcp_warned: 0,
             registration: None,
+            catch_ups: Vec::new(),
+            saved_name: String::new(),
             name: id.into(),
             prefix: PrefixMap::default(),
             fold,
@@ -172,16 +178,26 @@ impl Conn {
         &self.prefix
     }
 
-    pub(crate) fn set_isupport(&mut self, isupport: BTreeMap<String, String>) {
+    /// Returns the buffers whose key changed with the casemapping, as (old, new).
+    pub(crate) fn set_isupport(&mut self, isupport: BTreeMap<String, String>) -> Vec<(String, String)> {
         self.isupport = isupport;
         self.prefix = parse_prefix(&self.isupport);
-        self.fold = Fold::from_isupport(self.isupport.get("CASEMAPPING").map(String::as_str));
-        let fold = self.fold;
-        self.server.set_fold(fold);
-        for b in self.buffers.values_mut() {
-            b.set_fold(fold);
+        let fold = Fold::from_isupport(self.isupport.get("CASEMAPPING").map(String::as_str));
+        let mut moved = Vec::new();
+        if fold != self.fold {
+            self.fold = fold;
+            self.server.set_fold(fold);
+            for (old, mut b) in std::mem::take(&mut self.buffers) {
+                b.set_fold(fold);
+                let new = b.key();
+                if new != old {
+                    moved.push((old, new.clone()));
+                }
+                self.buffers.insert(new, b);
+            }
         }
         self.touch_roster();
+        moved
     }
 
     /// Bumps when what a member list shows besides the members changes: the
@@ -400,6 +416,13 @@ impl Conn {
             return;
         }
         self.env.schedule(500, Timer::SaveBuffers { conn: self.id.clone() });
+    }
+
+    /// The read markers moved: kept too, but in no hurry, as they do so with every line read.
+    pub(crate) fn save_markers_soon(&self) {
+        if self.buffers_loaded && !self.is_control() {
+            self.env.schedule_once(5000, Timer::SaveBuffers { conn: self.id.clone() });
+        }
     }
 
     // ── Metadata ─────────────────────────────────────────────
