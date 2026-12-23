@@ -147,7 +147,9 @@ pub(crate) fn restore_buffers(app: &mut App, conn: &mut Conn) {
 /// The answer to `LoadBuffers`: reopen what was saved, then finish connecting.
 pub(crate) fn restore_done(app: &mut App, conn_id: &str, result: Result<Reply, String>) {
     app.with_conn(conn_id, |app, conn| {
+        let mut known = None;
         if let Ok(Reply::Buffers(saved)) = result {
+            known = Some(saved.iter().map(|s| conn.fold(&s.name)).collect::<Vec<_>>());
             for s in saved {
                 // Bouncers keep their own channel list; only restore conversations there.
                 if s.kind == "channel" && conn.netid.is_some() {
@@ -170,6 +172,10 @@ pub(crate) fn restore_done(app: &mut App, conn_id: &str, result: Result<Reply, S
             }
         }
         conn.buffers_loaded = true;
+        // Nothing is saved until the list is loaded, and the server may have been quicker than the disk.
+        if known.is_some_and(|known| saved_list(conn).iter().any(|b| !known.contains(&conn.fold(&b.name)))) {
+            conn.save_buffers_soon();
+        }
         app.finish_connected(conn);
     });
 }

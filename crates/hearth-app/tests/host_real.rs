@@ -140,6 +140,9 @@ fn connects_chats_and_remembers_across_a_restart() {
     wait(&cx, "our message to reach the server", |_| server.said("PRIVMSG #test :hi from the test"));
     wait(&cx, "our message to echo into the buffer", |h| texts(h, &id).iter().any(|t| t == "hi from the test"));
 
+    // On a slow disk all of the above can be over before the list of saved buffers is read, and until then none is written.
+    wait(&cx, "the saved buffers to be read", |h| h.app.conn(&id).is_some_and(|c| c.buffers_loaded));
+
     // Quit the way the app does: what still waits on a timer is saved, QUIT goes out and the log is flushed and closed.
     cx.update(|app| hearth(app).update(app, |h, cx| h.act(cx, |app| app.flush_saves())));
     let core = cx.update(|app| host(app).core().expect("real mode").clone());

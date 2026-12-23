@@ -200,6 +200,31 @@ fn a_key_from_a_link_outlives_the_saved_one() {
 }
 
 #[test]
+fn a_join_before_the_saved_list_is_read_is_saved_once_it_is() {
+    let mut app = new_app();
+    connect(&mut app, &[], &[]);
+    let load = requests(&mut app).into_iter().find_map(|e| match e {
+        Effect::LoadBuffers { req, .. } => Some(req),
+        _ => None,
+    });
+    let saves = |app: &mut crate::App| -> Vec<Vec<String>> {
+        let of = |e| match e {
+            Effect::SaveBuffers { buffers, .. } => Some(buffers.into_iter().map(|b| b.name).collect()),
+            _ => None,
+        };
+        effects(app).into_iter().filter_map(of).collect()
+    };
+    feed(&mut app, &[":me!u@h JOIN #early"]);
+    advance(&mut app, 600);
+    assert!(saves(&mut app).is_empty(), "it would overwrite the list that is still to be read");
+    app.resolve(load.expect("asks for the saved buffers"), Ok(Reply::Buffers(vec![saved("#old", "channel", "")])));
+    advance(&mut app, 600);
+    let mut last = saves(&mut app).pop().expect("the list is saved");
+    last.sort();
+    assert_eq!(last, ["#early", "#old"]);
+}
+
+#[test]
 fn saves_the_buffer_list_and_forgets_parted_channels() {
     let mut app = new_app();
     connect(&mut app, &[], &[]);
