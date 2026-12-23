@@ -9,7 +9,7 @@ use hearth_core::certs::CertInfo;
 use hearth_core::export::ExportFormat;
 use hearth_core::irc::message::Message as IrcMessage;
 use hearth_core::preview::Preview;
-use hearth_core::store::{SavedBuffer, SearchHit, SearchQuery};
+use hearth_core::store::{SavedBuffer, SavedSession, SearchHit, SearchQuery};
 use std::fmt;
 
 /// Identifies a request, so its answer finds the code that was waiting for it.
@@ -75,6 +75,8 @@ pub enum Effect {
     SaveSettings { settings: Settings },
     /// `Core::save_buffers(conn, buffers)`; already debounced.
     SaveBuffers { conn: String, buffers: Vec<SavedBuffer> },
+    /// `Core::log_event(conn, targets, msg)`: someone quit or changed nick; `targets` are the folded names of the buffers that show it.
+    LogEvent { conn: String, targets: Vec<String>, msg: IrcMessage },
 
     // ── Host (OS) integration ────────────────────────────────
     /// Show a system notification. Clicking it should call `App::jump_to` on `target`.
@@ -91,6 +93,8 @@ pub enum Effect {
     // ── Requests: answer with `App::resolve(req, result)` ─────
     /// `Core::save_server`. Answer: `Reply::Server`.
     SaveServer { req: ReqId, server: Secret<ServerConfig> },
+    /// `Core::load_sessions()`. Answer: `Reply::Sessions`.
+    LoadSessions { req: ReqId },
     /// `Core::load_buffers(conn)`. Answer: `Reply::Buffers`.
     LoadBuffers { req: ReqId, conn: String },
     /// `Core::history(conn, kind.as_str(), target, line)`. Answer: `Reply::Messages`.
@@ -124,6 +128,7 @@ impl Effect {
     pub fn req(&self) -> Option<ReqId> {
         match self {
             Effect::SaveServer { req, .. }
+            | Effect::LoadSessions { req }
             | Effect::LoadBuffers { req, .. }
             | Effect::History { req, .. }
             | Effect::LocalHistory { req, .. }
@@ -150,6 +155,7 @@ pub enum Reply {
     Messages(Vec<IrcMessage>),
     Hits(Vec<SearchHit>),
     Buffers(Vec<SavedBuffer>),
+    Sessions(Vec<SavedSession>),
     Preview(Preview),
     Text(String),
     Server(ServerConfig),

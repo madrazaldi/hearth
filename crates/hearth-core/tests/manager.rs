@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use hearth_core::irc::events::Event;
 use hearth_core::irc::manager::child_id;
+use std::collections::HashMap;
 
 const BOUNCER_CAPS: &str = "batch soju.im/bouncer-networks soju.im/bouncer-networks-notify";
 
@@ -94,6 +95,129 @@ async fn bouncer_networks_come_and_go_live() {
     h.mgr.disconnect("t", Some("bye".into()));
     assert_eq!(control.closed().await, vec!["QUIT :bye"]);
     assert_eq!(child.closed().await.last().map(String::as_str), Some("QUIT :bye"));
+}
+
+/// Register the bouncer's own connection.
+async fn register_control(p: &mut Peer) {
+    p.expect("CAP LS").await;
+    p.send(&format!(":srv CAP * LS :{BOUNCER_CAPS}")).await;
+    let req = p.expect("CAP REQ").await;
+    p.send(&format!(":srv CAP * ACK :{}", req.split_once(" :").unwrap().1)).await;
+    assert_eq!(p.line().await, "CAP END");
+    p.welcome().await;
+}
+
+/// The two connections a bouncer with one known network makes, whichever order they arrive in.
+async fn accept_both(h: &Harness) -> (Peer, Peer) {
+    (Peer::accept(&h.listener).await, Peer::accept(&h.listener).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn known_networks_connect_without_waiting_for_the_bouncer_to_list_them() {
+    let h = Harness::new().await;
+    h.db.save_network("t/7", "t", "7", Some("Libera"));
+    h.db.save_network("t/8", "t", "8", Some("Gone"));
+    h.db.flush();
+    h.mgr.connect(&h.server());
+    let mut peers = vec![Peer::accept(&h.listener).await, Peer::accept(&h.listener).await, Peer::accept(&h.listener).await];
+    // None has registered yet, so none waited for another.
+    wait_count(&h.events, 2, |e| added(e, "t/7") || added(e, "t/8")).await;
+
+    // Which socket is whose shows once they bind.
+    let mut control = None;
+    let mut children = HashMap::new();
+    for mut p in peers.drain(..) {
+        p.expect("CAP LS").await;
+        p.send(&format!(":srv CAP * LS :{BOUNCER_CAPS}")).await;
+        let req = p.expect("CAP REQ").await;
+        p.send(&format!(":srv CAP * ACK :{}", req.split_once(" :").unwrap().1)).await;
+        match p.line().await.strip_prefix("BOUNCER BIND ") {
+            Some(netid) => {
+                assert_eq!(p.line().await, "CAP END");
+                children.insert(netid.to_string(), p);
+            }
+            None => control = Some(p),
+        }
+    }
+    let mut control = control.expect("the bouncer's own connection");
+    children.get_mut("7").unwrap().welcome().await;
+    control.welcome().await;
+    // The bouncer lists what it has now: 8 was deleted elsewhere, 9 is new.
+    control.send("BATCH +n soju.im/bouncer-networks").await;
+    control.send("@batch=n BOUNCER NETWORK 7 name=Libera;state=connected").await;
+    control.send("@batch=n BOUNCER NETWORK 9 name=OFTC;state=connected").await;
+    control.send("BATCH -n").await;
+    wait_event(&h.events, "the deleted network to go", |e| removed(e, "t/8")).await;
+    wait_event(&h.events, "the new network", |e| added(e, "t/9")).await;
+    assert_eq!(count(&h.events, |e| added(e, "t/7")), 1);
+    assert_eq!(count(&h.events, |e| removed(e, "t/7")), 0);
+    h.db.flush();
+    assert_eq!(h.db.known_networks("t"), ["7", "9"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_the_bouncer_refuses_is_dropped_and_forgotten() {
+    let h = Harness::new().await;
+    h.db.save_network("t/7", "t", "7", None);
+    h.db.flush();
+    h.mgr.connect(&h.server());
+    let (a, b) = accept_both(&h).await;
+    for mut p in [a, b] {
+        p.expect("CAP LS").await;
+        p.send(&format!(":srv CAP * LS :{BOUNCER_CAPS}")).await;
+        let req = p.expect("CAP REQ").await;
+        p.send(&format!(":srv CAP * ACK :{}", req.split_once(" :").unwrap().1)).await;
+        if p.line().await == "BOUNCER BIND 7" {
+            p.send("FAIL BOUNCER INVALID_NETID 7 :Unknown network ID").await;
+        }
+    }
+    wait_event(&h.events, "the network to go", |e| removed(e, "t/7")).await;
+    h.db.flush();
+    assert!(h.db.known_networks("t").is_empty());
+    assert!(Peer::try_accept(&h.listener, ms(300)).await.is_none(), "it is not retried");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_network_never_registers_where_there_is_no_bouncer() {
+    let h = Harness::new().await;
+    h.db.save_network("t/7", "t", "7", None);
+    h.db.flush();
+    h.mgr.connect(&h.server());
+    let (mut a, mut b) = accept_both(&h).await;
+    let mut ended = 0;
+    for p in [&mut a, &mut b] {
+        p.expect("CAP LS").await;
+        p.send(":srv CAP * LS :batch").await;
+        p.expect("CAP REQ").await;
+        p.send(":srv CAP * ACK :batch").await;
+        // One is the server's own connection, and goes on; the other leaves instead.
+        match p.line().await.as_str() {
+            "CAP END" => p.welcome().await,
+            "QUIT" => ended += 1,
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!(ended, 1);
+    wait_event(&h.events, "the network to go", |e| removed(e, "t/7")).await;
+    assert_eq!(count(&h.events, |e| removed(e, "t")), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_connection_was_like_is_kept_for_the_next_start() {
+    let h = Harness::new().await;
+    h.mgr.connect(&h.server());
+    let mut control = Peer::accept(&h.listener).await;
+    register_control(&mut control).await;
+    control.send("BOUNCER NETWORK 42 name=My\\sNet;state=connected").await;
+    let mut child = Peer::accept(&h.listener).await;
+    register_child(&mut child, "42").await;
+    child.send(":me!u@h NICK other").await;
+    child.assert_quiet().await;
+    h.db.flush();
+    let saved = h.db.sessions().unwrap();
+    let kept: Vec<_> = saved.iter().map(|s| (s.network.as_str(), s.netid.as_deref(), s.name.as_str(), s.info.nick.as_str())).collect();
+    assert_eq!(kept, [("t", None, "", "me"), ("t/42", Some("42"), "My Net", "other")]);
+    assert!(saved[0].info.caps.contains(&"soju.im/bouncer-networks".to_string()));
 }
 
 #[test]

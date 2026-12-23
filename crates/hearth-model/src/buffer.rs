@@ -3,7 +3,7 @@
 use crate::composer::Composer;
 use crate::effect::ReqId;
 use crate::env::Env;
-use crate::history::merge_lines;
+use crate::history::{merge_lines, Past};
 use crate::irc::{Fold, PrefixMap};
 use crate::types::{Line, LineType, NotifyLevel};
 use std::cell::{Cell, RefCell};
@@ -185,12 +185,14 @@ pub struct Buffer {
     pub(crate) draft_restored: bool,
     /// Marked unread by hand while open: seeing it doesn't mark it read until it is left.
     pub(crate) hold_unread: bool,
-    /// Where a catch-up (CHATHISTORY AFTER) got to, when its pages added no visible line to go from.
-    pub(crate) catchup_after: Option<i64>,
-    /// Pages that catch-up has asked for so far.
-    pub(crate) catchup_pages: u32,
-    /// We just joined: the end of NAMES asks WHO for the members' details.
-    pub(crate) who_after_names: bool,
+    /// How far back the lines go, and where they came from.
+    pub(crate) past: Past,
+    /// Restored from last time and not rejoined yet, though we are about to.
+    pub(crate) rejoining: bool,
+    /// We just joined: the modes and the members' details have yet to be asked for.
+    pub(crate) details_due: bool,
+    /// The NAMES that follows a join is still arriving.
+    pub(crate) naming: bool,
     pub(crate) last_typing_sent: i64,
     /// The latest-lines request in flight, if any.
     pub(crate) pending: Option<ReqId>,
@@ -240,9 +242,10 @@ impl Buffer {
             names_acc: None,
             draft_restored: false,
             hold_unread: false,
-            catchup_after: None,
-            catchup_pages: 0,
-            who_after_names: false,
+            past: Past::default(),
+            rejoining: false,
+            details_due: false,
+            naming: false,
             last_typing_sent: 0,
             pending: None,
             filling_gap: false,
@@ -332,6 +335,7 @@ impl Buffer {
     pub fn clear(&mut self) {
         self.set_lines(Vec::new());
         self.gaps.clear();
+        self.past = Past::default();
     }
 
     pub(crate) fn set_fold(&mut self, fold: Fold) {
@@ -467,6 +471,7 @@ impl Buffer {
             // Paging back from the new oldest line covers a gap that was cut off.
             if let Some(first) = self.lines.first().map(|l| l.time) {
                 self.gaps.retain(|g| g.after >= first);
+                self.past.forget_before(first);
             }
         }
         self.touch_lines();
@@ -544,6 +549,25 @@ impl Buffer {
     pub(crate) fn set_members(&mut self, members: BTreeMap<String, Member>) {
         self.members = members;
         self.touch_members();
+    }
+
+    /// Give lines loaded before anyone was known to be here their senders' prefixes.
+    pub(crate) fn stamp_prefixes(&mut self) {
+        let mut lines = std::mem::take(&mut self.lines);
+        let mut changed = false;
+        for l in lines.iter_mut().filter(|l| l.prefix.is_none()) {
+            self.stamp_prefix(l);
+            changed |= l.prefix.is_some();
+        }
+        self.lines = lines;
+        if changed {
+            self.touch_lines();
+        }
+    }
+
+    /// In the channel, or about to be again after a restart.
+    pub fn is_in(&self) -> bool {
+        self.joined || self.rejoining
     }
 
     pub fn remove_member(&mut self, nick: &str) -> bool {

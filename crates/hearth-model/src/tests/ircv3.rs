@@ -14,9 +14,9 @@ fn in_channel(caps: &[&str], cap_values: &[(&str, &str)]) -> App {
     let mut app = new_app();
     connect_with(&mut app, ConnectOpts { caps, cap_values, ..ConnectOpts::default() });
     feed(&mut app, &[":me!u@h JOIN #a", ":srv 353 me = #a :@me ann", ":srv 366 me #a :End"]);
-    sent(&mut app);
     let id = id_of(&app, "#a");
     app.open(&id);
+    sent(&mut app);
     app
 }
 
@@ -248,9 +248,9 @@ fn registration_app(cap_value: &str) -> App {
     app.servers = vec![ServerConfig { id: "c".into(), host: "irc.example".into(), ..ServerConfig::default() }];
     connect_with(&mut app, ConnectOpts { caps: &REG, cap_values: &[("draft/account-registration", cap_value)], ..ConnectOpts::default() });
     feed(&mut app, &[":me!u@h JOIN #a", ":srv 353 me = #a :@me ann", ":srv 366 me #a :End"]);
-    sent(&mut app);
     let id = id_of(&app, "#a");
     app.open(&id);
+    sent(&mut app);
     app
 }
 

@@ -1,8 +1,8 @@
 name: Release
 
-# Runs CI, then builds the app for macOS (Apple silicon and Intel), Linux and
-# Windows into a draft GitHub Release. The release notes are generated from the
-# commits since the previous tag (cliff.toml). Publish the draft to ship it:
+# Runs CI, then builds the app for macOS (Apple silicon) and Linux (x86-64) into
+# a draft GitHub Release. The release notes are generated from the commits
+# since the previous tag (cliff.toml). Publish the draft to ship it:
 # the in-app updater reads releases/latest/download/latest.json, which never
 # points at a draft.
 #
@@ -21,7 +21,7 @@ name: Release
 #                    signed, latest.json is not published, and the app never updates.
 #
 # The ELECTROBUN_* names the macOS secrets had before are still read.
-# Windows and Linux builds are not code-signed.
+# Linux builds are not code-signed.
 
 on:
   push:
@@ -92,11 +92,10 @@ jobs:
 
           ### Install
 
-          - **macOS:** \`hearth-$version-macos-aarch64.dmg\` (Apple silicon) or \`hearth-$version-macos-x86_64.dmg\` (Intel). Builds that are not notarized need right-click → Open on first launch, or \`xattr -dr com.apple.quarantine /Applications/Hearth.app\`.
-          - **Windows:** \`hearth-$version-windows-x86_64-setup.exe\`.
+          - **macOS:** \`hearth-$version-macos-aarch64.dmg\` (Apple silicon). Builds that are not notarized need right-click → Open on first launch, or \`xattr -dr com.apple.quarantine /Applications/Hearth.app\`.
           - **Linux:** \`hearth-$version-linux-x86_64.AppImage\` (updates itself) or \`hearth-$version-linux-x86_64.deb\` (updates with your package manager).
 
-          Installed copies of the macOS app, the Windows installer and the AppImage update themselves from Settings › General.
+          Installed copies of the macOS app and the AppImage update themselves from Settings › General.
           EOF
           gh api "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="Hearth $version" \
@@ -111,9 +110,7 @@ jobs:
         include:
           # `target` is the updater's <os>-<arch> key. Each runner builds for its own architecture.
           - { os: macos-latest, target: macos-aarch64, formats: 'app,dmg' }
-          - { os: macos-15-intel, target: macos-x86_64, formats: 'app,dmg' }
           - { os: ubuntu-22.04, target: linux-x86_64, formats: 'appimage,deb' }
-          - { os: windows-latest, target: windows-x86_64, formats: 'nsis' }
     runs-on: ${{ matrix.os }}
     env:
       # Keep in step with minimum-system-version in the packager config.
@@ -131,7 +128,7 @@ jobs:
         id: packager
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/bin/cargo-packager${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: ~/.cargo/bin/cargo-packager
           key: cargo-packager-${{ matrix.os }}-${{ env.CARGO_PACKAGER_VERSION }}
       - name: Install cargo-packager
         if: steps.packager.outputs.cache-hit != 'true'

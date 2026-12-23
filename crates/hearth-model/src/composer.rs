@@ -145,7 +145,7 @@ impl App {
     pub fn composer_placeholder(&self, id: &BufId) -> String {
         match self.buffer(id) {
             Some(b) if b.kind == BufferKind::Server => "Type /help for commands".into(),
-            Some(b) if b.kind == BufferKind::Channel && !b.joined => format!("You're not in {}", b.name),
+            Some(b) if b.kind == BufferKind::Channel && !b.is_in() => format!("You're not in {}", b.name),
             Some(b) => format!("Message {}", b.name),
             None => String::new(),
         }
@@ -387,6 +387,13 @@ impl App {
         if value.trim().is_empty() {
             return false;
         }
+        // It would be dropped on the way: keep it in the box instead.
+        let message = !value.starts_with('/') || value.starts_with("//") || value.starts_with("/me ");
+        if let Some(why) = self.cannot_send(id).filter(|_| message) {
+            self.toast_error(why);
+            return false;
+        }
+        let Some(b) = self.buffer(id) else { return false };
         let reply_to = if value.starts_with('/') && !value.starts_with("//") { None } else { b.reply_to.as_ref().and_then(|l| l.msgid.clone()) };
         if !self.run_input(id, &value, reply_to.as_deref()) {
             return false;
@@ -406,6 +413,16 @@ impl App {
         self.env.schedule(1000, crate::env::Timer::SaveDrafts);
         self.send_typing(id, TypingState::Done);
         true
+    }
+
+    /// Why a message to this buffer would not arrive right now.
+    fn cannot_send(&self, id: &BufId) -> Option<String> {
+        let c = self.conns.get(&id.conn)?;
+        let b = c.buf(&id.key)?;
+        if c.status != crate::types::ConnStatus::Connected {
+            return Some(format!("Not sent: Hearth is not connected to {} yet", c.name()));
+        }
+        (b.rejoining && !b.joined).then(|| format!("Not sent: still joining {}", b.name))
     }
 
     // ── Replies ──────────────────────────────────────────────

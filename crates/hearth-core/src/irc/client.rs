@@ -3,16 +3,16 @@
 //! forwards everything it reads to the app.
 
 use super::events::{Emitter, Event, Status};
-use super::manager::Manager;
-use super::message::{casefold, Message, Source};
+use super::manager::{child_id, Manager};
+use super::message::{casefold, unescape_tag, Message, Source};
 use super::scram::{Hash, Scram};
 use super::time::{format_ms, now_ms, parse_ms};
 use super::transport::{self, Endpoint, LineWriter};
 use crate::config::{SaslMechanism, ServerConfig};
-use crate::store::{Db, LogEntry};
+use crate::store::{Db, LogEntry, SessionInfo};
 use anyhow::{anyhow, Result};
 use base64::Engine;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -138,6 +138,8 @@ enum End {
     Fatal(String),
     /// The server's STS policy asks us to reconnect over TLS on this port.
     Upgrade(u16),
+    /// The bouncer network this connection is for does not exist.
+    Gone,
 }
 
 /// What an actor remembers from one session to the next.
@@ -166,11 +168,22 @@ pub async fn run(spec: Spec, mut rx: mpsc::UnboundedReceiver<Cmd>, emitter: Emit
     // Commands that arrive while the link is still being made; the session
     // handles them once it is up, or they are settled here if it never is.
     let mut early: Vec<Cmd> = Vec::new();
+    // The networks a bouncer had last time connect along with it, rather than after it has listed them again.
+    if let (None, Some(m)) = (&spec.bind, manager.upgrade()) {
+        for netid in spec.db.known_networks(&spec.server.id) {
+            m.ensure_child(&spec.server, &netid);
+        }
+    }
     loop {
         emitter.emit(Event::Status { conn: spec.id.clone(), status: Status::Connecting, error: None, retry_in: None });
         let mut retry = true;
         let error = match session(&spec, upgrade, &mut rx, &mut early, &mut carry, &emitter, &manager).await {
             End::Quit => break,
+            End::Gone => {
+                log::info!("{}: the bouncer does not have this network", spec.id);
+                spec.db.forget_network(&spec.id);
+                break;
+            }
             End::Reconnect => {
                 attempt = 0;
                 None
@@ -388,6 +401,12 @@ struct State<'a> {
     ping_open: bool,
     /// Registration lines waiting for the server's capability list.
     held: Vec<String>,
+    /// Lines from the app that wait until we are registered.
+    unsent: Vec<String>,
+    /// The networks listed so far in the bouncer's opening batch, and its reference.
+    listing: Option<(String, HashSet<String>)>,
+    /// The bouncer network we were to bind to does not exist.
+    gone: bool,
 }
 
 impl State<'_> {
@@ -648,6 +667,12 @@ impl State<'_> {
         if self.sasl_missing() {
             return self.refuse_without_sasl();
         }
+        // The address may lead to something other than the bouncer it used to:
+        // registering there would sign on once for every network it had.
+        if self.spec.bind.is_some() && !self.enabled.contains("soju.im/bouncer-networks") {
+            self.gone = true;
+            return self.send_now("QUIT");
+        }
         self.cap_ended = true;
         if let Some(netid) = &self.spec.bind {
             self.send(format!("BOUNCER BIND {netid}"));
@@ -705,10 +730,14 @@ impl State<'_> {
                     if !self.registered && !pre_away && Message::parse(&l).is_some_and(|m| m.command == "AWAY") {
                         continue;
                     }
-                    self.log_outgoing(&l);
                     if is_quit(&l) {
                         self.user_quit = true;
+                    } else if !self.registered && !pre_away {
+                        // The server would refuse it.
+                        self.unsent.push(l);
+                        continue;
                     }
+                    self.log_outgoing(&l);
                     self.send(l);
                 }
                 None
@@ -836,6 +865,10 @@ impl State<'_> {
             }
             // A server that ignores CAP welcomes us without it.
             "001" if self.sasl_missing() => self.refuse_without_sasl(),
+            "001" if self.spec.bind.is_some() && !self.cap_ended => {
+                self.gone = true;
+                self.send_now("QUIT");
+            }
             "PONG" if self.ping_open && msg.params.last().is_some_and(|t| t == PING_TOKEN) => {
                 self.ping_open = false;
                 self.emitter.emit(Event::Lag { conn: self.conn(), ms: self.ping_at.elapsed().as_millis() as u64 });
@@ -852,6 +885,10 @@ impl State<'_> {
                 });
                 if self.enabled.contains("draft/metadata-2") && !self.is_control() {
                     self.send(format!("METADATA * SUB {METADATA_KEYS}"));
+                }
+                for l in std::mem::take(&mut self.unsent) {
+                    self.log_outgoing(&l);
+                    self.send(l);
                 }
                 self.emitter.emit(Event::Status { conn: self.conn(), status: Status::Connected, error: None, retry_in: None });
             }
@@ -879,6 +916,7 @@ impl State<'_> {
                 if let Some(src) = &msg.source {
                     if self.is_me(&src.nick) {
                         self.nick = msg.param(0).to_string();
+                        self.save_session();
                     }
                 }
             }
@@ -900,10 +938,16 @@ impl State<'_> {
                     if msg.param(2) == "*" {
                         m.remove_child(&self.spec.id, &netid);
                     } else {
+                        let name = msg.param(2).split(';').find_map(|kv| kv.strip_prefix("name=")).map(unescape_tag);
+                        self.spec.db.save_network(&child_id(&self.spec.id, &netid), &self.spec.id, &netid, name.as_deref());
                         m.ensure_child(&self.spec.server, &netid);
+                        if let Some((_, seen)) = self.listing.as_mut().filter(|(r, _)| msg.tag("batch") == Some(r)) {
+                            seen.insert(netid);
+                        }
                     }
                 }
             }
+            "FAIL" if msg.param(0) == "BOUNCER" && msg.param(1) == "INVALID_NETID" && self.spec.bind.is_some() && !self.registered => self.gone = true,
             "ERROR" if self.user_quit => {
                 self.forward(msg);
                 return Err(anyhow!("quit"));
@@ -914,6 +958,9 @@ impl State<'_> {
                 return Err(anyhow!("{}", if reason.is_empty() { "server closed the connection".into() } else { reason }));
             }
             _ => {}
+        }
+        if self.gone {
+            return Err(anyhow!("no such network"));
         }
         if let Some(reason) = &self.fatal {
             let reason = reason.clone();
@@ -1035,9 +1082,12 @@ impl State<'_> {
         let Some(i) = self.pending.iter().position(|p| p.id == id) else { return };
         let p = self.pending.remove(i);
         if let (Ok(msgs), HistoryKind::Messages) = (&result, p.kind) {
-            // Backfill the local log; only messages with an id can be deduplicated.
-            for m in msgs.iter().filter(|m| m.tag("msgid").is_some() && loggable(m)) {
-                self.spec.db.log(LogEntry { network: self.conn(), target: p.target.clone(), msg: m.clone() });
+            if self.spec.db.logging() {
+                let mut page: Vec<Message> = msgs.iter().filter(|m| loggable(m) || matches!(m.command.as_str(), "QUIT" | "NICK")).cloned().collect();
+                for m in &mut page {
+                    m.tags.remove("batch");
+                }
+                self.spec.db.log_page(&self.spec.id, &p.target, page);
             }
         }
         let _ = p.reply.send(result);
@@ -1047,6 +1097,9 @@ impl State<'_> {
         let reference = msg.param(0);
         if let Some(r) = reference.strip_prefix('+') {
             let kind = msg.param(1);
+            if kind == "soju.im/bouncer-networks" && self.is_control() {
+                self.listing = Some((r.to_string(), HashSet::new()));
+            }
             let parent = msg.tag("batch").and_then(|b| self.batches.get(b)).cloned();
             let own = msg.tag("label").and_then(|l| self.pending_by_label(l));
             let route = if kind == "labeled-response" {
@@ -1081,6 +1134,11 @@ impl State<'_> {
             };
             self.batches.insert(r.to_string(), route);
         } else if let Some(r) = reference.strip_prefix('-') {
+            if let Some((_, seen)) = self.listing.take_if(|(open, _)| open == r) {
+                if let Some(m) = self.manager.upgrade() {
+                    m.keep_children(&self.spec.id, &seen);
+                }
+            }
             match self.batches.remove(r) {
                 Some(Route::Collect(id)) | Some(Route::Wrap(id)) => {
                     let msgs = self.pending.iter_mut().find(|p| p.id == id).map(|p| std::mem::take(&mut p.messages));
@@ -1192,7 +1250,16 @@ impl State<'_> {
         self.spec.db.log(LogEntry { network: self.conn(), target, msg });
     }
 
+    /// Keep what the app needs to show this connection before it is next up.
+    fn save_session(&self) {
+        if self.welcomed {
+            let info = SessionInfo { nick: self.nick.clone(), caps: self.enabled.iter().cloned().collect(), isupport: self.isupport.clone() };
+            self.spec.db.save_session(&self.spec.id, &self.spec.server.id, self.spec.bind.as_deref(), &info);
+        }
+    }
+
     fn on_welcome(&mut self) {
+        self.save_session();
         if self.is_control() {
             return;
         }
@@ -1372,6 +1439,9 @@ async fn session(
         ping_at: Instant::now(),
         ping_open: false,
         held: Vec::new(),
+        unsent: Vec::new(),
+        listing: None,
+        gone: false,
     };
 
     st.send("CAP LS 302");
@@ -1416,6 +1486,9 @@ async fn session(
                     heard = true;
                     let Some(msg) = Message::parse(&line) else { continue };
                     if let Err(e) = st.handle(msg) {
+                        if st.gone {
+                            break End::Gone;
+                        }
                         if let Some(port) = st.sts_upgrade {
                             break End::Upgrade(port);
                         }

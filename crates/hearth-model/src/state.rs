@@ -5,7 +5,7 @@
 //! the passage of time ([`App::tick`]), and drains the side effects it queued
 //! ([`App::take_effects`]). Nothing here blocks or spawns.
 
-use crate::buffer::{BufId, Buffer, BufferKind, HistoryState};
+use crate::buffer::{BufId, Buffer, BufferKind};
 use crate::conn::Conn;
 use crate::effect::{Effect, Reply, ReqId, Secret};
 use crate::env::{Env, Timer};
@@ -18,7 +18,7 @@ use crate::multiline::{join_parts, multiline_batches, parse_multiline_cap};
 use crate::panels::{BrowserState, SettingsView, Switcher};
 use crate::search_panel::SearchPanel;
 use crate::time::Zone;
-use crate::types::{ConnStatus, IrcEvent, Line, LineType, NetworkHighlights, NotifyLevel, Preview, ServerConfig, Settings, Source};
+use crate::types::{ConnStatus, IrcEvent, Line, LineType, NetworkHighlights, NotifyLevel, Preview, SavedSession, ServerConfig, Settings, Source};
 use crate::welcome::WelcomeFlow;
 use hearth_core::config::Config;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,9 +55,22 @@ pub struct Toast {
 /// size of the biggest variant doesn't matter.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Pending {
-    History {
+    Sessions,
+    /// Older lines from the local log.
+    Log {
         buf: BufId,
-        mode: HistMode,
+    },
+    /// What came in since `from`.
+    CatchUp {
+        buf: BufId,
+        from: Option<i64>,
+        limit: usize,
+    },
+    /// Older lines from the server (see `history::go_on`).
+    Older {
+        buf: BufId,
+        before: Option<i64>,
+        joined: bool,
         limit: usize,
     },
     Around {
@@ -72,6 +85,7 @@ pub(crate) enum Pending {
         from: GapFrom,
         remote: bool,
         limit: usize,
+        pages: u32,
     },
     Targets {
         conn: String,
@@ -192,6 +206,10 @@ pub struct App {
     /// conn id → folded channel to open when our JOIN arrives.
     pub(crate) pending_active: BTreeMap<String, String>,
     pub(crate) restore_key: Option<String>,
+    /// Connections as they were last time, until each is added again.
+    pub(crate) sessions: BTreeMap<String, SavedSession>,
+    /// The bouncer's own log was opened for want of anything better.
+    on_bouncer: bool,
     pub(crate) blurred_at: i64,
     pub(crate) pending: HashMap<ReqId, Pending>,
     completed: HashMap<ReqId, Result<Reply, String>>,
@@ -266,6 +284,8 @@ impl App {
             recall: Vec::new(),
             pending_active: BTreeMap::new(),
             restore_key: None,
+            sessions: BTreeMap::new(),
+            on_bouncer: false,
             blurred_at: now,
             pending: HashMap::new(),
             completed: HashMap::new(),
@@ -382,15 +402,28 @@ impl App {
                 }
             }
             Timer::MarkRead { conn, key } => {
-                if let Some(b) = self.conns.get(&conn).and_then(|c| c.buf(&key)) {
-                    let line = format!("MARKREAD {} timestamp={}", b.name, crate::irc::iso_time(b.read_marker));
-                    self.conns[&conn].send(line);
+                let Some(c) = self.conns.get_mut(&conn) else { return };
+                let connected = c.status == ConnStatus::Connected;
+                let Some(b) = c.buf_mut(&key) else { return };
+                if !connected {
+                    b.past.marker_unsent = true;
+                    return;
                 }
+                let line = format!("MARKREAD {} timestamp={}", b.name, crate::irc::iso_time(b.read_marker));
+                c.send(line);
             }
             Timer::Rejoin { conn } => {
                 if let Some(c) = self.conns.get(&conn) {
                     for line in crate::saved::rejoin_lines(c, self.servers.iter().find(|s| s.id == c.server_id)) {
                         c.send(line);
+                    }
+                }
+            }
+            Timer::Settle { conn } => {
+                if let Some(c) = self.conns.get_mut(&conn) {
+                    for b in c.buffers_iter_mut().filter(|b| b.rejoining) {
+                        b.rejoining = false;
+                        b.touch();
                     }
                 }
             }
@@ -458,6 +491,9 @@ impl App {
         self.settings = Settings::from_value(&config.settings);
         self.restore_key = restore_active.filter(|k| !k.is_empty());
         self.env.emit(Effect::Reset);
+        let req = self.env.next_req();
+        self.pending.insert(req, Pending::Sessions);
+        self.env.emit(Effect::LoadSessions { req });
         for s in &self.servers {
             if s.autoconnect {
                 self.env.emit(Effect::Connect { server: s.id.clone() });
@@ -630,6 +666,9 @@ impl App {
             if let Some(name) = self.conns.get(parent).and_then(|p| p.networks.get(netid)).and_then(|a| a.get("name")).filter(|n| !n.is_empty()) {
                 return name.clone();
             }
+            if !c.saved_name.is_empty() {
+                return c.saved_name.clone();
+            }
             if let Some(n) = c.isupport.get("NETWORK").filter(|n| !n.is_empty()) {
                 return n.clone();
             }
@@ -663,17 +702,25 @@ impl App {
             }
         }
         let prev = self.active.replace(id.clone());
+        self.on_bouncer = false;
         self.nav.opened(prev, &id);
         crate::saved::restore_draft(self, conn, key);
         let b = conn.buf_mut(key).unwrap();
         b.divider = if b.unread() > 0 { b.read_marker } else { 0 };
         b.touch();
-        let (kind, idle, n) = (b.kind, b.history == HistoryState::Idle, b.lines().len());
         self.remember_active_in(conn);
-        if kind != BufferKind::Server && idle && n < 30 {
-            crate::history::fetch_history(self, conn, key, HistMode::Before);
-        }
+        crate::history::opened(self, conn, key);
+        crate::incoming::ask_details(conn, key);
         self.env.touch();
+    }
+
+    /// A channel of a bouncer's network was joined: show it instead of the
+    /// bouncer's log, if that was only opened because there was nothing else yet.
+    pub(crate) fn leave_the_bouncer(&mut self, conn: &mut Conn, key: &str) {
+        let bouncer = conn.parent_id.clone().map(BufId::server);
+        if self.on_bouncer && self.restore_key.is_none() && bouncer.is_some() && self.active == bouncer {
+            self.open_in(conn, key);
+        }
     }
 
     /// Persist which buffer is open, to restore it on the next launch.
@@ -779,7 +826,8 @@ impl App {
         self.nav.rekey(conn_id, old, new);
         for p in self.pending.values_mut() {
             match p {
-                Pending::History { buf, .. } | Pending::Around { buf, .. } | Pending::Gap { buf, .. } | Pending::Upload { buf } if same(buf) => to(buf),
+                Pending::Log { buf } | Pending::CatchUp { buf, .. } | Pending::Older { buf, .. } if same(buf) => to(buf),
+                Pending::Around { buf, .. } | Pending::Gap { buf, .. } | Pending::Upload { buf } if same(buf) => to(buf),
                 _ => {}
             }
         }
@@ -1457,9 +1505,12 @@ impl App {
     pub fn resolve(&mut self, req: ReqId, result: Result<Reply, String>) {
         let Some(p) = self.pending.remove(&req) else { return };
         match p {
-            Pending::History { buf, mode, limit } => crate::history::history_done(self, req, buf, mode, limit, result),
+            Pending::Sessions => crate::saved::sessions_loaded(self, result),
+            Pending::Log { buf } => crate::history::log_read(self, req, buf, result),
+            Pending::CatchUp { buf, from, limit } => crate::history::caught_up(self, req, buf, from, limit, result),
+            Pending::Older { buf, before, joined, limit } => crate::history::older_done(self, buf, before, joined, limit, result),
             Pending::Around { buf, time, msgid, stage } => crate::history::around_done(self, buf, time, msgid, stage, result),
-            Pending::Gap { buf, gap, from, remote, limit } => crate::history::gap_done(self, buf, gap, from, remote, limit, result),
+            Pending::Gap { buf, gap, from, remote, limit, pages } => crate::history::gap_done(self, buf, gap, from, (remote, limit), pages, result),
             Pending::Targets { conn } => crate::history::targets_done(self, &conn, result),
             Pending::Restore { conn } => crate::saved::restore_done(self, &conn, result),
             Pending::SaveServer { connect_now, login } => {
@@ -1567,6 +1618,7 @@ impl App {
         for ev in events {
             self.handle_event(ev);
         }
+        crate::history::flush_catch_ups(self);
         self.update_welcome();
         self.env.touch();
     }
@@ -1574,14 +1626,10 @@ impl App {
     fn handle_event(&mut self, ev: &IrcEvent) {
         match ev {
             IrcEvent::ConnAdded { conn, server, parent, netid } => {
-                if !self.conns.contains_key(conn) {
-                    let mut c = Conn::new(&self.env, conn, server, parent.clone(), netid.clone());
-                    c.collapsed = self.settings.collapsed.contains(&c.pref_key());
-                    self.conns.insert(conn.clone(), c);
-                    self.refresh_names();
-                    if parent.is_none() {
-                        self.open_pending_urls(server, conn);
-                    }
+                self.add_conn(conn, server, parent.clone(), netid.clone());
+                crate::saved::restore_session(self, conn);
+                if parent.is_none() {
+                    self.open_pending_urls(server, conn);
                 }
             }
             IrcEvent::ConnRemoved { conn } => self.remove_conn(conn),
@@ -1597,6 +1645,24 @@ impl App {
         }
     }
 
+    /// Add a connection, unless it is there from last time (see `saved::restore_session`).
+    pub(crate) fn add_conn(&mut self, id: &str, server: &str, parent: Option<String>, netid: Option<String>) {
+        if self.conns.contains_key(id) {
+            return;
+        }
+        let mut c = Conn::new(&self.env, id, server, parent, netid);
+        c.collapsed = self.settings.collapsed.contains(&c.pref_key());
+        self.conns.insert(id.to_string(), c);
+        self.refresh_names();
+    }
+
+    pub(crate) fn set_isupport(&mut self, conn: &mut Conn, isupport: BTreeMap<String, String>) {
+        for (old, new) in conn.set_isupport(isupport) {
+            self.rekey(&conn.id, &old, &new);
+        }
+        self.refresh_name_in(conn);
+    }
+
     fn handle_conn_event(&mut self, conn: &mut Conn, ev: IrcEvent) {
         match ev {
             IrcEvent::Status { status, error, retry_in, .. } => {
@@ -1609,8 +1675,11 @@ impl App {
                     _ => 0,
                 };
                 if status == ConnStatus::Disconnected {
+                    conn.catch_ups.clear();
                     for b in conn.buffers_iter_mut() {
                         b.joined = false;
+                        b.rejoining = false;
+                        b.past.fresh = false;
                         b.clear_members();
                         b.typing.clear();
                         b.touch();
@@ -1647,8 +1716,7 @@ impl App {
                 conn.cap_values = cap_values;
             }
             IrcEvent::Isupport { isupport, .. } => {
-                conn.set_isupport(isupport);
-                self.refresh_name_in(conn);
+                self.set_isupport(conn, isupport);
             }
             IrcEvent::Lag { ms, .. } => conn.lag_ms = Some(ms),
             IrcEvent::Message { msg, .. } => {
@@ -1694,6 +1762,7 @@ impl App {
         self.maybe_restore_active(conn, "");
         if self.active.is_none() {
             self.open_in(conn, "");
+            self.on_bouncer = conn.is_control();
         }
         if conn.is_control() {
             return;
@@ -1713,7 +1782,13 @@ impl App {
             for n in names {
                 conn.send(format!("MARKREAD {n}"));
             }
+            for b in conn.buffers_iter_mut().filter(|b| b.kind == BufferKind::Query) {
+                if std::mem::take(&mut b.past.marker_unsent) {
+                    self.env.schedule(2000, Timer::MarkRead { conn: b.conn_id.clone(), key: b.key() });
+                }
+            }
         }
+        self.env.schedule(15_000, Timer::Settle { conn: conn.id.clone() });
         // Rejoin channels on direct connections; bouncers restore them on their own.
         if conn.netid.is_none() {
             let cfg = self.servers.iter().find(|s| s.id == conn.server_id);
@@ -1721,8 +1796,19 @@ impl App {
                 self.env.schedule(1500, Timer::Rejoin { conn: conn.id.clone() });
             }
         }
+        if conn.netid.is_some() {
+            // Before the bouncer has even said what it joined: what is on screen comes first.
+            let open = self.active.as_ref().filter(|a| a.conn == conn.id && !a.is_server()).map(|a| a.key.clone());
+            if let Some(key) = open {
+                crate::history::queue_catch_up(conn, &key);
+                crate::history::flush_in(self, conn);
+            }
+            crate::history::fetch_targets(self, conn);
+            conn.send(format!("PING {}", crate::saved::JOINED_TOKEN));
+        } else {
+            self.env.schedule(800, Timer::FetchTargets { conn: conn.id.clone() });
+        }
         crate::monitor::sync_monitor(self, conn);
-        self.env.schedule(800, Timer::FetchTargets { conn: conn.id.clone() });
     }
 
     /// Where replies and errors go: the buffer that sent the command (by

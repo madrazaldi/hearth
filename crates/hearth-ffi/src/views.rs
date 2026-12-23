@@ -550,7 +550,7 @@ fn header(app: &App, asks: &mut Asks) -> Option<HeaderView> {
         topic,
         topic_note,
         subtitle: subtitle.filter(|s| !s.is_empty()),
-        joined: b.joined,
+        joined: b.is_in(),
         level: level_str(app.notify_level(b)),
         online: (b.kind == BufferKind::Query).then(|| c.online.get(&c.fold(&b.name)).copied()).flatten(),
         member_count: b.member_count(),

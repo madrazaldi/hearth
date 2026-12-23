@@ -164,7 +164,7 @@ fn tracks_monitor_presence_and_announces_watched_nicks() {
 }
 
 fn saved(name: &str, kind: &str, key: &str) -> SavedBuffer {
-    SavedBuffer { name: name.into(), kind: kind.into(), key: key.into() }
+    SavedBuffer { name: name.into(), kind: kind.into(), key: key.into(), read: 0 }
 }
 
 #[test]
@@ -200,6 +200,31 @@ fn a_key_from_a_link_outlives_the_saved_one() {
 }
 
 #[test]
+fn a_join_before_the_saved_list_is_read_is_saved_once_it_is() {
+    let mut app = new_app();
+    connect(&mut app, &[], &[]);
+    let load = requests(&mut app).into_iter().find_map(|e| match e {
+        Effect::LoadBuffers { req, .. } => Some(req),
+        _ => None,
+    });
+    let saves = |app: &mut crate::App| -> Vec<Vec<String>> {
+        let of = |e| match e {
+            Effect::SaveBuffers { buffers, .. } => Some(buffers.into_iter().map(|b| b.name).collect()),
+            _ => None,
+        };
+        effects(app).into_iter().filter_map(of).collect()
+    };
+    feed(&mut app, &[":me!u@h JOIN #early"]);
+    advance(&mut app, 600);
+    assert!(saves(&mut app).is_empty(), "it would overwrite the list that is still to be read");
+    app.resolve(load.expect("asks for the saved buffers"), Ok(Reply::Buffers(vec![saved("#old", "channel", "")])));
+    advance(&mut app, 600);
+    let mut last = saves(&mut app).pop().expect("the list is saved");
+    last.sort();
+    assert_eq!(last, ["#early", "#old"]);
+}
+
+#[test]
 fn saves_the_buffer_list_and_forgets_parted_channels() {
     let mut app = new_app();
     connect(&mut app, &[], &[]);
@@ -228,12 +253,19 @@ fn falls_back_to_the_local_log_without_chathistory() {
     connect(&mut app, &[], &[]);
     feed(&mut app, &[":me!u@h JOIN #a", "@time=2026-01-01T00:00:10.000Z :ann!a@h PRIVMSG #a :live"]);
     let id = id_of(&app, "#a");
+    // Joining read what the log had; nothing.
+    for e in requests(&mut app) {
+        if let Effect::LocalHistory { req, .. } = e {
+            app.resolve(req, Ok(Reply::Messages(Vec::new())));
+        }
+    }
+    assert_eq!(buf(&app, "#a").history, HistoryState::Done);
+    app.buffer_mut(&id).unwrap().past = Default::default();
     app.buffer_mut(&id).unwrap().history = HistoryState::Idle;
-    requests(&mut app);
     app.fetch_history(&id, HistMode::Before);
     let req = requests(&mut app).into_iter().find_map(|e| match e {
         Effect::LocalHistory { req, conn, target, before, after, limit } => {
-            assert_eq!((conn.as_str(), target.as_str(), before, after, limit), ("c", "#a", parse_time("2026-01-01T00:00:10.000Z"), None, 100));
+            assert_eq!((conn.as_str(), target.as_str(), before, after, limit), ("c", "#a", parse_time("2026-01-01T00:00:10.000Z"), None, 200));
             Some(req)
         }
         _ => None,

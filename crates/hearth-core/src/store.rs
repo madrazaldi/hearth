@@ -12,6 +12,7 @@ use anyhow::Result;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -53,7 +54,15 @@ CREATE TABLE IF NOT EXISTS buffers (
     name TEXT NOT NULL,
     kind TEXT NOT NULL,
     key TEXT NOT NULL DEFAULT '',
+    read INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (network, folded)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    network TEXT PRIMARY KEY,
+    server TEXT NOT NULL,
+    netid TEXT,
+    name TEXT NOT NULL DEFAULT '',
+    info TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sts (
     host TEXT PRIMARY KEY,
@@ -80,8 +89,13 @@ const HISTORY_BEFORE: &str = "SELECT raw FROM messages WHERE network = ?1 AND ta
 const HISTORY_AFTER: &str = "SELECT raw FROM messages WHERE network = ?1 AND target = ?2 AND time > ?3 ORDER BY time ASC, id ASC LIMIT ?4";
 const PAGE: &str = "SELECT time, id, raw FROM messages WHERE network = ?1 AND target = ?2 AND (time, id) > (?3, ?4) ORDER BY time ASC, id ASC LIMIT ?5";
 
-fn schema() -> String {
-    format!("{SCHEMA}{DELETE_TRIGGER}")
+fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(&format!("{SCHEMA}{DELETE_TRIGGER}"))?;
+    // Databases from 0.2 and earlier have no read markers.
+    if db.prepare("SELECT read FROM buffers LIMIT 0").is_err() {
+        db.execute_batch("ALTER TABLE buffers ADD COLUMN read INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
 }
 
 /// One message to append to the log.
@@ -94,6 +108,12 @@ pub struct LogEntry {
 
 enum Write {
     Log(LogEntry),
+    /// A page of history from the server, which may hold lines already logged.
+    Page {
+        network: String,
+        target: String,
+        msgs: Vec<Message>,
+    },
     Redact {
         network: String,
         msgid: String,
@@ -119,6 +139,32 @@ pub struct SavedBuffer {
     pub kind: String,
     #[serde(default)]
     pub key: String,
+    /// The read marker (ms), or 0 if there was none.
+    #[serde(default)]
+    pub read: i64,
+}
+
+/// What was known about a connection when it was last up, enough to show it
+/// and its buffers before the network answers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionInfo {
+    pub nick: String,
+    pub caps: Vec<String>,
+    pub isupport: BTreeMap<String, String>,
+}
+
+/// A connection as it was when last up, with the buffers it had open.
+#[derive(Debug, Clone)]
+pub struct SavedSession {
+    pub network: String,
+    pub server: String,
+    /// The bouncer network it was bound to.
+    pub netid: Option<String>,
+    /// The bouncer's name for that network.
+    pub name: String,
+    pub info: SessionInfo,
+    pub buffers: Vec<SavedBuffer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,7 +211,7 @@ impl Db {
         }
         private(path);
         let writer = Connection::open(path)?;
-        writer.execute_batch(&schema())?;
+        migrate(&writer)?;
         let read = Connection::open(path)?;
         read.pragma_update(None, "query_only", true)?;
         // The journal files take the database's mode when SQLite creates them; ones from an older build keep theirs.
@@ -185,9 +231,11 @@ impl Db {
         let uri = format!("file:hearth-{}?mode=memory&cache=shared", uuid::Uuid::new_v4().simple());
         let flags = rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI;
         let writer = Connection::open_with_flags(&uri, flags)?;
-        writer.execute_batch(&schema())?;
+        migrate(&writer)?;
         let read = Connection::open_with_flags(&uri, flags)?;
         read.pragma_update(None, "query_only", true)?;
+        // Without WAL's snapshots a read would lock the table and fail the writer.
+        read.pragma_update(None, "read_uncommitted", true)?;
         Ok(Self::with(writer, read))
     }
 
@@ -208,6 +256,14 @@ impl Db {
     pub fn log(&self, entry: LogEntry) {
         if self.logging() {
             let _ = self.writes.send(Write::Log(entry));
+        }
+    }
+
+    /// Append a page of history the server sent for one buffer, leaving out
+    /// what is already there.
+    pub fn log_page(&self, network: &str, target: &str, msgs: Vec<Message>) {
+        if self.logging() && !msgs.is_empty() {
+            let _ = self.writes.send(Write::Page { network: network.into(), target: target.into(), msgs });
         }
     }
 
@@ -239,6 +295,12 @@ impl Db {
         let closed = || anyhow::anyhow!("the message log is closed");
         self.writes.send(Write::Job(Box::new(job), tx)).map_err(|_| closed())?;
         Ok(rx.recv().map_err(|_| closed())??)
+    }
+
+    /// Like [`Db::write`] without waiting, for changes nothing depends on yet.
+    fn queue(&self, job: impl FnOnce(&mut Connection) -> rusqlite::Result<usize> + Send + 'static) {
+        let job = move |db: &mut Connection| job(db).inspect_err(|e| log::warn!("updating the database failed: {e}"));
+        let _ = self.writes.send(Write::Job(Box::new(job), mpsc::channel().0));
     }
 
     /// Flush, then close the files. Windows cannot delete a database that is
@@ -321,6 +383,7 @@ impl Db {
             let tx = db.transaction()?;
             tx.execute("DELETE FROM messages WHERE network = ?1 OR (network >= ?2 AND network < ?3)", params![server, lo, hi])?;
             tx.execute("DELETE FROM buffers WHERE network = ?1 OR (network >= ?2 AND network < ?3)", params![server, lo, hi])?;
+            tx.execute("DELETE FROM sessions WHERE server = ?1", [&server])?;
             tx.commit()?;
             Ok(0)
         })?;
@@ -362,8 +425,8 @@ impl Db {
 
     pub fn buffers(&self, network: &str) -> Result<Vec<SavedBuffer>> {
         let db = self.read.lock().unwrap();
-        let mut stmt = db.prepare_cached("SELECT name, kind, key FROM buffers WHERE network = ?1 ORDER BY folded")?;
-        let rows = stmt.query_map([network], |r| Ok(SavedBuffer { name: r.get(0)?, kind: r.get(1)?, key: r.get(2)? }))?;
+        let mut stmt = db.prepare_cached("SELECT name, kind, key, read FROM buffers WHERE network = ?1 ORDER BY folded")?;
+        let rows = stmt.query_map([network], |r| Ok(SavedBuffer { name: r.get(0)?, kind: r.get(1)?, key: r.get(2)?, read: r.get(3)? }))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -376,14 +439,80 @@ impl Db {
             tx.execute("DELETE FROM buffers WHERE network = ?1", [&network])?;
             for (folded, b) in &rows {
                 tx.execute(
-                    "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![network, folded, b.name, b.kind, b.key],
+                    "INSERT OR REPLACE INTO buffers (network, folded, name, kind, key, read) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![network, folded, b.name, b.kind, b.key, b.read],
                 )?;
             }
             tx.commit()?;
             Ok(rows.len())
         })?;
         Ok(())
+    }
+
+    /// Remember what a connection looks like, for [`Db::sessions`] after a restart.
+    pub fn save_session(&self, network: &str, server: &str, netid: Option<&str>, info: &SessionInfo) {
+        let (network, server, netid) = (network.to_string(), server.to_string(), netid.map(str::to_string));
+        let info = serde_json::to_string(info).unwrap_or_default();
+        self.queue(move |db| {
+            db.execute(
+                "INSERT INTO sessions (network, server, netid, info) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (network) DO UPDATE SET info = excluded.info",
+                params![network, server, netid, info],
+            )
+        });
+    }
+
+    /// Remember a network the bouncer listed, and what it calls it.
+    pub fn save_network(&self, network: &str, server: &str, netid: &str, name: Option<&str>) {
+        let (network, server, netid, name) = (network.to_string(), server.to_string(), netid.to_string(), name.map(str::to_string));
+        self.queue(move |db| {
+            db.execute(
+                "INSERT INTO sessions (network, server, netid, name) VALUES (?1, ?2, ?3, IFNULL(?4, '')) ON CONFLICT (network) DO UPDATE SET name = IFNULL(?4, name)",
+                params![network, server, netid, name],
+            )
+        });
+    }
+
+    /// Forget a bouncer network that no longer exists. Its log is kept.
+    pub fn forget_network(&self, network: &str) {
+        let network = network.to_string();
+        self.queue(move |db| {
+            db.execute("DELETE FROM buffers WHERE network = ?1", [&network])?;
+            db.execute("DELETE FROM sessions WHERE network = ?1", [&network])
+        });
+    }
+
+    /// Forget what a server was like: its address or login now leads somewhere else.
+    pub fn forget_sessions(&self, server: &str) {
+        let server = server.to_string();
+        self.queue(move |db| db.execute("DELETE FROM sessions WHERE server = ?1", [&server]));
+    }
+
+    /// Every connection as it was when last up.
+    pub fn sessions(&self) -> Result<Vec<SavedSession>> {
+        let mut out = {
+            let db = self.read.lock().unwrap();
+            let mut stmt = db.prepare_cached("SELECT network, server, netid, name, info FROM sessions ORDER BY network")?;
+            let rows = stmt.query_map([], |r| {
+                let info = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
+                Ok(SavedSession { network: r.get(0)?, server: r.get(1)?, netid: r.get(2)?, name: r.get(3)?, info, buffers: Vec::new() })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for s in &mut out {
+            s.buffers = self.buffers(&s.network)?;
+        }
+        Ok(out)
+    }
+
+    /// The bouncer networks a server had when last seen.
+    pub fn known_networks(&self, server: &str) -> Vec<String> {
+        let db = self.read.lock().unwrap();
+        let read = || -> rusqlite::Result<Vec<String>> {
+            let mut stmt = db.prepare_cached("SELECT netid FROM sessions WHERE server = ?1 AND netid IS NOT NULL ORDER BY network")?;
+            let rows = stmt.query_map([server], |r| r.get(0))?;
+            rows.collect()
+        };
+        read().unwrap_or_default()
     }
 
     pub fn sts_policy(&self, host: &str) -> Option<StsPolicy> {
@@ -507,22 +636,31 @@ fn write_loop(mut db: Connection, rx: mpsc::Receiver<Write>) {
 fn apply(db: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     {
-        let mut insert = tx.prepare_cached(
-            "INSERT OR IGNORE INTO messages (network, target, time, msgid, nick, command, text, raw)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
+        let mut insert = tx.prepare_cached(INSERT)?;
+        let mut near = tx.prepare_cached(NEAR)?;
         let mut redact = tx.prepare_cached("DELETE FROM messages WHERE network = ?1 AND msgid = ?2")?;
         let mut rename = tx.prepare_cached("UPDATE messages SET target = ?3 WHERE network = ?1 AND target = ?2")?;
         for w in batch {
             match w {
-                Write::Log(mut e) => {
-                    let time = e.msg.tag("time").and_then(parse_ms).unwrap_or_else(now_ms);
-                    e.msg.tags.entry("time".into()).or_insert_with(|| format_ms(time));
-                    let msgid = e.msg.tag("msgid").map(str::to_string);
-                    let nick = e.msg.source.as_ref().map(|s| s.nick.clone()).unwrap_or_default();
-                    let text = searchable_text(&e.msg);
-                    let raw = serde_json::to_string(&e.msg).unwrap_or_default();
-                    insert.execute(params![e.network, e.target, time, msgid, nick, e.msg.command, text, raw])?;
+                Write::Log(e) => {
+                    let r = Row::of(e.msg);
+                    insert.execute(params![e.network, e.target, r.time, r.msgid, r.nick, r.msg.command, r.text, r.raw])?;
+                }
+                Write::Page { network, target, msgs } => {
+                    // Only against what was there before: a page may repeat a line because it was said twice.
+                    let last: i64 = tx.query_row("SELECT IFNULL(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+                    for msg in msgs {
+                        let r = Row::of(msg);
+                        let same = near
+                            .query_map(params![network, target, r.time - SAME_LINE_MS, r.time + SAME_LINE_MS, last, r.nick, r.msg.command, r.text], |row| {
+                                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+                            })?
+                            .filter_map(|x| x.ok())
+                            .any(|(msgid, raw)| r.repeats(msgid.as_deref(), &raw));
+                        if !same {
+                            insert.execute(params![network, target, r.time, r.msgid, r.nick, r.msg.command, r.text, r.raw])?;
+                        }
+                    }
                 }
                 Write::Redact { network, msgid } => {
                     redact.execute(params![network, msgid])?;
@@ -535,6 +673,58 @@ fn apply(db: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
         }
     }
     tx.commit()
+}
+
+const INSERT: &str = "INSERT OR IGNORE INTO messages (network, target, time, msgid, nick, command, text, raw)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+/// Lines that may be the same as one from history: `+id` keeps SQLite on the time index.
+const NEAR: &str = "SELECT msgid, raw FROM messages
+     WHERE network = ?1 AND target = ?2 AND time > ?3 AND time < ?4 AND +id <= ?5 AND nick = ?6 AND command = ?7 AND text = ?8";
+
+/// How far apart the live and the logged copy of a line can be. Bouncers that
+/// log to text files keep whole seconds.
+const SAME_LINE_MS: i64 = 3000;
+
+/// A message as the log stores it.
+struct Row {
+    msg: Message,
+    time: i64,
+    msgid: Option<String>,
+    nick: String,
+    text: String,
+    raw: String,
+}
+
+impl Row {
+    fn of(mut msg: Message) -> Row {
+        let time = msg.tag("time").and_then(parse_ms).unwrap_or_else(now_ms);
+        msg.tags.entry("time".into()).or_insert_with(|| format_ms(time));
+        Row {
+            time,
+            msgid: msg.tag("msgid").map(str::to_string),
+            nick: msg.source.as_ref().map(|s| s.nick.clone()).unwrap_or_default(),
+            text: searchable_text(&msg),
+            raw: serde_json::to_string(&msg).unwrap_or_default(),
+            msg,
+        }
+    }
+
+    /// Whether a line logged close by, with the same sender, command and text, is this one.
+    fn repeats(&self, msgid: Option<&str>, raw: &str) -> bool {
+        if let (Some(a), Some(b)) = (self.msgid.as_deref(), msgid) {
+            return a == b;
+        }
+        match self.msg.command.as_str() {
+            // The text says it all, or (JOIN) the rest depends on what the server was asked for.
+            "PRIVMSG" | "NOTICE" | "JOIN" | "QUIT" => true,
+            "TAGMSG" => serde_json::from_str::<Message>(raw).is_ok_and(|m| {
+                let react = |m: &Message| (m.tag("+draft/react").map(str::to_string), m.tag("+draft/reply").map(str::to_string));
+                react(&m) == react(&self.msg)
+            }),
+            _ => serde_json::from_str::<Message>(raw).is_ok_and(|m| m.params == self.msg.params),
+        }
+    }
 }
 
 /// The plain text of a message body, for indexing.
@@ -717,6 +907,80 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_history_is_logged_without_repeating_what_is_there() {
+        let db = Db::memory().unwrap();
+        let parse = |raw: &str| Message::parse(raw).unwrap();
+        // Received live, to the millisecond; the bouncer's text log keeps whole seconds and has no ids.
+        log(&db, "#a", privmsg("2026-01-01T00:00:05.700Z", "ann", "#a", "live", None));
+        log(&db, "#a", parse("@time=2026-01-01T00:00:06.200Z :op!u@h MODE #a +o ann"));
+        log(&db, "#a", parse("@time=2026-01-01T00:00:06.300Z :bob!u@h JOIN #a acct :Bob"));
+        log(&db, "#a", privmsg("2026-01-01T00:00:07.000Z", "ann", "#a", "sent without echo", None));
+        let page = vec![
+            privmsg("2026-01-01T00:00:01.000Z", "ann", "#a", "missed", None),
+            // Said twice within a second: both are kept.
+            privmsg("2026-01-01T00:00:02.000Z", "bob", "#a", "ha", None),
+            privmsg("2026-01-01T00:00:02.000Z", "bob", "#a", "ha", None),
+            privmsg("2026-01-01T00:00:05.000Z", "ann", "#a", "live", None),
+            parse("@time=2026-01-01T00:00:06.000Z :op!u@h MODE #a +o ann"),
+            parse("@time=2026-01-01T00:00:06.000Z :op!u@h MODE #a +o bob"),
+            parse("@time=2026-01-01T00:00:06.000Z :bob!u@h JOIN #a"),
+            privmsg("2026-01-01T00:00:07.400Z", "ann", "#a", "sent without echo", Some("m1")),
+            parse("@time=2026-01-01T00:00:08.000Z :bob!u@h QUIT :bye"),
+        ];
+        let lines = |db: &Db| -> Vec<String> {
+            db.history("srv", "#a", None, 50).unwrap().iter().map(|m| format!("{} {}", m.command, m.params.last().unwrap())).collect()
+        };
+        let want = ["missed", "ha", "ha", "live"].map(|t| format!("PRIVMSG {t}"));
+        for round in 0..2 {
+            db.log_page("srv", "#a", page.clone());
+            let got = lines(&db);
+            assert_eq!(got[..4], want, "round {round}");
+            assert_eq!(got.len(), 9, "round {round}: {got:?}");
+            assert_eq!(got.iter().filter(|l| l.starts_with("MODE")).count(), 2);
+            assert_eq!(got.iter().filter(|l| l.starts_with("JOIN")).count(), 1);
+            assert_eq!(got.last().unwrap(), "QUIT bye");
+        }
+        // Another buffer's lines are its own.
+        db.log_page("srv", "#b", vec![privmsg("2026-01-01T00:00:05.000Z", "ann", "#b", "live", None)]);
+        assert_eq!(db.history("srv", "#b", None, 10).unwrap().len(), 1);
+        db.set_logging(false);
+        db.log_page("srv", "#c", page);
+        assert!(db.history("srv", "#c", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sessions_remember_each_connection_and_its_buffers() {
+        let db = Db::memory().unwrap();
+        let info = SessionInfo { nick: "me".into(), caps: vec!["batch".into()], isupport: BTreeMap::from([("NETWORK".into(), "Libera".into())]) };
+        db.save_session("srv", "srv", None, &SessionInfo::default());
+        // Listed by the bouncer before it was ever connected, then connected; a later update may leave out the name.
+        db.save_network("srv/1", "srv", "1", Some("libera"));
+        db.save_session("srv/1", "srv", Some("1"), &info);
+        db.save_network("srv/1", "srv", "1", None);
+        db.save_network("srv/2", "srv", "2", Some("oftc"));
+        db.save_session("other", "other", None, &info);
+        db.save_buffers("srv/1", &[SavedBuffer { name: "#A".into(), kind: "channel".into(), key: String::new(), read: 42 }], |s| s.to_lowercase()).unwrap();
+        let all = db.sessions().unwrap();
+        assert_eq!(
+            all.iter().map(|s| (s.network.as_str(), s.name.as_str())).collect::<Vec<_>>(),
+            [("other", ""), ("srv", ""), ("srv/1", "libera"), ("srv/2", "oftc")]
+        );
+        assert_eq!(all[2].info, info);
+        assert_eq!((all[2].buffers[0].name.as_str(), all[2].buffers[0].read), ("#A", 42));
+        assert_eq!(db.known_networks("srv"), ["1", "2"]);
+
+        db.forget_network("srv/1");
+        db.flush();
+        assert_eq!(db.known_networks("srv"), ["2"]);
+        assert!(db.buffers("srv/1").unwrap().is_empty());
+        db.forget_server("srv").unwrap();
+        assert_eq!(db.sessions().unwrap().len(), 1);
+        db.forget_sessions("other");
+        db.flush();
+        assert!(db.sessions().unwrap().is_empty());
+    }
+
+    #[test]
     fn the_newest_time_is_per_network() {
         let db = Db::memory().unwrap();
         assert_eq!(db.last_time("srv", i64::MAX), None);
@@ -754,8 +1018,8 @@ mod tests {
     fn saves_buffers_and_sts() {
         let db = Db::memory().unwrap();
         let bufs = vec![
-            SavedBuffer { name: "#Rust".into(), kind: "channel".into(), key: "k".into() },
-            SavedBuffer { name: "Ann".into(), kind: "query".into(), key: String::new() },
+            SavedBuffer { name: "#Rust".into(), kind: "channel".into(), key: "k".into(), read: 0 },
+            SavedBuffer { name: "Ann".into(), kind: "query".into(), key: String::new(), read: 0 },
         ];
         db.save_buffers("srv", &bufs, |s| s.to_lowercase()).unwrap();
         let back = db.buffers("srv").unwrap();
@@ -781,7 +1045,7 @@ mod tests {
             log(&db, "#a", privmsg("2026-01-01T00:00:02.000Z", "ann", "#a", "queued after it", None));
             let texts: Vec<_> = db.history("srv", "#a", None, 10).unwrap().iter().map(|m| m.param(1).to_string()).collect();
             assert_eq!(texts, ["queued after it"]);
-            db.save_buffers("srv", &[SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new() }], |s| s.to_lowercase()).unwrap();
+            db.save_buffers("srv", &[SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new(), read: 0 }], |s| s.to_lowercase()).unwrap();
             assert_eq!(db.buffers("srv").unwrap().len(), 1);
             db.set_sts_policy("irc.example", 6697, 60);
             assert!(db.sts_policy("irc.example").is_some());
@@ -957,7 +1221,8 @@ mod tests {
         assert_eq!(db.history("srv", "#a", None, 10).unwrap().len(), 3);
         assert_eq!(db.search(&SearchQuery { from: Some("ANN".into()), ..text("deploy") }).unwrap().len(), 2);
         assert_eq!(db.search(&SearchQuery { from: Some("ann".into()), limit: 10, ..Default::default() }).unwrap().len(), 2);
-        assert_eq!(db.buffers("srv").unwrap()[0].name, "#A");
+        assert_eq!((db.buffers("srv").unwrap()[0].name.as_str(), db.buffers("srv").unwrap()[0].read), ("#A", 0));
+        assert!(db.sessions().unwrap().is_empty());
         assert_eq!(db.sts_policy("irc.example").unwrap().port, 6697);
         // New lines land beside the old ones, and the old ones can still be deleted.
         log(&db, "#a", privmsg("2026-01-01T00:00:09.000Z", "cat", "#a", "deploy again", None));

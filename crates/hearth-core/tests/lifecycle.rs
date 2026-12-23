@@ -355,9 +355,9 @@ async fn bouncer_children_are_not_paced() {
     let d = Direct::start(|_| {}, Some("7")).await;
     let mut p = Peer::accept(&d.listener).await;
     p.expect("CAP LS").await;
-    p.send(":srv CAP * LS :batch").await;
+    p.send(":srv CAP * LS :soju.im/bouncer-networks").await;
     p.expect("CAP REQ").await;
-    p.send(":srv CAP * ACK :batch").await;
+    p.send(":srv CAP * ACK :soju.im/bouncer-networks").await;
     assert_eq!(p.line().await, "BOUNCER BIND 7");
     assert_eq!(p.line().await, "CAP END");
     p.welcome().await;

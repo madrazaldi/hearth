@@ -54,7 +54,7 @@ fn join_of_a_channel_we_are_in_just_switches_to_it() {
     let mut app = in_channel(&[]);
     app.open(&server_id());
     run_in(&mut app, &server_id(), "/join #A");
-    assert!(sent(&mut app).is_empty());
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("JOIN")));
     assert_eq!(app.active(), Some(&id_of(&app, "#a")));
 }
 

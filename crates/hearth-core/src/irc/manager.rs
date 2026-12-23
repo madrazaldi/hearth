@@ -7,7 +7,7 @@ use super::message::Message;
 use crate::config::ServerConfig;
 use crate::store::Db;
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -58,7 +58,8 @@ impl Manager {
     fn spawn(&self, id: String, server: &ServerConfig, bind: Option<String>) {
         let Some(me) = self.me.upgrade() else { return };
         let mut conns = self.conns.lock().unwrap();
-        if conns.contains_key(&id) {
+        // A network's connection only lives beside its bouncer's own, which may have been closed meanwhile.
+        if conns.contains_key(&id) || (bind.is_some() && !conns.contains_key(&server.id)) {
             return;
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
@@ -84,12 +85,25 @@ impl Manager {
         self.spawn(server.id.clone(), server, None);
     }
 
+    /// Connect a bouncer network, unless it is already.
     pub fn ensure_child(&self, server: &ServerConfig, netid: &str) {
         self.spawn(child_id(&server.id, netid), server, Some(netid.to_string()));
     }
 
+    /// The bouncer no longer has this network.
     pub fn remove_child(&self, server: &str, netid: &str) {
-        self.quit(&child_id(server, netid), None);
+        let id = child_id(server, netid);
+        self.quit(&id, None);
+        self.db.forget_network(&id);
+    }
+
+    /// The bouncer has listed every network it has: drop the ones it had before.
+    pub fn keep_children(&self, server: &str, netids: &HashSet<String>) {
+        for netid in self.db.known_networks(server) {
+            if !netids.contains(&netid) {
+                self.remove_child(server, &netid);
+            }
+        }
     }
 
     fn quit(&self, id: &str, reason: Option<String>) {

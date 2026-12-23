@@ -18,7 +18,7 @@ use crate::paths;
 use crate::preview::{Preview, Previewer};
 use crate::runtime::{self, blocking};
 use crate::secrets::{self, Keychain};
-use crate::store::{Db, SavedBuffer, SearchHit, SearchQuery};
+use crate::store::{Db, LogEntry, SavedBuffer, SavedSession, SearchHit, SearchQuery};
 use crate::upload;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -197,12 +197,19 @@ impl Core {
     }
 
     /// Like [`Core::shutdown`], but waits up to `max` for the QUIT lines to
-    /// reach the servers. The QUITs are queued before this returns.
+    /// reach the servers, and for the saves asked for so far. The QUITs are
+    /// queued before this returns.
     pub fn shutdown_gracefully(&self, max: Duration) -> Pending<()> {
         let inner = self.inner.clone();
         inner.irc.disconnect_all();
+        // What was saved on the way out is on its way to the disk: wait in line behind it.
+        let keys: Vec<String> = inner.ops.lock().unwrap().keys().cloned().collect();
+        let saves: Vec<_> = keys.into_iter().map(|key| inner.serially(key, |_| Ok(()))).collect();
         let task = runtime::spawn(async move {
             inner.irc.drain(max).await;
+            for save in saves {
+                let _ = save.await;
+            }
             let _ = blocking(move || inner.irc.db().flush()).await;
         });
         Box::pin(async move {
@@ -243,7 +250,13 @@ impl Core {
             {
                 let mut cfg = inner.config.lock().unwrap();
                 match cfg.servers.iter_mut().find(|s| s.id == server.id) {
-                    Some(existing) => *existing = server.clone(),
+                    Some(existing) => {
+                        let account = |s: &ServerConfig| (s.host.trim().to_lowercase(), s.port, s.username.clone(), s.sasl_username.clone());
+                        if account(existing) != account(&server) {
+                            inner.irc.db().forget_sessions(&server.id);
+                        }
+                        *existing = server.clone();
+                    }
                     None => cfg.servers.push(server.clone()),
                 }
             }
@@ -336,6 +349,11 @@ impl Core {
         self.inner.offload(move |inner| inner.irc.db().search(&query).map_err(err))
     }
 
+    /// Every connection as it was when last up, to show before the network answers.
+    pub fn load_sessions(&self) -> Pending<CmdResult<Vec<SavedSession>>> {
+        self.inner.offload(|inner| inner.irc.db().sessions().map_err(err))
+    }
+
     pub fn load_buffers(&self, conn: &str) -> Pending<CmdResult<Vec<SavedBuffer>>> {
         let conn = conn.to_string();
         self.inner.serially(buffers_key(&conn), move |inner| inner.irc.db().buffers(&conn).map_err(err))
@@ -345,6 +363,16 @@ impl Core {
     pub fn save_buffers(&self, conn: &str, buffers: Vec<SavedBuffer>) -> Pending<CmdResult<()>> {
         let conn = conn.to_string();
         self.inner.serially(buffers_key(&conn), move |inner| inner.irc.db().save_buffers(&conn, &buffers, |s| s.to_lowercase()).map_err(err))
+    }
+
+    /// Logs someone quitting or changing nick in the buffers that showed it (`targets` are
+    /// case-folded names). Such a message names no buffer, so only the app knows where it went.
+    pub fn log_event(&self, conn: &str, targets: Vec<String>, mut msg: Message) {
+        // One message in several buffers: its id would let only the first keep it.
+        msg.tags.remove("msgid");
+        for target in targets {
+            self.inner.irc.db().log(LogEntry { network: conn.to_string(), target, msg: msg.clone() });
+        }
     }
 
     /// Deletes the message log, and with it the pictures and previews cached for those messages.
@@ -593,8 +621,9 @@ mod tests {
     async fn buffer_saves_land_in_call_order() {
         let mut fx = Fixture::new();
         let core = fx.open();
-        let list =
-            |n: usize| -> Vec<SavedBuffer> { (0..n).map(|i| SavedBuffer { name: format!("#c{i}"), kind: "channel".into(), key: String::new() }).collect() };
+        let list = |n: usize| -> Vec<SavedBuffer> {
+            (0..n).map(|i| SavedBuffer { name: format!("#c{i}"), kind: "channel".into(), key: String::new(), read: 0 }).collect()
+        };
         let saves: Vec<_> = (1..=40).map(|n| core.save_buffers("c", list(n))).collect();
         let last = core.load_buffers("c");
         for s in saves {
@@ -677,7 +706,7 @@ mod tests {
         let mut fx = Fixture::new();
         let core = fx.open();
         let saved = core.save_server(server("h", "n", "pw")).await.unwrap();
-        core.save_buffers(&saved.id, vec![SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new() }]).await.unwrap();
+        core.save_buffers(&saved.id, vec![SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new(), read: 0 }]).await.unwrap();
         core.delete_server(&saved.id).await.unwrap();
         assert!(core.get_config().servers.is_empty());
         assert!(fx.vault.is_empty());
@@ -718,7 +747,6 @@ mod tests {
     #[tokio::test]
     async fn old_messages_are_pruned_at_startup_when_a_retention_is_set() {
         use crate::irc::time::format_ms;
-        use crate::store::LogEntry;
         let mut fx = Fixture::new();
         let line = |age_days: i64, text: &str| {
             let raw = format!("@time={} :ann!u@h PRIVMSG #a :{text}", format_ms(now_ms() - age_days * DAY_MS));
@@ -761,7 +789,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_buffer_is_exported_to_the_default_folder_or_where_asked() {
-        use crate::store::LogEntry;
         let mut fx = Fixture::new();
         let core = fx.open();
         for i in 0..3 {
@@ -855,7 +882,7 @@ mod tests {
     async fn clearing_logs_leaves_saved_buffers_alone() {
         let mut fx = Fixture::new();
         let core = fx.open();
-        core.save_buffers("c", vec![SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new() }]).await.unwrap();
+        core.save_buffers("c", vec![SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new(), read: 0 }]).await.unwrap();
         core.clear_logs().await.unwrap();
         assert_eq!(core.load_buffers("c").await.unwrap().len(), 1);
     }

@@ -45,9 +45,11 @@ fn mode_changes_keep_the_channel_modes_in_sync() {
 }
 
 #[test]
-fn joining_asks_for_the_modes_and_a_rejoin_forgets_the_old_ones() {
+fn opening_asks_for_the_modes_and_a_rejoin_forgets_the_old_ones() {
     let mut app = setup(&[], &[]);
     join_with(&mut app, "#a", "@me");
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("MODE #a")), "a channel nobody looks at can wait");
+    app.open(&id_of(&app, "#a"));
     assert!(sent(&mut app).contains(&"MODE #a".to_string()));
     feed(&mut app, &[":srv 324 me #a +im"]);
     feed(&mut app, &[":me!u@h PART #a", ":me!u@h JOIN #a"]);
@@ -189,9 +191,12 @@ fn the_new_commands_are_listed_for_help_and_completion() {
 // ── Member hydration ──────────────────────────────────────────
 
 #[test]
-fn joining_asks_whox_once_and_fills_in_members_quietly() {
+fn opening_asks_whox_once_and_fills_in_members_quietly() {
     let mut app = setup(&[], &[("WHOX", "")]);
     join_with(&mut app, "#a", "@me ann bob");
+    join_with(&mut app, "#b", "@me ann bob");
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO ")), "nobody looks at them yet");
+    app.open(&id_of(&app, "#a"));
     assert_eq!(sent(&mut app).iter().filter(|l| l.starts_with("WHO ")).collect::<Vec<_>>(), ["WHO #a %tcuhnfar,152"]);
     let before = buf(&app, "#a").lines().len();
     feed(
@@ -211,13 +216,21 @@ fn joining_asks_whox_once_and_fills_in_members_quietly() {
     feed(&mut app, &[":srv 353 me = #a :@me ann bob", ":srv 366 me #a :End"]);
     let ann = buf(&app, "#a").member("ann").unwrap().clone();
     assert_eq!((ann.realname.as_deref(), ann.account.as_deref(), ann.host.as_deref()), (Some("Ann A"), Some("annacct"), Some("ann.host")));
+    app.open(&crate::BufId::server(CONN));
+    app.open(&id_of(&app, "#a"));
     assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO")));
+    // Joining the channel on screen again asks as soon as the names are in.
+    feed(&mut app, &[":me!u@h PART #a", ":me!u@h JOIN #a", ":srv 353 me = #a :@me ann bob"]);
+    assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO")));
+    feed(&mut app, &[":srv 366 me #a :End"]);
+    assert_eq!(sent(&mut app).iter().filter(|l| l.starts_with("WHO ")).count(), 1);
 }
 
 #[test]
 fn without_whox_a_plain_who_and_none_for_a_huge_channel() {
     let mut app = setup(&[], &[]);
     join_with(&mut app, "#a", "@me ann");
+    app.open(&id_of(&app, "#a"));
     assert!(sent(&mut app).contains(&"WHO #a".to_string()));
     feed(&mut app, &[":srv 352 me #a ann ann.host srv ann H@ :0 Ann A", ":srv 315 me #a :End"]);
     assert_eq!(buf(&app, "#a").member("ann").unwrap().realname.as_deref(), Some("Ann A"));
@@ -225,6 +238,7 @@ fn without_whox_a_plain_who_and_none_for_a_huge_channel() {
 
     let names: Vec<String> = (0..600).map(|i| format!("u{i}")).collect();
     join_with(&mut app, "#big", &names.join(" "));
+    app.open(&id_of(&app, "#big"));
     assert!(sent(&mut app).iter().all(|l| !l.starts_with("WHO")));
     // A WHO the user asks for is shown.
     feed(&mut app, &[":srv 352 me #big u1 h srv u1 H :0 U", ":srv 315 me #big :End of WHO list"]);

@@ -23,12 +23,13 @@ env:
 jobs:
   # The engine's tests exercise real sockets, TLS and the OS keychain, and the
   # app has per-platform code (tray, notifications, updater), so everything
-  # runs on every platform the app ships on.
+  # runs on every desktop platform the app ships on: Linux on x86-64 and macOS
+  # on Apple silicon, which is what these runners are.
   check:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

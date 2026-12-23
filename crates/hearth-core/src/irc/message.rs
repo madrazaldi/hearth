@@ -141,7 +141,7 @@ fn parse_source(raw: &str) -> Source {
     Source { nick, user, host }
 }
 
-fn unescape_tag(v: &str) -> String {
+pub(super) fn unescape_tag(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     let mut chars = v.chars();
     while let Some(c) = chars.next() {

@@ -39,7 +39,7 @@ const THUMB_W: f32 = 360.;
 const THUMB_H: f32 = 280.;
 use super::nick_menu::REACTIONS;
 /// Rows from the top at which older history is requested.
-const NEAR_TOP: usize = 6;
+const NEAR_TOP: usize = 40;
 /// Rows either side of the scroll top whose content is watched for changes in height.
 /// GPUI measures the rows on screen again every frame, but keeps the heights of the
 /// overdraw band and of rows scrolled past; beyond this they are re-measured when shown.

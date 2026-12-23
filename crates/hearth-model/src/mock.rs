@@ -783,6 +783,7 @@ impl MockBackend {
                 };
                 ok(app, req, Reply::Messages(msgs));
             }
+            Effect::LoadSessions { req } => ok(app, req, Reply::Sessions(Vec::new())),
             Effect::LoadBuffers { req, .. } => ok(app, req, Reply::Buffers(Vec::new())),
             Effect::Search { req, query } => {
                 let hits = self.search(&query);
@@ -811,7 +812,8 @@ impl MockBackend {
             | Effect::Reset
             | Effect::DeleteServer { .. }
             | Effect::SaveSettings { .. }
-            | Effect::SaveBuffers { .. } => {}
+            | Effect::SaveBuffers { .. }
+            | Effect::LogEvent { .. } => {}
         }
         None
     }

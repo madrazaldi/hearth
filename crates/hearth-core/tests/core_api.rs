@@ -4,7 +4,9 @@
 
 use hearth_core::config::ServerConfig;
 use hearth_core::irc::events::{Event, Status};
+use hearth_core::irc::message::Message;
 use hearth_core::secrets::MemoryKeychain;
+use hearth_core::store::{Db, SavedBuffer};
 use hearth_core::Core;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -143,8 +145,13 @@ fn the_whole_command_api_works_without_tokio() {
     assert_eq!(err, "no such connection");
 
     // The log is readable too, including what was just logged.
-    let hits = block_on(core.search(hearth_core::store::SearchQuery { text: "hello".into(), limit: 10, ..Default::default() })).unwrap();
-    assert_eq!(hits.len(), 1);
+    let query = hearth_core::store::SearchQuery { text: "hello".into(), limit: 10, ..Default::default() };
+    // Once the connection has taken the line off its queue, which is a moment after `send` returns.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while block_on(core.search(query.clone())).unwrap().len() != 1 {
+        assert!(Instant::now() < deadline, "the line was never logged");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let history = block_on(core.local_history("t", "#a", None, None, 10)).unwrap();
     assert_eq!(history.len(), 1);
 
@@ -153,6 +160,36 @@ fn the_whole_command_api_works_without_tokio() {
     let seen = server.join().unwrap();
     assert!(seen.contains(&"PRIVMSG #a :hello".to_string()), "{seen:?}");
     assert_eq!(seen.last().map(String::as_str), Some("QUIT :Hearth"));
+    core.close();
+}
+
+#[test]
+fn an_event_is_logged_in_every_buffer_it_shows_in() {
+    let dir = TempDir::new();
+    let (core, _events, _vault) = open(&dir);
+    let quit = Message::parse("@msgid=q1;time=2026-01-02T03:04:05.000Z :bob!b@h QUIT :bye").unwrap();
+    core.log_event("t", vec!["#a".into(), "#b".into()], quit);
+    for target in ["#a", "#b"] {
+        let log = block_on(core.local_history("t", target, None, None, 10)).unwrap();
+        assert_eq!(log.iter().map(|m| (m.command.as_str(), m.tag("msgid"))).collect::<Vec<_>>(), [("QUIT", None)], "{target}");
+    }
+    core.close();
+}
+
+#[test]
+fn quitting_waits_for_the_saves_asked_for_just_before() {
+    let dir = TempDir::new();
+    let (core, _events, _vault) = open(&dir);
+    let conns: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    for conn in &conns {
+        drop(core.save_buffers(conn, vec![SavedBuffer { name: "#a".into(), kind: "channel".into(), key: String::new(), read: 7 }]));
+    }
+    block_on(core.shutdown_gracefully(Duration::from_secs(5)));
+    // Read as a second process would, with nothing more given to the first to do.
+    let db = Db::open(&dir.path().join("hearth.db")).unwrap();
+    let missing = conns.iter().filter(|c| db.buffers(c).unwrap().is_empty()).count();
+    assert_eq!(missing, 0, "buffer lists that never reached the disk");
+    db.close();
     core.close();
 }
 
